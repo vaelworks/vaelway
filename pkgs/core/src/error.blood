@@ -1,0 +1,67 @@
+namespace vaelway.core
+
+/// A single configuration validation error located at a specific config path.
+@derive(Eq)
+pub struct ValidationIssue {
+    pub path: str
+    pub message: str
+}
+
+/// Creates a new `ValidationIssue` at `path` with `message`.
+pub fn ValidationIssue.new(move path: str, move message: str) -> ValidationIssue {
+    ValidationIssue { path, message }
+}
+
+/// Formats a validation issue as `"path: message"`.
+pub fn ValidationIssue.to_string(issue: ValidationIssue) -> str {
+    "${issue.path}: ${issue.message}"
+}
+
+/// Formats a list of validation issues joined by `"; "`.
+pub fn format_validation_issues(issues: [ValidationIssue]) -> str {
+    let parts: Vec<str> = []
+    for issue in issues {
+        parts.push(issue.to_string())
+    }
+    std.text.join(parts, "; ")
+}
+
+/// Top-level error type shared across all Vaelway packages.
+pub enum VaelwayError {
+    Config(str)
+    Validation(Vec<ValidationIssue>)
+    Io(str)
+    Tls(str)
+    Acme(str)
+    Deploy(str)
+    HealthGate(str)
+    Docker(str)
+    Proxy(str)
+    Auth(str)
+    Audit(str)
+    Runtime(str)
+    NotFound(str)
+    Conflict(str)
+    Internal(str)
+}
+
+/// Renders a human-readable message for a `VaelwayError`.
+pub fn VaelwayError.message(err: VaelwayError) -> str {
+    match err {
+        .Config(m) => "configuration error: $m"
+        .Validation(issues) => "validation failed: ${format_validation_issues(issues.view_of())}"
+        .Io(m) => "i/o error: $m"
+        .Tls(m) => "tls error: $m"
+        .Acme(m) => "acme error: $m"
+        .Deploy(m) => "deployment error: $m"
+        .HealthGate(m) => "health gate failed: $m"
+        .Docker(m) => "docker provider error: $m"
+        .Proxy(m) => "proxy error: $m"
+        .Auth(m) => "authentication error: $m"
+        .Audit(m) => "audit error: $m"
+        .Runtime(m) => "runtime error: $m"
+        .NotFound(m) => "not found: $m"
+        .Conflict(m) => "conflict: $m"
+        .Internal(m) => "internal error: $m"
+    }
+}

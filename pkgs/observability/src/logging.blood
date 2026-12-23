@@ -1,0 +1,73 @@
+namespace vaelway.observability
+
+/// Structured HTTP access log record.
+pub struct AccessLogEntry {
+    pub timestamp: str
+    pub request_id: str
+    pub method: str
+    pub host: str
+    pub path: str
+    pub status: u16
+    pub duration_ms: u64
+    pub client_ip: str
+    pub route: str
+    pub service: str
+}
+
+/// Formats an `AccessLogEntry` according to `format` (`Json` or `Text`).
+pub fn AccessLogEntry.format(e: AccessLogEntry, format: vaelway.core.LogFormat) -> str {
+    match format {
+        .Json => "{\"ts\":\"${e.timestamp}\",\"req_id\":\"${e.request_id}\",\"method\":\"${e.method}\",\"host\":\"${e.host}\",\"path\":\"${e.path}\",\"status\":${e.status},\"duration_ms\":${e.duration_ms},\"client_ip\":\"${e.client_ip}\",\"route\":\"${e.route}\",\"service\":\"${e.service}\"}"
+        .Text => "${e.timestamp} ${e.client_ip} \"${e.method} ${e.host}${e.path}\" ${e.status} ${e.duration_ms}ms route=${e.route} svc=${e.service} id=${e.request_id}"
+    }
+}
+
+/// OpenTelemetry trace span recorded for OTLP/HTTP export.
+pub struct OtelSpan {
+    pub trace_id: str
+    pub span_id: str
+    pub name: str
+    pub start_time_ns: u64
+    pub end_time_ns: u64
+    pub status_code: u16
+}
+
+/// Bounded OTLP/HTTP span batcher.
+pub struct OtelBatcher {
+    pub service_name: str
+    pub batch_size: u64
+    pub pending: Vec<OtelSpan> = []
+}
+
+/// Creates a new `OtelBatcher`.
+pub fn OtelBatcher.new(move service_name: str, batch_size: u64) -> OtelBatcher {
+    OtelBatcher { service_name, batch_size }
+}
+
+/// Enqueues a span and returns `true` when the batch has reached `batch_size`.
+pub fn OtelBatcher.push(mut b: OtelBatcher, move span: OtelSpan) -> bool {
+    b.pending.push(move span)
+    b.pending.len() >= b.batch_size
+}
+
+/// Flushes pending spans into an OTLP/HTTP JSON payload and clears the queue.
+pub fn OtelBatcher.flush_otlp_json(mut b: OtelBatcher) -> str {
+    let items: Vec<str> = []
+    for s in b.pending {
+        items.push(
+            "{\"traceId\":\"${s.trace_id}\",\"spanId\":\"${s.span_id}\",\"name\":\"${s.name}\",\"startTimeUnixNano\":\"${s.start_time_ns}\",\"endTimeUnixNano\":\"${s.end_time_ns}\",\"status\":{\"code\":${s.status_code}}}",
+        )
+    }
+    b.pending.clear()
+    let joined = std.text.join(items, ",")
+    "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"${b.service_name}\"}}]},\"scopeSpans\":[{\"spans\":[${joined}]}]}]}"
+}
+
+/// Renders the entire `AuditChain` as newline-delimited JSON (`audit.jsonl`).
+pub fn AuditChain.to_jsonl(chain: AuditChain) -> str {
+    let lines: Vec<str> = []
+    for e in chain.entries {
+        lines.push(e.to_jsonl())
+    }
+    std.text.join(lines, "\n")
+}

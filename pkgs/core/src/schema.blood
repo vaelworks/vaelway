@@ -1,0 +1,29 @@
+namespace vaelway.core
+
+/// Returns the JSON Schema (Draft 2020-12) describing `VaelwayConfig` v1.
+pub fn config_json_schema() -> str {
+    """
+    {
+      "$$schema": "https://json-schema.org/draft/2020-12/schema",
+      "title": "VaelwayConfig",
+      "type": "object",
+      "properties": {
+        "version": { "type": "integer", "const": 1 },
+        "state_dir": { "type": "string" },
+        "listeners": { "type": "object" },
+        "routes": { "type": "object" },
+        "services": { "type": "object" },
+        "tcp_services": { "type": "object" },
+        "ip_lists": { "type": "object" },
+        "tls": { "type": "object" },
+        "acme": { "type": "object" },
+        "admin": { "type": "object" },
+        "dashboard": { "type": "object" },
+        "docker": { "type": "object" },
+        "observability": { "type": "object" },
+        "security": { "type": "object" }
+      },
+      "required": ["version"]
+    }
+    """
+}

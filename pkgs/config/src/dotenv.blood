@@ -1,0 +1,39 @@
+namespace vaelway.config
+
+/// Parses `.env` text via `neotales.dotenv` into a `Map<str, str>` suitable for
+/// secret environment interpolation (`${VAR}`).
+pub fn parse_dotenv_map(input: str) -> Map<str, str> {
+    let doc = neotales.dotenv.Document.parse(input)
+    let out: Map<str, str> = Map.new()
+    for pair in doc.entries() {
+        out.insert(pair.0.clone(), pair.1.clone())
+    }
+    out
+}
+
+/// Resolves secret `${VAR}` placeholders in `cfg` using a `.env` overlay backed by
+/// process environment variables (process env takes precedence over `.env`).
+pub fn resolve_config_secrets_with_dotenv(
+    mut cfg: vaelway.core.VaelwayConfig,
+    dotenv_map: Map<str, str>,
+) -> Vec<vaelway.core.ValidationIssue> needs { std.sys.Env } {
+    let issues: Vec<vaelway.core.ValidationIssue> = []
+    for i in 0..cfg.admin.bearer_tokens.len() {
+        let tok = cfg.admin.bearer_tokens[i].clone_secret()
+        vaelway.core.resolve_secret_env(
+            mut tok,
+            "admin.bearer_tokens[${i}]",
+            cfg.admin.enabled,
+            { key =>
+                if std.sys.Env.var(key) is .Some(v) {
+                    .Some(v)
+                } else {
+                    dotenv_map.lookup(key)
+                }
+            },
+            mut issues,
+        )
+        cfg.admin.bearer_tokens[i] = tok
+    }
+    issues
+}

@@ -1,0 +1,699 @@
+namespace vaelway.config
+
+/// Dynamic UCL value tree produced by the UCL parser.
+pub enum UclValue {
+    Null
+    Bool(bool)
+    Int(i64)
+    Float(f64)
+    Str(str)
+    Array(Vec<UclValue>)
+    Object(Map<str, UclValue>)
+}
+
+/// UCL parse failure with 1-based line number.
+pub struct UclParseError {
+    pub line: u64
+    pub message: str
+}
+
+/// Parses a UCL document into a root `UclValue.Object`.
+pub fn parse_ucl(input: str) -> Map<str, UclValue> fails { UclParseError } {
+    let p = Parser { src: input.clone(), pos: 0, line: 1 }
+    p.parse_object_body(false)?
+}
+
+priv struct Parser {
+    src: str
+    pos: u64
+    line: u64
+}
+
+priv fn Parser.eof(p: Parser) -> bool {
+    p.pos >= p.src.len()
+}
+
+priv fn Parser.peek(p: Parser) -> u8 {
+    p.src.byte(p.pos)
+}
+
+priv fn Parser.advance(mut p: Parser) -> u8 {
+    let b = p.src.byte(p.pos)
+    p.pos += 1
+    if b == '\n' {
+        p.line += 1
+    }
+    b
+}
+
+priv fn Parser.skip_ws_and_comments(mut p: Parser) {
+    while !p.eof() {
+        let b = p.peek()
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == ';' {
+            let _ = p.advance()
+        } else if b == '#' {
+            while !p.eof() && p.peek() != '\n' {
+                let _ = p.advance()
+            }
+        } else if b == '/' && p.pos + 1 < p.src.len() && p.src.byte(p.pos + 1) == '/' {
+            while !p.eof() && p.peek() != '\n' {
+                let _ = p.advance()
+            }
+        } else {
+            return
+        }
+    }
+}
+
+priv fn Parser.parse_object_body(
+    mut p: Parser,
+    expect_close: bool,
+) -> Map<str, UclValue> fails { UclParseError } {
+    let obj: Map<str, UclValue> = Map.new()
+    loop {
+        p.skip_ws_and_comments()
+        if p.eof() {
+            if expect_close {
+                fail UclParseError { line: p.line, message: "unterminated '{' block" }
+            }
+            return obj
+        }
+        if p.peek() == '}' {
+            if expect_close {
+                let _ = p.advance()
+                return obj
+            }
+            fail UclParseError { line: p.line, message: "unexpected '}'" }
+        }
+
+        let key = p.parse_key()?
+        p.skip_ws_and_comments()
+
+        // Named sub-block syntax: `listeners "http" { ... }`
+        if !p.eof() && (p.peek() == '"' || is_bare_start(p.peek())) {
+            let subkey = p.parse_key()?
+            p.skip_ws_and_comments()
+            if p.eof() || p.peek() != '{' {
+                fail UclParseError {
+                    line: p.line,
+                    message: "expected '{' after named block '${key} \"${subkey}\"'",
+                }
+            }
+            let _ = p.advance()
+            let inner = p.parse_object_body(true)?
+            insert_nested(mut obj, move key, move subkey, UclValue.Object(inner))
+            p.skip_optional_sep()
+            continue
+        }
+
+        // Direct block syntax: `tls { ... }`
+        if !p.eof() && p.peek() == '{' {
+            let _ = p.advance()
+            let inner = p.parse_object_body(true)?
+            obj.insert(move key, UclValue.Object(inner))
+            p.skip_optional_sep()
+            continue
+        }
+
+        // Key-value syntax: `key = value` or `key: value`
+        if !p.eof() && (p.peek() == '=' || p.peek() == ':') {
+            let _ = p.advance()
+        } else {
+            fail UclParseError {
+                line: p.line,
+                message: "expected '=', ':', or '{' after key '${key}'",
+            }
+        }
+
+        let val = p.parse_value()?
+        obj.insert(move key, move val)
+        p.skip_optional_sep()
+    }
+}
+
+priv fn insert_nested(
+    mut obj: Map<str, UclValue>,
+    move outer_key: str,
+    move inner_key: str,
+    move val: UclValue,
+) {
+    if obj.contains(outer_key) {
+        if obj.remove(outer_key) is .Some(existing) {
+            if existing is .Object(inner_map) {
+                inner_map.insert(move inner_key, move val)
+                obj.insert(move outer_key, UclValue.Object(inner_map))
+                return
+            }
+        }
+    }
+    let m: Map<str, UclValue> = Map.new()
+    m.insert(move inner_key, move val)
+    obj.insert(move outer_key, UclValue.Object(m))
+}
+
+priv fn Parser.skip_optional_sep(mut p: Parser) {
+    p.skip_ws_and_comments()
+    if !p.eof() && (p.peek() == ',' || p.peek() == ';') {
+        let _ = p.advance()
+    }
+}
+
+priv fn Parser.parse_key(mut p: Parser) -> str fails { UclParseError } {
+    p.skip_ws_and_comments()
+    if p.eof() {
+        fail UclParseError { line: p.line, message: "unexpected EOF while reading key" }
+    }
+    if p.peek() == '"' {
+        return p.parse_quoted_string()?
+    }
+    let start = p.pos
+    while !p.eof() {
+        let b = p.peek()
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n'
+            || b == '=' || b == ':' || b == '{' || b == '}' || b == ',' || b == ';'
+        {
+            break
+        }
+        let _ = p.advance()
+    }
+    if p.pos == start {
+        fail UclParseError { line: p.line, message: "expected key" }
+    }
+    p.src[start..p.pos].clone()
+}
+
+priv fn Parser.parse_value(mut p: Parser) -> UclValue fails { UclParseError } {
+    p.skip_ws_and_comments()
+    if p.eof() {
+        fail UclParseError { line: p.line, message: "unexpected EOF while reading value" }
+    }
+    let b = p.peek()
+    if b == '"' {
+        return UclValue.Str(p.parse_quoted_string()?)
+    }
+    if b == '{' {
+        let _ = p.advance()
+        let obj = p.parse_object_body(true)?
+        return UclValue.Object(obj)
+    }
+    if b == '[' {
+        return p.parse_array()?
+    }
+
+    // Bare scalar (bool, null, int, float, duration, byte size, ip:port, identifier)
+    let start = p.pos
+    while !p.eof() {
+        let c = p.peek()
+        if c == '\n' || c == '\r' || c == ',' || c == ';' || c == ']' || c == '}' || c == '#' {
+            break
+        }
+        if c == '/' && p.pos + 1 < p.src.len() && p.src.byte(p.pos + 1) == '/' {
+            break
+        }
+        let _ = p.advance()
+    }
+    let raw = p.src[start..p.pos].trim()
+    if raw == "true" || raw == "yes" || raw == "on" {
+        return UclValue.Bool(true)
+    }
+    if raw == "false" || raw == "no" || raw == "off" {
+        return UclValue.Bool(false)
+    }
+    if raw == "null" {
+        return UclValue.Null
+    }
+    let as_int: Option<i64> = try std.num.parse_i64(raw)
+    if as_int is .Some(n) {
+        return UclValue.Int(n)
+    }
+    if raw.contains(".") {
+        let as_f: Option<f64> = try std.num.parse_f64(raw)
+        if as_f is .Some(f) {
+            return UclValue.Float(f)
+        }
+    }
+    UclValue.Str(raw)
+}
+
+priv fn Parser.parse_array(mut p: Parser) -> UclValue fails { UclParseError } {
+    let _ = p.advance() // '['
+    let items: Vec<UclValue> = []
+    loop {
+        p.skip_ws_and_comments()
+        if p.eof() {
+            fail UclParseError { line: p.line, message: "unterminated '[' array" }
+        }
+        if p.peek() == ']' {
+            let _ = p.advance()
+            return UclValue.Array(items)
+        }
+        let v = p.parse_value()?
+        items.push(move v)
+        p.skip_ws_and_comments()
+        if !p.eof() && p.peek() == ',' {
+            let _ = p.advance()
+        }
+    }
+}
+
+priv fn Parser.parse_quoted_string(mut p: Parser) -> str fails { UclParseError } {
+    let _ = p.advance() // opening '"'
+    let out = std.bytes.Bytes.new()
+    while !p.eof() {
+        let b = p.advance()
+        if b == '"' {
+            return out.to_str() catch {
+                std.Malformed { .. } => fail UclParseError { line: p.line, message: "invalid UTF-8 in string" }
+            }
+        }
+        if b == '\\' {
+            if p.eof() {
+                fail UclParseError { line: p.line, message: "unterminated escape in string" }
+            }
+            let esc = p.advance()
+            match esc {
+                'n' => out.push_byte('\n')
+                'r' => out.push_byte('\r')
+                't' => out.push_byte('\t')
+                '"' => out.push_byte('"')
+                '\\' => out.push_byte('\\')
+                _ => out.push_byte(esc)
+            }
+        } else {
+            out.push_byte(b)
+        }
+    }
+    fail UclParseError { line: p.line, message: "unterminated string literal" }
+}
+
+priv fn is_bare_start(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_'
+}
+
+/// Parses a UCL document directly into a `vaelway.core.VaelwayConfig`.
+pub fn load_ucl_config(input: str) -> vaelway.core.VaelwayConfig fails { vaelway.core.VaelwayError } {
+    let root = parse_ucl(input) catch {
+        UclParseError { line, message } => fail vaelway.core.VaelwayError.Config(
+            "UCL parse error on line ${line}: ${message}",
+        )
+    }
+    decode_root(root)
+}
+
+priv fn decode_root(root: Map<str, UclValue>) -> vaelway.core.VaelwayConfig {
+    let cfg = vaelway.core.VaelwayConfig.default()
+
+    if get_int(root, "version") is .Some(v) {
+        cfg.version = v.to_u32()
+    }
+    if get_str(root, "state_dir") is .Some(s) {
+        cfg.state_dir = s
+    }
+
+    // listeners
+    if root.get_view("listeners") is .Some(val) {
+        if val is .Object(lmap) {
+            let names = lmap.keys_view()
+            for i in 0..names.len() {
+                let name = names[i]
+                if lmap.get_view(name) is .Some(lv) {
+                    if lv is .Object(lo) {
+                        cfg.listeners.insert(name.clone(), decode_listener(lo))
+                    }
+                }
+            }
+        }
+    }
+
+    // ip_lists
+    if root.get_view("ip_lists") is .Some(val) {
+        if val is .Object(imap) {
+            let names = imap.keys_view()
+            for i in 0..names.len() {
+                let name = names[i]
+                if imap.get_view(name) is .Some(iv) {
+                    if iv is .Object(io) {
+                        cfg.ip_lists.insert(name.clone(), decode_ip_list(io))
+                    }
+                }
+            }
+        }
+    }
+
+    // services
+    if root.get_view("services") is .Some(val) {
+        if val is .Object(smap) {
+            let names = smap.keys_view()
+            for i in 0..names.len() {
+                let name = names[i]
+                if smap.get_view(name) is .Some(sv) {
+                    if sv is .Object(so) {
+                        cfg.services.insert(name.clone(), decode_service(so))
+                    }
+                }
+            }
+        }
+    }
+
+    // routes
+    if root.get_view("routes") is .Some(val) {
+        if val is .Object(rmap) {
+            let names = rmap.keys_view()
+            for i in 0..names.len() {
+                let name = names[i]
+                if rmap.get_view(name) is .Some(rv) {
+                    if rv is .Object(ro) {
+                        cfg.routes.insert(name.clone(), decode_route(ro))
+                    }
+                }
+            }
+        }
+    }
+
+    // tcp_services
+    if root.get_view("tcp_services") is .Some(val) {
+        if val is .Object(tmap) {
+            let names = tmap.keys_view()
+            for i in 0..names.len() {
+                let name = names[i]
+                if tmap.get_view(name) is .Some(tv) {
+                    if tv is .Object(to_obj) {
+                        cfg.tcp_services.insert(name.clone(), decode_tcp_service(to_obj))
+                    }
+                }
+            }
+        }
+    }
+
+    // tls
+    if root.get_view("tls") is .Some(val) {
+        if val is .Object(to_obj) {
+            if get_bool(to_obj, "fallback_self_signed") is .Some(b) {
+                cfg.tls.fallback_self_signed = b
+            }
+            if get_bool(to_obj, "require_client_cert") is .Some(b) {
+                cfg.tls.require_client_cert = b
+            }
+            if get_str(to_obj, "min_version") is .Some(mv) {
+                if mv == "tls13" {
+                    cfg.tls.min_version = .Tls13
+                }
+            }
+        }
+    }
+
+    // acme
+    if root.get_view("acme") is .Some(val) {
+        if val is .Object(ao) {
+            if get_bool(ao, "enabled") is .Some(b) { cfg.acme.enabled = b }
+            if get_str(ao, "directory_url") is .Some(s) { cfg.acme.directory_url = s }
+            if get_str(ao, "email") is .Some(s) { cfg.acme.email = s }
+            if get_bool(ao, "agree_tos") is .Some(b) { cfg.acme.agree_tos = b }
+            if get_str(ao, "challenge") is .Some(c) {
+                if c == "dns-01" || c == "dns01" {
+                    cfg.acme.challenge = .Dns01
+                } else if c == "tls-alpn-01" {
+                    cfg.acme.challenge = .TlsAlpn01
+                }
+            }
+            cfg.acme.domains = get_str_vec(ao, "domains")
+            if get_int(ao, "renew_before_days") is .Some(d) {
+                cfg.acme.renew_before_days = d.to_u32()
+            }
+        }
+    }
+
+    // admin
+    if root.get_view("admin") is .Some(val) {
+        if val is .Object(ao) {
+            if get_bool(ao, "enabled") is .Some(b) { cfg.admin.enabled = b }
+            if get_str(ao, "bind") is .Some(s) { cfg.admin.bind = s }
+            if get_str(ao, "metrics_path") is .Some(s) { cfg.admin.metrics_path = s }
+            if get_str(ao, "audit_log_path") is .Some(s) { cfg.admin.audit_log_path = s }
+            if get_bool(ao, "allow_insecure_no_auth") is .Some(b) {
+                cfg.admin.allow_insecure_no_auth = b
+            }
+            let toks = get_str_vec(ao, "bearer_tokens")
+            for t in toks {
+                cfg.admin.bearer_tokens.push(vaelway.core.SecretString.new(t.clone()))
+            }
+        }
+    }
+
+    // dashboard
+    if root.get_view("dashboard") is .Some(val) {
+        if val is .Object(do_obj) {
+            if get_bool(do_obj, "enabled") is .Some(b) { cfg.dashboard.enabled = b }
+            if get_str(do_obj, "base_path") is .Some(s) { cfg.dashboard.base_path = s }
+        }
+    }
+
+    // docker
+    if root.get_view("docker") is .Some(val) {
+        if val is .Object(do_obj) {
+            if get_bool(do_obj, "enabled") is .Some(b) { cfg.docker.enabled = b }
+            if get_str(do_obj, "endpoint") is .Some(s) { cfg.docker.endpoint = s }
+            if get_str(do_obj, "label_prefix") is .Some(s) { cfg.docker.label_prefix = s }
+            if get_bool(do_obj, "exposed_by_default") is .Some(b) {
+                cfg.docker.exposed_by_default = b
+            }
+        }
+    }
+
+    // observability
+    if root.get_view("observability") is .Some(val) {
+        if val is .Object(oo) {
+            if get_str(oo, "log_level") is .Some(s) { cfg.observability.log_level = s }
+            if get_bool(oo, "prometheus_enabled") is .Some(b) {
+                cfg.observability.prometheus_enabled = b
+            }
+        }
+    }
+
+    // security
+    if root.get_view("security") is .Some(val) {
+        if val is .Object(so) {
+            cfg.security.trusted_proxies = get_str_vec(so, "trusted_proxies")
+            cfg.security.trusted_proxies_lists = get_str_vec(so, "trusted_proxies_lists")
+            if get_str(so, "default_max_body_bytes") is .Some(raw) {
+                let parsed: Option<vaelway.core.ConfigByteSize> =
+                    try vaelway.core.ConfigByteSize.parse(raw)
+                if parsed is .Some(sz) {
+                    cfg.security.default_max_body_bytes = sz
+                }
+            }
+        }
+    }
+
+    cfg
+}
+
+priv fn decode_listener(o: Map<str, UclValue>) -> vaelway.core.ListenerConfig {
+    let bind = get_str(o, "bind") ?? "0.0.0.0:80"
+    let proto: vaelway.core.ListenerProtocol = match (get_str(o, "protocol") ?? "http") {
+        "https" => .Https
+        "tcp" => .Tcp
+        _ => .Http
+    }
+    let redirect: Option<u16> = match get_int(o, "redirect_https_port") {
+        .Some(p) => .Some(p.to_u16())
+        .None => .None
+    }
+    vaelway.core.ListenerConfig {
+        bind,
+        protocol: proto,
+        tls: get_bool(o, "tls") ?? (proto is .Https),
+        http2: get_bool(o, "http2") ?? true,
+        h2c: get_bool(o, "h2c") ?? false,
+        redirect_https_port: redirect,
+    }
+}
+
+priv fn decode_ip_list(o: Map<str, UclValue>) -> vaelway.core.IpListConfig {
+    let src = get_str(o, "source") ?? "inline"
+    let allow_ca = get_bool(o, "allow_catch_all") ?? false
+    let max_e: u64 = match get_int(o, "max_entries") {
+        .Some(n) => n.to_u64()
+        .None => 50_000
+    }
+    match src {
+        "api" => .Api { max_entries: max_e, allow_catch_all: allow_ca }
+        "file" => .File {
+            path: get_str(o, "path") ?? "",
+            max_entries: max_e,
+            allow_catch_all: allow_ca,
+        }
+        "http" => .Http {
+            url: get_str(o, "url") ?? "",
+            max_entries: max_e,
+            allow_catch_all: allow_ca,
+        }
+        _ => .Inline {
+            cidrs: get_str_vec(o, "cidrs"),
+            allow_catch_all: allow_ca,
+        }
+    }
+}
+
+priv fn decode_service(o: Map<str, UclValue>) -> vaelway.core.ServiceConfig {
+    let proto: vaelway.core.UpstreamProtocol = match (get_str(o, "protocol") ?? "http1") {
+        "http2" => .Http2
+        "h2c" => .H2c
+        "grpc" => .Grpc
+        _ => .Http1
+    }
+    let lb: vaelway.core.LbAlgorithm = match (get_str(o, "lb") ?? "round_robin") {
+        "least_conn" => .LeastConn
+        "ip_hash" => .IpHash
+        "random" => .Random
+        _ => .RoundRobin
+    }
+    let slots: Map<str, vaelway.core.SlotConfig> = Map.new()
+    if o.get_view("slots") is .Some(sv) {
+        if sv is .Object(smap) {
+            let names = smap.keys_view()
+            for i in 0..names.len() {
+                let name = names[i]
+                if smap.get_view(name) is .Some(slv) {
+                    if slv is .Object(slo) {
+                        let w: u8 = match get_int(slo, "weight") {
+                            .Some(n) => n.to_u8()
+                            .None => 100
+                        }
+                        let ups = decode_upstreams(slo)
+                        slots.insert(name.clone(), vaelway.core.SlotConfig { weight: w, upstreams: ups })
+                    }
+                }
+            }
+        }
+    }
+    vaelway.core.ServiceConfig {
+        protocol: proto,
+        lb,
+        preserve_host: get_bool(o, "preserve_host") ?? false,
+        upstream_host: get_str(o, "upstream_host"),
+        slots,
+    }
+}
+
+priv fn decode_upstreams(o: Map<str, UclValue>) -> Vec<vaelway.core.UpstreamConfig> {
+    let out: Vec<vaelway.core.UpstreamConfig> = []
+    if o.get_view("upstreams") is .Some(uv) {
+        if uv is .Array(arr) {
+            for item in arr {
+                if item is .Object(uo) {
+                    let addr = get_str(uo, "address") ?? ""
+                    let w: u32 = match get_int(uo, "weight") {
+                        .Some(n) => n.to_u32()
+                        .None => 1
+                    }
+                    out.push(vaelway.core.UpstreamConfig { address: addr, weight: w })
+                } else if item is .Str(s) {
+                    out.push(vaelway.core.UpstreamConfig { address: s.clone(), weight: 1 })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn decode_route(o: Map<str, UclValue>) -> vaelway.core.HttpRouteConfig {
+    let prio: i32 = match get_int(o, "priority") {
+        .Some(n) => n.to_i32()
+        .None => 0
+    }
+    let ip_filter: Option<vaelway.core.IpFilterConfig> = if o.get_view("ip_filter") is .Some(fv) {
+        if fv is .Object(fo) {
+            .Some(vaelway.core.IpFilterConfig {
+                allow: get_str_vec(fo, "allow"),
+                deny: get_str_vec(fo, "deny"),
+                allow_lists: get_str_vec(fo, "allow_lists"),
+                deny_lists: get_str_vec(fo, "deny_lists"),
+            })
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let rewrite: Option<vaelway.core.PathRewriteConfig> = if o.get_view("rewrite") is .Some(rwv) {
+        if rwv is .Object(rwo) {
+            .Some(vaelway.core.PathRewriteConfig {
+                strip_prefix: get_str(rwo, "strip_prefix"),
+                add_prefix: get_str(rwo, "add_prefix"),
+            })
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    vaelway.core.HttpRouteConfig {
+        priority: prio,
+        hosts: get_str_vec(o, "hosts"),
+        paths: get_str_vec(o, "paths"),
+        methods: get_str_vec(o, "methods"),
+        service: get_str(o, "service") ?? "",
+        rewrite,
+        ip_filter,
+        websocket: get_bool(o, "websocket") ?? false,
+    }
+}
+
+priv fn decode_tcp_service(o: Map<str, UclValue>) -> vaelway.core.TcpServiceConfig {
+    let mode: vaelway.core.TcpTlsMode = match (get_str(o, "mode") ?? "raw") {
+        "sni_passthrough" => .SniPassthrough
+        "postgres" => .Postgres
+        "mysql" => .Mysql
+        "redis" => .Redis
+        _ => .Raw
+    }
+    vaelway.core.TcpServiceConfig {
+        listener: get_str(o, "listener") ?? "",
+        mode,
+        require_tls: get_bool(o, "require_tls") ?? false,
+        sni: get_str_vec(o, "sni"),
+        upstreams: decode_upstreams(o),
+    }
+}
+
+priv fn get_str(o: Map<str, UclValue>, key: str) -> Option<str> {
+    if o.get_view(key) is .Some(v) {
+        if v is .Str(s) {
+            return .Some(s.clone())
+        }
+    }
+    .None
+}
+
+priv fn get_bool(o: Map<str, UclValue>, key: str) -> Option<bool> {
+    if o.get_view(key) is .Some(v) {
+        if v is .Bool(b) {
+            return .Some(b)
+        }
+    }
+    .None
+}
+
+priv fn get_int(o: Map<str, UclValue>, key: str) -> Option<i64> {
+    if o.get_view(key) is .Some(v) {
+        if v is .Int(n) {
+            return .Some(n)
+        }
+    }
+    .None
+}
+
+priv fn get_str_vec(o: Map<str, UclValue>, key: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if o.get_view(key) is .Some(v) {
+        if v is .Array(arr) {
+            for item in arr {
+                if item is .Str(s) {
+                    out.push(s.clone())
+                }
+            }
+        }
+    }
+    out
+}

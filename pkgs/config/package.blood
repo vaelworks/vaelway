@@ -1,0 +1,9 @@
+/// `vaelway.config`: UCL parser, dotenv/env loader, conf.d discovery, and surgical config editor.
+Package {
+    name: "vaelway.config"
+    caps: [.Env, .Fs]
+    deps: [
+        Dep { name: "vaelway.core" }
+        Dep { name: "neotales.dotenv" }
+    ]
+}

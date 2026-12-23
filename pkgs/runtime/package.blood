@@ -1,0 +1,15 @@
+/// `vaelway.runtime`: priority provider merger, certificate lifecycle, and VaelwayRuntime orchestration.
+Package {
+    name: "vaelway.runtime"
+    caps: [.Fs, .Random]
+    test_caps: [.Env, .Fs, .Random]
+    deps: [
+        Dep { name: "vaelway.core" }
+        Dep { name: "vaelway.deploy" }
+        Dep { name: "vaelway.docker" }
+        Dep { name: "vaelway.observability" }
+        Dep { name: "vaelway.tls", caps: [.Fs, .Random] }
+        Dep { name: "vaelway.proxy", caps: [.Fs, .Random] }
+        Dep { name: "vaelway.admin", caps: [.Fs, .Random] }
+    ]
+}

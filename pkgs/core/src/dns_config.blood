@@ -1,0 +1,257 @@
+namespace vaelway.core
+
+/// DNS-01 propagation policy and tagged provider configuration.
+pub struct AcmeDnsConfig {
+    pub propagation_delay: ConfigDuration = ConfigDuration { millis: 5_000 }
+    pub ttl: u32 = 60
+    pub provider: DnsProviderConfig
+}
+
+/// Built-in DNS-01 providers. All credentials are stored as `SecretString`.
+pub enum DnsProviderConfig {
+    Cloudflare {
+        api_token: SecretString
+        zone_id: Option<str> = .None
+        api_base_url: Option<str> = .None
+    }
+    Porkbun {
+        api_key: SecretString
+        secret_api_key: SecretString
+        zone: Option<str> = .None
+        api_base_url: Option<str> = .None
+    }
+    Route53 {
+        access_key_id: SecretString
+        secret_access_key: SecretString
+        session_token: Option<SecretString> = .None
+        hosted_zone_id: Option<str> = .None
+        r#region: str = "us-east-1"
+        api_base_url: Option<str> = .None
+    }
+    AzureDns {
+        subscription_id: str
+        resource_group: str
+        zone_name: str
+        tenant_id: Option<str> = .None
+        client_id: Option<str> = .None
+        client_secret: Option<SecretString> = .None
+        access_token: Option<SecretString> = .None
+        api_base_url: Option<str> = .None
+        token_base_url: Option<str> = .None
+    }
+    GoogleCloudDns {
+        project: str
+        managed_zone: str
+        service_account_json: Option<SecretString> = .None
+        service_account_file: Option<str> = .None
+        access_token: Option<SecretString> = .None
+        api_base_url: Option<str> = .None
+        token_url: Option<str> = .None
+    }
+    Httpreq {
+        endpoint: str = ""
+        present_url: Option<str> = .None
+        cleanup_url: Option<str> = .None
+        auth_header: Option<str> = .None
+        auth_token: Option<SecretString> = .None
+        username: Option<str> = .None
+        password: Option<SecretString> = .None
+        headers: Map<str, SecretString> = Map.new()
+        allow_insecure_http: bool = false
+        allow_private_ips: bool = true
+        timeout: ConfigDuration = ConfigDuration { millis: 15_000 }
+    }
+    Exec {
+        program: str
+        args: Vec<str> = []
+        timeout: ConfigDuration = ConfigDuration { millis: 30_000 }
+        env_allowlist: Vec<str> = []
+        env: Map<str, SecretString> = Map.new()
+    }
+}
+
+/// Returns the canonical provider discriminant name.
+pub fn DnsProviderConfig.provider_name(cfg: DnsProviderConfig) -> str {
+    match cfg {
+        .Cloudflare { .. } => "cloudflare"
+        .Porkbun { .. } => "porkbun"
+        .Route53 { .. } => "route53"
+        .AzureDns { .. } => "azure_dns"
+        .GoogleCloudDns { .. } => "google_cloud_dns"
+        .Httpreq { .. } => "httpreq"
+        .Exec { .. } => "exec"
+    }
+}
+
+/// Validates DNS-01 provider configuration and appends issues.
+pub fn AcmeDnsConfig.validate(cfg: AcmeDnsConfig, mut issues: Vec<ValidationIssue>) {
+    if cfg.ttl == 0 {
+        issues.push(ValidationIssue.new("acme.dns.ttl", "ttl must be > 0"))
+    }
+    match cfg.provider {
+        .Cloudflare { api_token, .. } => {
+            validate_secret("acme.dns.api_token", api_token, mut issues)
+        }
+        .Porkbun { api_key, secret_api_key, .. } => {
+            validate_secret("acme.dns.api_key", api_key, mut issues)
+            validate_secret("acme.dns.secret_api_key", secret_api_key, mut issues)
+        }
+        .Route53 { access_key_id, secret_access_key, session_token, r#region, .. } => {
+            validate_secret("acme.dns.access_key_id", access_key_id, mut issues)
+            validate_secret("acme.dns.secret_access_key", secret_access_key, mut issues)
+            if session_token is .Some(st) {
+                if st.is_redacted_sentinel() {
+                    issues.push(ValidationIssue.new(
+                        "acme.dns.session_token",
+                        "redacted sentinel is not a valid credential",
+                    ))
+                }
+            }
+            if r#region.trim().is_empty() {
+                issues.push(ValidationIssue.new("acme.dns.region", "region must not be empty"))
+            }
+        }
+        .AzureDns { subscription_id, resource_group, zone_name, access_token, client_secret, .. } => {
+            if subscription_id.trim().is_empty() {
+                issues.push(ValidationIssue.new("acme.dns.subscription_id", "field is required"))
+            }
+            if resource_group.trim().is_empty() {
+                issues.push(ValidationIssue.new("acme.dns.resource_group", "field is required"))
+            }
+            if zone_name.trim().is_empty() {
+                issues.push(ValidationIssue.new("acme.dns.zone_name", "field is required"))
+            }
+            if access_token is .Some(t) {
+                validate_secret("acme.dns.access_token", t, mut issues)
+            } else if client_secret is .Some(cs) {
+                validate_secret("acme.dns.client_secret", cs, mut issues)
+            } else {
+                issues.push(ValidationIssue.new(
+                    "acme.dns",
+                    "either access_token or client_secret is required",
+                ))
+            }
+        }
+        .GoogleCloudDns { project, managed_zone, access_token, service_account_json, service_account_file, .. } => {
+            if project.trim().is_empty() {
+                issues.push(ValidationIssue.new("acme.dns.project", "field is required"))
+            }
+            if managed_zone.trim().is_empty() {
+                issues.push(ValidationIssue.new("acme.dns.managed_zone", "field is required"))
+            }
+            if access_token is .None && service_account_json is .None && service_account_file is .None {
+                issues.push(ValidationIssue.new(
+                    "acme.dns",
+                    "one of access_token, service_account_json, or service_account_file is required",
+                ))
+            }
+        }
+        .Httpreq { endpoint, present_url, cleanup_url, auth_token, password, .. } => {
+            let has_both = present_url is .Some(_) && cleanup_url is .Some(_)
+            if endpoint.trim().is_empty() && !has_both {
+                issues.push(ValidationIssue.new(
+                    "acme.dns.endpoint",
+                    "endpoint is required unless both present_url and cleanup_url are set",
+                ))
+            }
+            if auth_token is .Some(t) {
+                if t.is_redacted_sentinel() {
+                    issues.push(ValidationIssue.new(
+                        "acme.dns.auth_token",
+                        "redacted sentinel is not a valid credential",
+                    ))
+                }
+            }
+            if password is .Some(p) {
+                if p.is_redacted_sentinel() {
+                    issues.push(ValidationIssue.new(
+                        "acme.dns.password",
+                        "redacted sentinel is not a valid credential",
+                    ))
+                }
+            }
+        }
+        .Exec { program, .. } => {
+            if program.trim().is_empty() {
+                issues.push(ValidationIssue.new("acme.dns.program", "field is required"))
+            }
+        }
+    }
+}
+
+priv fn validate_secret(path: str, secret: SecretString, mut issues: Vec<ValidationIssue>) {
+    if secret.is_empty() {
+        issues.push(ValidationIssue.new(path.clone(), "field is required"))
+    } else if secret.is_redacted_sentinel() {
+        issues.push(ValidationIssue.new(
+            path.clone(),
+            "redacted sentinel '[REDACTED]' is not a valid credential",
+        ))
+    }
+}
+
+/// Restores `[REDACTED]` DNS credentials from `prev` only when the provider discriminant matches.
+pub fn preserve_dns_secrets(
+    move cur: DnsProviderConfig,
+    prev: DnsProviderConfig,
+) -> DnsProviderConfig {
+    match (cur, prev) {
+        (
+            .Cloudflare { api_token, zone_id, api_base_url },
+            .Cloudflare { api_token: prev_tok, .. },
+        ) => {
+            let tok = if api_token.is_redacted_sentinel() {
+                prev_tok.clone_secret()
+            } else {
+                api_token
+            }
+            .Cloudflare { api_token: tok, zone_id, api_base_url }
+        }
+        (
+            .Porkbun { api_key, secret_api_key, zone, api_base_url },
+            .Porkbun { api_key: pk, secret_api_key: psk, .. },
+        ) => {
+            let k = if api_key.is_redacted_sentinel() { pk.clone_secret() } else { api_key }
+            let sk = if secret_api_key.is_redacted_sentinel() {
+                psk.clone_secret()
+            } else {
+                secret_api_key
+            }
+            .Porkbun { api_key: k, secret_api_key: sk, zone, api_base_url }
+        }
+        (
+            .Route53 { access_key_id, secret_access_key, session_token, hosted_zone_id, r#region, api_base_url },
+            .Route53 { access_key_id: pak, secret_access_key: psk, session_token: pst, .. },
+        ) => {
+            let ak = if access_key_id.is_redacted_sentinel() {
+                pak.clone_secret()
+            } else {
+                access_key_id
+            }
+            let sk = if secret_access_key.is_redacted_sentinel() {
+                psk.clone_secret()
+            } else {
+                secret_access_key
+            }
+            let st: Option<SecretString> = match (session_token, pst) {
+                (.Some(cur_st), .Some(old_st)) => {
+                    if cur_st.is_redacted_sentinel() {
+                        .Some(old_st.clone_secret())
+                    } else {
+                        .Some(cur_st)
+                    }
+                }
+                (other, _) => other
+            }
+            .Route53 {
+                access_key_id: ak,
+                secret_access_key: sk,
+                session_token: st,
+                hosted_zone_id,
+                r#region,
+                api_base_url,
+            }
+        }
+        (other, _) => other
+    }
+}

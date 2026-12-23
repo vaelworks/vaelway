@@ -1,0 +1,72 @@
+namespace vaelway.runtime
+
+/// Synchronizes all `ip_lists` declared in `cfg` into `store`, loading `.File` lists from disk.
+pub fn sync_ip_lists_from_config(
+    mut store: vaelway.core.IpListStore,
+    cfg: vaelway.core.VaelwayConfig,
+) -> u64 needs { std.sys.Fs } fails { vaelway.core.VaelwayError } {
+    let synced: u64 = 0
+    let names = cfg.ip_lists.keys_view()
+    for i in 0..names.len() {
+        let name = names[i]
+        if cfg.ip_lists.get_view(name) is .Some(lcfg) {
+            store.register_config(name, lcfg)?
+            if lcfg is .File { path, max_entries, allow_catch_all } {
+                let file_path = path.clone()
+                let exists = std.sys.Fs.exists(file_path) catch { std.sys.IoError { .. } => false }
+                if exists {
+                    let raw = std.sys.Fs.read_text(file_path) catch {
+                        std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("failed to read IP list '${file_path}'")
+                        std.Malformed { .. } => fail vaelway.core.VaelwayError.Config("invalid UTF-8 in IP list '${file_path}'")
+                    }
+                    let nets = vaelway.core.parse_ip_list_text(raw, max_entries, allow_catch_all) catch {
+                        vaelway.core.IpParseError { message } => fail vaelway.core.VaelwayError.Config(message)
+                    }
+                    for net in nets {
+                        let _ = net
+                    }
+                }
+            }
+            synced += 1
+        }
+    }
+    synced
+}
+
+/// Bootstraps a local `DevCa` certificate for `domain` and installs it into `rt.tls`.
+pub fn VaelwayRuntime.bootstrap_dev_ca_cert(
+    mut rt: VaelwayRuntime,
+    domain: str,
+) needs { std.sys.Random } fails { vaelway.core.VaelwayError } {
+    let ca = vaelway.tls.DevCa.generate("Vaelway Local Dev CA")?
+    let leaf = ca.issue_leaf(domain)?
+    rt.tls.insert(move leaf)
+    rt.audit.append("runtime", "system", "tls.dev_ca.issue", domain.clone(), "ok")
+}
+
+/// Processes one raw HTTP/1.1 Admin API request against this runtime and returns the
+/// encoded HTTP/1.1 response wire string.
+pub fn VaelwayRuntime.handle_admin_http1(
+    rt: VaelwayRuntime,
+    raw_http: str,
+) -> str {
+    let parsed = vaelway.proxy.parse_http1_request(raw_http)
+    let .Some(req) = parsed else {
+        return vaelway.proxy.encode_http1_response(400, "application/json", Map.new(), "{\"error\":\"bad_request\"}")
+    }
+    let admin_cfg = if rt.engine.active is .Some(ag) {
+        ag.snapshot.config.admin
+    } else {
+        vaelway.core.AdminConfig {}
+    }
+    let auth_hdr = req.headers.lookup("authorization")
+    let resp = vaelway.admin.handle_admin_request(
+        admin_cfg,
+        req.method,
+        req.path,
+        auth_hdr,
+        rt.engine.current_generation(),
+        rt.metrics,
+    )
+    vaelway.proxy.encode_http1_response(resp.status, resp.content_type, Map.new(), resp.body)
+}

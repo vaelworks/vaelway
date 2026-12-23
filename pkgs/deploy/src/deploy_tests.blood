@@ -1,0 +1,106 @@
+namespace vaelway.deploy
+
+test "deployment_manager_promote_shift_rollback_and_health_gate" {
+    let mgr = DeploymentManager.new()
+    let init_w: Map<str, u8> = Map.new()
+    init_w.insert("blue", 100)
+    init_w.insert("green", 0)
+    mgr.sync_service("api", init_w)
+
+    // Syncing a new canary slot on an already-managed service must start it at weight 0
+    let disc: Map<str, u8> = Map.new()
+    disc.insert("blue", 50)
+    disc.insert("green", 50)
+    disc.insert("canary", 50)
+    mgr.sync_service("api", disc)
+    if mgr.weights.get_view("api") is .Some(w) {
+        assert (w.lookup("blue") ?? 99) == 100
+        assert (w.lookup("canary") ?? 99) == 0
+    } else {
+        assert false
+    }
+
+    // Shift that does not sum to 100 must fail
+    let bad_w: Map<str, u8> = Map.new()
+    bad_w.insert("blue", 60)
+    bad_w.insert("green", 20)
+    let bad_res: Option<str> = try mgr.shift("api", bad_w, "bad")
+    assert bad_res is .None
+
+    // Valid shift 80/20
+    let shift_w: Map<str, u8> = Map.new()
+    shift_w.insert("blue", 80)
+    shift_w.insert("green", 20)
+    shift_w.insert("canary", 0)
+    let rev1 = mgr.shift("api", shift_w, "canary 20%") catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert rev1 == "rev-1"
+
+    // Unhealthy promote must be rejected by health gate
+    let blocked: Option<str> = try mgr.promote("api", "green", false, "promote green")
+    assert blocked is .None
+
+    // Healthy promote succeeds
+    let rev2 = mgr.promote("api", "green", true, "promote green") catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert rev2 == "rev-2"
+
+    // Rollback restores 80/20
+    let rev3 = mgr.rollback("api", "auto-rollback") catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert rev3 == "rev-3"
+    if mgr.weights.get_view("api") is .Some(w) {
+        assert (w.lookup("blue") ?? 99) == 80
+        assert (w.lookup("green") ?? 99) == 20
+    } else {
+        assert false
+    }
+}
+
+test "auto_rollback_threshold_evaluation" {
+    let cfg = vaelway.core.AutoRollbackConfig {
+        enabled: true,
+        error_rate_threshold: 0.05,
+        min_requests: 20,
+        consecutive_failures: 5,
+    }
+    assert !should_auto_rollback(cfg, 10, 5, 2)
+    assert should_auto_rollback(cfg, 100, 6, 0)
+    assert should_auto_rollback(cfg, 1, 1, 5)
+}
+
+test "auto_rollback_recorder_isolates_generations_and_serializes_ledger" {
+    let cfg = vaelway.core.AutoRollbackConfig {
+        enabled: true,
+        error_rate_threshold: 0.5,
+        min_requests: 4,
+        consecutive_failures: 3,
+    }
+    let rec = AutoRollbackRecorder.new()
+    assert !rec.record("api", 1, true, cfg)
+    assert !rec.record("api", 1, true, cfg)
+    // Generation bump resets consecutive failure counter
+    assert !rec.record("api", 2, true, cfg)
+    assert !rec.record("api", 2, true, cfg)
+    assert rec.record("api", 2, true, cfg)
+
+    let ledger = RevisionLedger.new()
+    let w: Map<str, u8> = Map.new()
+    w.insert("blue", 100)
+    let _ = ledger.record("api", "promote", w, 2, "release")
+    let jsonl = ledger.to_jsonl()
+    assert jsonl.contains("\"revision_id\":\"rev-1\"")
+    assert jsonl.contains("\"blue\":100")
+}

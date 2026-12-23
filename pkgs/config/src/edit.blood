@@ -1,0 +1,98 @@
+namespace vaelway.config
+
+/// Resolves the default configuration file path following Vaelway's lookup order:
+/// 1. Explicit `--config` argument
+/// 2. `VAELWAY_CONFIG` environment variable
+/// 3. Existing `./vaelway.ucl`
+/// 4. Existing `/etc/vaelway/vaelway.ucl`
+pub fn resolve_config_path(explicit: Option<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    if explicit is .Some(p) {
+        if !p.trim().is_empty() {
+            return .Some(p.clone())
+        }
+    }
+    if std.sys.Env.var("VAELWAY_CONFIG") is .Some(env_p) {
+        if !env_p.trim().is_empty() {
+            return .Some(env_p)
+        }
+    }
+    let local_exists = std.sys.Fs.exists("./vaelway.ucl") catch { std.sys.IoError { .. } => false }
+    if local_exists {
+        return .Some("./vaelway.ucl")
+    }
+    let etc_exists = std.sys.Fs.exists("/etc/vaelway/vaelway.ucl") catch {
+        std.sys.IoError { .. } => false
+    }
+    if etc_exists {
+        return .Some("/etc/vaelway/vaelway.ucl")
+    }
+    .None
+}
+
+/// Surgically inserts or updates an `admin.users` entry in raw UCL text without
+/// interpolating `${VAR}` references or stripping unrelated comments.
+pub fn upsert_admin_user_ucl(
+    raw_ucl: str,
+    username: str,
+    password_hash: str,
+    role: str,
+) -> str {
+    let entry_block = "  users \"${username}\" {\n    password_hash = \"${password_hash}\"\n    role = \"${role}\"\n  }\n"
+    if raw_ucl.trim().is_empty() {
+        return "version = 1\n\nadmin {\n  enabled = true\n${entry_block}}\n"
+    }
+    // Remove existing block for this username if present, then insert inside `admin {`
+    let cleaned = remove_admin_user_ucl(raw_ucl, username)
+    let admin_idx = cleaned.find("admin {") catch {
+        NotFound { .. } => {
+            return "${cleaned}\nadmin {\n${entry_block}}\n"
+        }
+    }
+    let insert_pos = admin_idx + 7
+    let before = cleaned[0..insert_pos]
+    let after = cleaned[insert_pos..cleaned.len()]
+    "${before}\n${entry_block}${after}"
+}
+
+/// Surgically removes an `admin.users` block for `username` from raw UCL text,
+/// preserving unrelated comments and `${VAR}` references.
+pub fn remove_admin_user_ucl(raw_ucl: str, username: str) -> str {
+    let marker = "users \"${username}\""
+    let lines = raw_ucl.lines()
+    let kept: Vec<str> = []
+    let skipping = false
+    let depth: i64 = 0
+
+    for line in lines {
+        if !skipping && line.contains(marker) {
+            skipping = true
+            depth = count_braces(line)
+            if depth <= 0 && line.contains("}") {
+                skipping = false
+            }
+            continue
+        }
+        if skipping {
+            depth += count_braces(line)
+            if depth <= 0 {
+                skipping = false
+            }
+            continue
+        }
+        kept.push(line.clone())
+    }
+    std.text.join(kept, "\n")
+}
+
+priv fn count_braces(line: str) -> i64 {
+    let d: i64 = 0
+    for i in 0..line.len() {
+        let b = line.byte(i)
+        if b == '{' {
+            d += 1
+        } else if b == '}' {
+            d -= 1
+        }
+    }
+    d
+}

@@ -1,0 +1,6 @@
+/// `vaelway.core`: declarative config AST, validation, SecretString, IP/CIDR matcher,
+/// RuntimeSnapshot, and JSON Schema.
+Package {
+    name: "vaelway.core"
+    caps: []
+}

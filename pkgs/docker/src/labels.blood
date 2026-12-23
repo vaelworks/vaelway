@@ -1,0 +1,204 @@
+namespace vaelway.docker
+
+/// Parses `vaelway.*` Docker container labels into a `ConfigPatch` (priority `PRIORITY_DOCKER = 200`).
+///
+/// Supported label keys (with configurable `prefix`, default `"vaelway"`):
+/// - `<prefix>.enable = "true"|"false"`
+/// - `<prefix>.service = "<name>"`
+/// - `<prefix>.slot = "<slot>"` (defaults to `"default"`)
+/// - `<prefix>.port = "<port>"`
+/// - `<prefix>.host = "<host>"` (comma-separated)
+/// - `<prefix>.path = "<path>"` (comma-separated, defaults to `"/{*rest}"`)
+/// - `<prefix>.priority = "<int>"`
+/// - `<prefix>.route = "<route_name>"`
+pub fn parse_container_labels(
+    prefix: str,
+    container_name: str,
+    container_ip: str,
+    exposed_by_default: bool,
+    labels: Map<str, str>,
+) -> Option<vaelway.core.ConfigPatch> {
+    let enable_key = "${prefix}.enable"
+    let enabled = if labels.get_view(enable_key) is .Some(v) {
+        let lower = vaelway.core.ascii_lower(v.trim())
+        lower == "true" || lower == "1" || lower == "yes"
+    } else {
+        exposed_by_default
+    }
+    if !enabled {
+        return .None
+    }
+
+    let svc_name = if labels.get_view("${prefix}.service") is .Some(v) {
+        v.to_owned()
+    } else {
+        container_name.clone()
+    }
+    let slot_name = if labels.get_view("${prefix}.slot") is .Some(v) {
+        v.to_owned()
+    } else {
+        "default"
+    }
+    let port = if labels.get_view("${prefix}.port") is .Some(v) {
+        v.to_owned()
+    } else {
+        "8080"
+    }
+
+    let patch = vaelway.core.ConfigPatch.empty("docker", vaelway.core.PRIORITY_DOCKER)
+
+    let slots: Map<str, vaelway.core.SlotConfig> = Map.new()
+    slots.insert(
+        slot_name,
+        vaelway.core.SlotConfig {
+            weight: 100,
+            upstreams: [
+                vaelway.core.UpstreamConfig {
+                    address: "${container_ip}:${port}",
+                    weight: 1,
+                }
+            ],
+        },
+    )
+    patch.services.insert(svc_name.clone(), vaelway.core.ServiceConfig { slots })
+
+    if labels.lookup("${prefix}.host") is .Some(hosts_raw) {
+        let hosts: Vec<str> = []
+        for h in hosts_raw.split(",") {
+            let t = h.trim()
+            if !t.is_empty() {
+                hosts.push(t)
+            }
+        }
+        let paths: Vec<str> = if labels.lookup("${prefix}.path") is .Some(paths_raw) {
+            let ps: Vec<str> = []
+            for p in paths_raw.split(",") {
+                let t = p.trim()
+                if !t.is_empty() {
+                    ps.push(t)
+                }
+            }
+            ps
+        } else {
+            ["/{*rest}"]
+        }
+        let priority: i32 = if labels.get_view("${prefix}.priority") is .Some(pr) {
+            let parsed: Option<i64> = try std.num.parse_i64(pr.trim())
+            match parsed {
+                .Some(n) => n.to_i32()
+                .None => 0
+            }
+        } else {
+            0
+        }
+        let route_name = if labels.get_view("${prefix}.route") is .Some(r) {
+            r.to_owned()
+        } else {
+            svc_name.clone()
+        }
+        patch.routes.insert(
+            route_name,
+            vaelway.core.HttpRouteConfig {
+                priority,
+                hosts,
+                paths,
+                service: svc_name,
+            },
+        )
+    }
+
+    // Optional L4 TCP service labels (`vaelway.tcp.listener`, `vaelway.tcp.mode`, `vaelway.tcp.port`)
+    if labels.lookup("${prefix}.tcp.listener") is .Some(listener_name) {
+        let tcp_name = labels.lookup("${prefix}.tcp.service") ?? container_name.clone()
+        let tcp_port = labels.lookup("${prefix}.tcp.port") ?? port.clone()
+        let mode_raw = labels.lookup("${prefix}.tcp.mode") ?? "raw"
+        let mode: vaelway.core.TcpTlsMode = match vaelway.core.ascii_lower(mode_raw.trim()) {
+            "sni_passthrough" => .SniPassthrough
+            "postgres" => .Postgres
+            "mysql" => .Mysql
+            "redis" => .Redis
+            _ => .Raw
+        }
+        let req_tls = if labels.lookup("${prefix}.tcp.require_tls") is .Some(v) {
+            vaelway.core.ascii_lower(v.trim()) == "true"
+        } else {
+            false
+        }
+        let sni: Vec<str> = if labels.lookup("${prefix}.tcp.sni") is .Some(raw_sni) {
+            let out: Vec<str> = []
+            for s in raw_sni.split(",") {
+                let t = s.trim()
+                if !t.is_empty() {
+                    out.push(t)
+                }
+            }
+            out
+        } else {
+            []
+        }
+        patch.tcp_services.insert(
+            tcp_name,
+            vaelway.core.TcpServiceConfig {
+                listener: listener_name,
+                mode,
+                require_tls: req_tls,
+                sni,
+                upstreams: [
+                    vaelway.core.UpstreamConfig {
+                        address: "${container_ip}:${tcp_port}",
+                        weight: 1,
+                    }
+                ],
+            },
+        )
+    }
+
+    .Some(patch)
+}
+
+/// Container metadata snapshot used by `reconcile_containers`.
+pub struct DiscoveredContainer {
+    pub name: str
+    pub ip: str
+    pub labels: Map<str, str>
+}
+
+/// Reconciles a batch of discovered Docker containers into a single priority-200 `ConfigPatch`.
+pub fn reconcile_containers(
+    prefix: str,
+    exposed_by_default: bool,
+    containers: Vec<DiscoveredContainer>,
+) -> vaelway.core.ConfigPatch {
+    let combined = vaelway.core.ConfigPatch.empty("docker", vaelway.core.PRIORITY_DOCKER)
+    for c in containers {
+        if parse_container_labels(prefix, c.name, c.ip, exposed_by_default, c.labels) is .Some(p) {
+            let skeys = clone_str_keys(p.services.keys_view())
+            for k in skeys {
+                if p.services.remove(k) is .Some(svc) {
+                    combined.services.insert(k.clone(), move svc)
+                }
+            }
+            let rkeys = clone_str_keys(p.routes.keys_view())
+            for k in rkeys {
+                if p.routes.remove(k) is .Some(rt) {
+                    combined.routes.insert(k.clone(), move rt)
+                }
+            }
+            let tkeys = clone_str_keys(p.tcp_services.keys_view())
+            for k in tkeys {
+                if p.tcp_services.remove(k) is .Some(tcp) {
+                    combined.tcp_services.insert(k.clone(), move tcp)
+                }
+            }
+        }
+    }
+    combined
+}
+
+priv fn clone_str_keys(keys: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in keys {
+        out.push(k.clone())
+    }
+    out
+}

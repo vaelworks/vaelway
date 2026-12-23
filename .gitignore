@@ -1,5 +1,6 @@
 /target
 /.cargo-targets
+/.blood/
 vaelway-state/
 *.pem
 *.key

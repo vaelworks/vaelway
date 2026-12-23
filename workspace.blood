@@ -1,0 +1,21 @@
+Workspace {
+    members: [
+        "pkgs/*",
+        "vendor/blood/lib/dotenv",
+        "vendor/blood/lib/args",
+        "vendor/blood/lib/uuid",
+        "vendor/blood/lib/asn1",
+        "vendor/blood/lib/crypto",
+        "vendor/blood/lib/x509",
+        "vendor/blood/lib/age",
+        "vendor/blood/lib/retry",
+        "vendor/blood/lib/resilience",
+        "vendor/blood/lib/exec",
+        "vendor/blood/lib/os/env",
+        "vendor/blood/lib/aws/auth",
+        "vendor/blood/lib/azure/auth",
+        "vendor/blood/lib/gcp/auth",
+        "vendor/blood/lib/docker/engine",
+        "vendor/blood/lib/test_containers_lite",
+    ]
+}

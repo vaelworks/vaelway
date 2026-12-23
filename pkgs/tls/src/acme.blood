@@ -1,0 +1,103 @@
+namespace vaelway.tls
+
+/// Status of an ACME RFC 8555 certificate order.
+@derive(Copy, Eq)
+pub enum AcmeOrderStatus {
+    Pending
+    Ready
+    Processing
+    Valid
+    Invalid
+}
+
+/// DNS-01 TXT record specification for an ACME challenge.
+pub struct Dns01ChallengeRecord {
+    pub domain: str
+    pub fqdn: str
+    pub txt_value: str
+    pub ttl: u32
+}
+
+/// Computes the DNS-01 TXT digest (`base64url(sha256(key_authorization))`).
+pub fn dns01_txt_value(key_authorization: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(key_authorization).view_of())
+    base64url_encode(digest)
+}
+
+/// Runs a DNS-01 challenge lifecycle with a guaranteed cleanup invariant:
+/// `cleanup` is ALWAYS invoked after `present` succeeds, whether `validate`
+/// succeeds or fails.
+pub fn run_dns01_with_cleanup<E>(
+    record: Dns01ChallengeRecord,
+    present: Dns01ChallengeRecord -> () fails E,
+    validate: Dns01ChallengeRecord -> () fails E,
+    cleanup: Dns01ChallengeRecord -> (),
+) fails E {
+    present(record)?
+    defer cleanup(record)
+    validate(record)?
+}
+
+/// Encodes bytes using unpadded URL-safe Base64 (RFC 4648 §5).
+pub fn base64url_encode(input: [u8]) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_"
+    let out = std.bytes.Bytes.with_capacity((input.len() * 4) / 3 + 4)
+    let i: u64 = 0
+    while i < input.len() {
+        let b0 = input[i].to_u32()
+        let has1 = i + 1 < input.len()
+        let has2 = i + 2 < input.len()
+        let b1: u32 = if has1 { input[i + 1].to_u32() } else { 0 }
+        let b2: u32 = if has2 { input[i + 2].to_u32() } else { 0 }
+
+        out.push_byte(alphabet.byte(((b0 >> 2) & 0x3f).to_u64()))
+        out.push_byte(alphabet.byte((((b0 & 0x03) << 4) | ((b1 >> 4) & 0x0f)).to_u64()))
+        if has1 {
+            out.push_byte(alphabet.byte((((b1 & 0x0f) << 2) | ((b2 >> 6) & 0x03)).to_u64()))
+        }
+        if has2 {
+            out.push_byte(alphabet.byte((b2 & 0x3f).to_u64()))
+        }
+        i += 3
+    }
+    out.to_str() catch { std.Malformed { .. } => "invalid" }
+}
+
+/// Computes an OIDC PKCE S256 `code_challenge` from a `code_verifier`.
+pub fn pkce_s256_challenge(code_verifier: str) -> str {
+    let digest = std.crypto.sha256(std.bytes.of_str(code_verifier).view_of())
+    base64url_encode(digest)
+}
+
+/// Decoded JWT claims validated against `JwtAuthConfig`.
+pub struct ValidatedJwtClaims {
+    pub sub: str
+    pub iss: str
+    pub aud: str
+    pub exp: u64
+}
+
+/// Validates JWT claim invariants (`iss`, `aud`, `exp` vs `now_unix_secs`).
+pub fn validate_jwt_claims(
+    cfg: vaelway.core.JwtAuthConfig,
+    claims: ValidatedJwtClaims,
+    now_unix_secs: u64,
+) fails { vaelway.core.VaelwayError } {
+    if claims.exp <= now_unix_secs {
+        fail vaelway.core.VaelwayError.Auth("JWT token has expired")
+    }
+    if cfg.issuer is .Some(expected_iss) {
+        if claims.iss != expected_iss {
+            fail vaelway.core.VaelwayError.Auth(
+                "JWT issuer mismatch: expected '${expected_iss}', got '${claims.iss}'",
+            )
+        }
+    }
+    if cfg.audience is .Some(expected_aud) {
+        if claims.aud != expected_aud {
+            fail vaelway.core.VaelwayError.Auth(
+                "JWT audience mismatch: expected '${expected_aud}', got '${claims.aud}'",
+            )
+        }
+    }
+}

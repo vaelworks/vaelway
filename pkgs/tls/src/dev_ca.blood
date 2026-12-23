@@ -1,0 +1,155 @@
+namespace vaelway.tls
+
+/// Local Development CA backed by `neotales.x509` Ed25519 keys.
+pub struct DevCa {
+    pub ca_cert_pem: str
+    pub ca_key_pem: vaelway.core.SecretString
+}
+
+/// Generates a new self-signed Vaelway Development Root CA (Ed25519).
+pub fn DevCa.generate(common_name: str) -> DevCa needs { std.sys.Random } fails { vaelway.core.VaelwayError } {
+    let key = neotales.x509.PrivateKey.generate_ed25519() catch {
+        _ => fail vaelway.core.VaelwayError.Tls("failed to generate Dev CA Ed25519 key")
+    }
+    let dn = neotales.x509.DistinguishedName.new()
+        .organization("Vaelway Local Dev CA")
+        .common_name(common_name)
+    let nb = neotales.x509.UtcTime.new(2025, 1, 1, 0, 0, 0) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("invalid not_before time")
+    }
+    let na = neotales.x509.UtcTime.new(2035, 1, 1, 0, 0, 0) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("invalid not_after time")
+    }
+    let validity = neotales.x509.Validity.new(nb, na) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("invalid validity interval")
+    }
+    let builder = neotales.x509.CertificateBuilder.root_ca(dn, validity)
+    let cert = builder.self_sign(key) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("failed to self-sign Dev CA certificate")
+    }
+    let key_pem = key.to_pkcs8_pem() catch {
+        _ => fail vaelway.core.VaelwayError.Tls("failed to encode Dev CA private key PEM")
+    }
+    DevCa {
+        ca_cert_pem: cert.to_pem(),
+        ca_key_pem: vaelway.core.SecretString.new(move key_pem),
+    }
+}
+
+/// Issues a leaf TLS server certificate for `domain` signed by this `DevCa`.
+pub fn DevCa.issue_leaf(
+    ca: DevCa,
+    domain: str,
+) -> CertificateRecord needs { std.sys.Random } fails { vaelway.core.VaelwayError } {
+    let ca_cert = neotales.x509.Certificate.from_pem(ca.ca_cert_pem) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("failed to parse Dev CA cert PEM")
+    }
+    let ca_key = neotales.x509.PrivateKey.from_pkcs8_pem(ca.ca_key_pem.expose()) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("failed to parse Dev CA key PEM")
+    }
+    let issuer = neotales.x509.Issuer.new(move ca_cert, move ca_key) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("failed to construct Dev CA issuer")
+    }
+    let leaf_key = neotales.x509.PrivateKey.generate_ed25519() catch {
+        _ => fail vaelway.core.VaelwayError.Tls("failed to generate leaf Ed25519 key")
+    }
+    let dn = neotales.x509.DistinguishedName.new().common_name(domain)
+    let nb = neotales.x509.UtcTime.new(2025, 1, 1, 0, 0, 0) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("invalid not_before time")
+    }
+    let na = neotales.x509.UtcTime.new(2030, 1, 1, 0, 0, 0) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("invalid not_after time")
+    }
+    let validity = neotales.x509.Validity.new(nb, na) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("invalid validity interval")
+    }
+    let sans: Vec<neotales.x509.SubjectAltName> = [neotales.x509.SubjectAltName.Dns(domain.clone())]
+    let builder = neotales.x509.CertificateBuilder.tls_server(dn, sans, validity)
+    let leaf_cert = issuer.issue(builder, leaf_key.public_key()) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("failed to issue leaf certificate for '${domain}'")
+    }
+    let leaf_key_pem = leaf_key.to_pkcs8_pem() catch {
+        _ => fail vaelway.core.VaelwayError.Tls("failed to encode leaf private key PEM")
+    }
+    CertificateRecord {
+        domain: domain.clone(),
+        cert_pem: leaf_cert.to_pem(),
+        key_pem: vaelway.core.SecretString.new(move leaf_key_pem),
+        issuer: "dev-ca",
+    }
+}
+
+/// Filesystem certificate store supporting optional `neotales.age` encryption at rest.
+pub struct FileCertStore {
+    pub dir: str
+    pub age_passphrase: Option<vaelway.core.SecretString> = .None
+}
+
+/// Creates a new `FileCertStore` rooted at `dir`.
+pub fn FileCertStore.new(move dir: str) -> FileCertStore {
+    FileCertStore { dir }
+}
+
+/// Saves a `CertificateRecord` to disk (`<domain>.crt` and `<domain>.key` or `.key.age`).
+pub fn FileCertStore.save(
+    store: FileCertStore,
+    rec: CertificateRecord,
+) needs { std.sys.Fs, std.sys.Random } fails { vaelway.core.VaelwayError } {
+    std.sys.Fs.make_dir_all(store.dir) catch {
+        std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("failed to create cert store dir '${store.dir}'")
+    }
+    let safe_name = sanitize_domain_filename(rec.domain)
+    let cert_path = std.path.join(store.dir, "${safe_name}.crt")
+    std.sys.write_text(cert_path, rec.cert_pem) catch {
+        std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("failed to write '${cert_path}'")
+    }
+    if store.age_passphrase is .Some(pass) {
+        let key_path = std.path.join(store.dir, "${safe_name}.key.age")
+        let sealed = seal_pem_with_passphrase(pass.expose(), rec.key_pem.expose())?
+        std.sys.Fs.write(key_path, sealed) catch {
+            std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("failed to write '${key_path}'")
+        }
+    } else {
+        let key_path = std.path.join(store.dir, "${safe_name}.key")
+        std.sys.write_text(key_path, rec.key_pem.expose()) catch {
+            std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("failed to write '${key_path}'")
+        }
+    }
+}
+
+/// Loads a `CertificateRecord` for `domain` from disk.
+pub fn FileCertStore.load(
+    store: FileCertStore,
+    domain: str,
+) -> CertificateRecord needs { std.sys.Fs } fails { vaelway.core.VaelwayError } {
+    let safe_name = sanitize_domain_filename(domain)
+    let cert_path = std.path.join(store.dir, "${safe_name}.crt")
+    let cert_pem = std.sys.Fs.read_text(cert_path) catch {
+        std.sys.IoError { .. } => fail vaelway.core.VaelwayError.NotFound("certificate not found for '${domain}'")
+        std.Malformed { .. } => fail vaelway.core.VaelwayError.Tls("invalid UTF-8 in '${cert_path}'")
+    }
+    let key_pem = if store.age_passphrase is .Some(pass) {
+        let key_path = std.path.join(store.dir, "${safe_name}.key.age")
+        let sealed = std.sys.Fs.read(key_path) catch {
+            std.sys.IoError { .. } => fail vaelway.core.VaelwayError.NotFound("encrypted key not found for '${domain}'")
+        }
+        unseal_pem_with_passphrase(pass.expose(), sealed.view_of())?
+    } else {
+        let key_path = std.path.join(store.dir, "${safe_name}.key")
+        std.sys.Fs.read_text(key_path) catch {
+            std.sys.IoError { .. } => fail vaelway.core.VaelwayError.NotFound("key not found for '${domain}'")
+            std.Malformed { .. } => fail vaelway.core.VaelwayError.Tls("invalid UTF-8 in '${key_path}'")
+        }
+    }
+    CertificateRecord {
+        domain: domain.clone(),
+        cert_pem,
+        key_pem: vaelway.core.SecretString.new(move key_pem),
+        issuer: "file-store",
+    }
+}
+
+priv fn sanitize_domain_filename(domain: str) -> str {
+    let lower = vaelway.core.ascii_lower(domain.trim())
+    lower.replace("*", "_wildcard_")
+}

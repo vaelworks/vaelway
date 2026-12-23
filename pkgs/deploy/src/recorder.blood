@@ -1,0 +1,74 @@
+namespace vaelway.deploy
+
+/// Per-service, per-slot-generation request/error window for automatic rollback decisions.
+pub struct SlotWindowCounters {
+    pub generation: u64
+    pub total_requests: u64 = 0
+    pub error_requests: u64 = 0
+    pub consecutive_failures: u32 = 0
+}
+
+/// Tracks live request outcomes per service/slot generation and evaluates auto-rollback triggers.
+pub struct AutoRollbackRecorder {
+    pub windows: Map<str, SlotWindowCounters> = Map.new()
+}
+
+/// Creates a new `AutoRollbackRecorder`.
+pub fn AutoRollbackRecorder.new() -> AutoRollbackRecorder {
+    AutoRollbackRecorder {}
+}
+
+/// Records one HTTP outcome (`is_error == true` for 5xx/connect failure) for `(service, generation)`
+/// and returns `true` if `cfg`'s auto-rollback threshold has been tripped.
+pub fn AutoRollbackRecorder.record(
+    mut rec: AutoRollbackRecorder,
+    service: str,
+    generation: u64,
+    is_error: bool,
+    cfg: vaelway.core.AutoRollbackConfig,
+) -> bool {
+    let cur = match rec.windows.remove(service) {
+        .Some(w) => {
+            if w.generation == generation {
+                w
+            } else {
+                // Generation bumped: reset counters for isolation
+                SlotWindowCounters { generation }
+            }
+        }
+        .None => SlotWindowCounters { generation }
+    }
+    let total = cur.total_requests + 1
+    let errs = if is_error { cur.error_requests + 1 } else { cur.error_requests }
+    let consec = if is_error { cur.consecutive_failures + 1 } else { 0 }
+    rec.windows.insert(
+        service.clone(),
+        SlotWindowCounters {
+            generation,
+            total_requests: total,
+            error_requests: errs,
+            consecutive_failures: consec,
+        },
+    )
+    should_auto_rollback(cfg, total, errs, consec)
+}
+
+/// Serializes the revision ledger as newline-delimited JSON (`ledger.jsonl`).
+pub fn RevisionLedger.to_jsonl(ledger: RevisionLedger) -> str {
+    let lines: Vec<str> = []
+    for e in ledger.entries {
+        let w_parts: Vec<str> = []
+        let keys = e.weights.keys_view()
+        for i in 0..keys.len() {
+            let k = keys[i]
+            if e.weights.lookup(k) is .Some(v) {
+                w_parts.push("\"${k}\":${v}")
+            }
+        }
+        let w_json = std.text.join(w_parts, ",")
+        lines.push(
+            "{\"revision_id\":\"${e.revision_id}\",\"service\":\"${e.service}\",\"action\":\"${e.action}\",\"generation\":${e.generation},\"reason\":\"${e.reason}\",\"weights\":{${w_json}}}",
+        )
+    }
+    std.text.join(lines, "\n")
+}

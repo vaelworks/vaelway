@@ -1,0 +1,230 @@
+namespace vaelway.deploy
+
+/// A single revision entry in the append-only deployment ledger.
+pub struct RevisionEntry {
+    pub revision_id: str
+    pub service: str
+    pub action: str
+    pub weights: Map<str, u8>
+    pub generation: u64
+    pub reason: str
+}
+
+/// Append-only deployment revision ledger supporting rollback target lookup.
+pub struct RevisionLedger {
+    pub entries: Vec<RevisionEntry> = []
+    pub next_seq: u64 = 1
+}
+
+/// Creates a new empty `RevisionLedger`.
+pub fn RevisionLedger.new() -> RevisionLedger {
+    RevisionLedger {}
+}
+
+/// Records a new revision and returns its generated revision ID (e.g. `"rev-1"`).
+pub fn RevisionLedger.record(
+    mut ledger: RevisionLedger,
+    move service: str,
+    move action: str,
+    weights: Map<str, u8>,
+    generation: u64,
+    move reason: str,
+) -> str {
+    let rev_id = "rev-${ledger.next_seq}"
+    ledger.next_seq += 1
+    let cloned_w = clone_weight_map(weights)
+    ledger.entries.push(RevisionEntry {
+        revision_id: rev_id.clone(),
+        service,
+        action,
+        weights: cloned_w,
+        generation,
+        reason,
+    })
+    rev_id
+}
+
+/// Finds the previous revision's weights for `service` (skipping the most recent entry).
+pub fn RevisionLedger.previous_weights(
+    ledger: RevisionLedger,
+    service: str,
+) -> Option<Map<str, u8>> {
+    let seen_latest = false
+    let i = ledger.entries.len()
+    while i > 0 {
+        i -= 1
+        let e = ledger.entries[i]
+        if e.service == service {
+            if !seen_latest {
+                seen_latest = true
+            } else {
+                return .Some(clone_weight_map(e.weights))
+            }
+        }
+    }
+    .None
+}
+
+/// Clones a `Map<str, u8>` weight map.
+pub fn clone_weight_map(src: Map<str, u8>) -> Map<str, u8> {
+    let out: Map<str, u8> = Map.new()
+    let keys = src.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if src.lookup(k) is .Some(v) {
+            out.insert(k.clone(), v)
+        }
+    }
+    out
+}
+
+/// Authoritative Blue/Green slot manager.
+///
+/// Enforces Vaelway invariants:
+/// - Slot weights are authoritative and survive discovery merges.
+/// - `promote` and `shift` require live weights to sum to exactly 100.
+/// - A new slot added to an already-managed service starts at weight 0.
+pub struct DeploymentManager {
+    pub weights: Map<str, Map<str, u8>> = Map.new()
+    pub generations: Map<str, u64> = Map.new()
+    pub ledger: RevisionLedger = RevisionLedger.new()
+}
+
+/// Creates a new `DeploymentManager`.
+pub fn DeploymentManager.new() -> DeploymentManager {
+    DeploymentManager {}
+}
+
+/// Initializes a service's slot weights if not already managed.
+/// If already managed, any newly introduced slot starts at weight 0 (authoritative weights invariant).
+pub fn DeploymentManager.sync_service(
+    mut mgr: DeploymentManager,
+    service: str,
+    discovered_slots: Map<str, u8>,
+) {
+    if mgr.weights.contains(service) {
+        if mgr.weights.remove(service) is .Some(existing) {
+            let dkeys = discovered_slots.keys_view()
+            for i in 0..dkeys.len() {
+                let sname = dkeys[i]
+                if !existing.contains(sname) {
+                    existing.insert(sname.clone(), 0)
+                }
+            }
+            mgr.weights.insert(service.clone(), move existing)
+        }
+    } else {
+        mgr.weights.insert(service.clone(), clone_weight_map(discovered_slots))
+        mgr.generations.insert(service.clone(), 1)
+    }
+}
+
+/// Shifts traffic weights for `service` after verifying they sum to exactly 100.
+pub fn DeploymentManager.shift(
+    mut mgr: DeploymentManager,
+    service: str,
+    target_weights: Map<str, u8>,
+    move reason: str,
+) -> str fails { vaelway.core.VaelwayError } {
+    if !mgr.weights.contains(service) {
+        fail vaelway.core.VaelwayError.NotFound("service '${service}' is not managed")
+    }
+    let total: u32 = 0
+    let keys = target_weights.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if target_weights.lookup(k) is .Some(w) {
+            total += w.to_u32()
+        }
+    }
+    if total != 100 {
+        fail vaelway.core.VaelwayError.Deploy(
+            "shift weights for '${service}' must sum to 100 (got ${total})",
+        )
+    }
+
+    let next_gen = (mgr.generations.lookup(service) ?? 0) + 1
+    mgr.generations.insert(service.clone(), next_gen)
+    mgr.weights.insert(service.clone(), clone_weight_map(target_weights))
+    mgr.ledger.record(service.clone(), "shift", target_weights, next_gen, move reason)
+}
+
+/// Promotes `target_slot` to 100% weight and sets all other slots of `service` to 0%,
+/// enforcing the pre-promotion health gate (`slot_healthy` must be `true`).
+pub fn DeploymentManager.promote(
+    mut mgr: DeploymentManager,
+    service: str,
+    target_slot: str,
+    slot_healthy: bool,
+    move reason: str,
+) -> str fails { vaelway.core.VaelwayError } {
+    if !slot_healthy {
+        fail vaelway.core.VaelwayError.HealthGate(
+            "cannot promote unhealthy slot '${target_slot}' on service '${service}'",
+        )
+    }
+    if !mgr.weights.contains(service) {
+        fail vaelway.core.VaelwayError.NotFound("service '${service}' is not managed")
+    }
+    let next_w: Map<str, u8> = Map.new()
+    let found_slot = false
+    if mgr.weights.get_view(service) is .Some(cur) {
+        let skeys = cur.keys_view()
+        for i in 0..skeys.len() {
+            let sname = skeys[i]
+            if sname == target_slot {
+                found_slot = true
+                next_w.insert(sname.clone(), 100)
+            } else {
+                next_w.insert(sname.clone(), 0)
+            }
+        }
+    }
+    if !found_slot {
+        fail vaelway.core.VaelwayError.NotFound(
+            "slot '${target_slot}' does not exist on service '${service}'",
+        )
+    }
+    let next_gen = (mgr.generations.lookup(service) ?? 0) + 1
+    mgr.generations.insert(service.clone(), next_gen)
+    mgr.weights.insert(service.clone(), clone_weight_map(next_w))
+    mgr.ledger.record(service.clone(), "promote", next_w, next_gen, move reason)
+}
+
+/// Rolls `service` back to the previous revision's slot weights from the ledger.
+pub fn DeploymentManager.rollback(
+    mut mgr: DeploymentManager,
+    service: str,
+    move reason: str,
+) -> str fails { vaelway.core.VaelwayError } {
+    let prev = mgr.ledger.previous_weights(service)
+    if prev is .Some(prev_w) {
+        let next_gen = (mgr.generations.lookup(service) ?? 0) + 1
+        mgr.generations.insert(service.clone(), next_gen)
+        mgr.weights.insert(service.clone(), clone_weight_map(prev_w))
+        return mgr.ledger.record(service.clone(), "rollback", prev_w, next_gen, move reason)
+    }
+    fail vaelway.core.VaelwayError.Deploy(
+        "no previous revision available to roll back service '${service}'",
+    )
+}
+
+/// Evaluates whether an auto-rollback should trigger given error/request counts.
+pub fn should_auto_rollback(
+    cfg: vaelway.core.AutoRollbackConfig,
+    total_requests: u64,
+    error_requests: u64,
+    consecutive_failures: u32,
+) -> bool {
+    if !cfg.enabled {
+        return false
+    }
+    if consecutive_failures >= cfg.consecutive_failures {
+        return true
+    }
+    if total_requests < cfg.min_requests || total_requests == 0 {
+        return false
+    }
+    let rate = error_requests.to_f64() / total_requests.to_f64()
+    rate >= cfg.error_rate_threshold
+}

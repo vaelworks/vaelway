@@ -1,0 +1,207 @@
+namespace vaelway.proxy
+
+/// Result of matching an incoming HTTP request against a `RuntimeSnapshot`.
+pub struct RouteMatch {
+    pub route_name: str
+    pub service_name: str
+    pub rewritten_path: str
+    pub priority: i32
+}
+
+/// Matches `(host, method, path, headers)` against `hosts` using exact host ->
+/// most-specific wildcard host -> fallback `"*"` host buckets, evaluating routes
+/// in priority-descending order.
+pub fn match_http_route(
+    hosts: vaelway.core.CompiledHttpHosts,
+    host: str,
+    method: str,
+    path: str,
+    headers: Map<str, str>,
+) -> Option<RouteMatch> {
+    let norm_host = strip_host_port(vaelway.core.ascii_lower(host.trim()))
+    let norm_method = vaelway.core.ascii_upper(method.trim())
+
+    // 1. Exact host bucket
+    if hosts.exact.get_view(norm_host) is .Some(bucket) {
+        if match_bucket(bucket, norm_method, path, headers) is .Some(m) {
+            return .Some(m)
+        }
+    }
+
+    // 2. Wildcard host buckets (most specific first)
+    for w in hosts.wildcards {
+        if host_matches_wildcard(norm_host, w.host_pattern) {
+            if match_bucket(w, norm_method, path, headers) is .Some(m) {
+                return .Some(m)
+            }
+        }
+    }
+
+    // 3. Fallback "*" bucket
+    match_bucket(hosts.fallback, norm_method, path, headers)
+}
+
+priv fn strip_host_port(host: str) -> str {
+    if host.starts_with("[") {
+        if (try host.find("]")) is .Ok(idx) {
+            return host[0..(idx + 1)].clone()
+        }
+        return host.clone()
+    }
+    if (try host.find(":")) is .Ok(idx) {
+        return host[0..idx].clone()
+    }
+    host.clone()
+}
+
+priv fn host_matches_wildcard(host: str, pattern: str) -> bool {
+    if !pattern.starts_with("*.") {
+        return host == pattern
+    }
+    let suffix = pattern[1..pattern.len()] // includes leading '.'
+    host.len() > suffix.len() && host.ends_with(suffix)
+}
+
+priv fn match_bucket(
+    bucket: vaelway.core.CompiledHostBucket,
+    method: str,
+    path: str,
+    headers: Map<str, str>,
+) -> Option<RouteMatch> {
+    for rt in bucket.routes {
+        if !method_matches(rt.methods.view_of(), method) {
+            continue
+        }
+        if !paths_match(rt.paths.view_of(), path) {
+            continue
+        }
+        if !headers_match(rt.headers, headers) {
+            continue
+        }
+        let rewritten = apply_path_rewrite(path, rt.strip_prefix, rt.add_prefix)
+        return .Some(RouteMatch {
+            route_name: rt.name.clone(),
+            service_name: rt.service.clone(),
+            rewritten_path: rewritten,
+            priority: rt.priority,
+        })
+    }
+    .None
+}
+
+priv fn method_matches(allowed: [str], method: str) -> bool {
+    if allowed.len() == 0 {
+        return true
+    }
+    for m in allowed {
+        if m == method {
+            return true
+        }
+    }
+    false
+}
+
+priv fn paths_match(patterns: [str], path: str) -> bool {
+    if patterns.len() == 0 {
+        return true
+    }
+    for pat in patterns {
+        if path_matches_pattern(pat, path) {
+            return true
+        }
+    }
+    false
+}
+
+/// Matches a `matchit`-style path pattern (`/exact`, `/prefix/{*rest}`, `/users/{id}`).
+pub fn path_matches_pattern(pattern: str, path: str) -> bool {
+    if pattern == "/" && path == "/" {
+        return true
+    }
+    if pattern == "/{*rest}" || pattern == "*" {
+        return true
+    }
+    if pattern.contains("{*") {
+        let brace = pattern.find("{*") catch { NotFound { .. } => pattern.len() }
+        let prefix = pattern[0..brace]
+        if prefix.ends_with("/") {
+            let trimmed = prefix[0..(prefix.len() - 1)]
+            return path == trimmed || path.starts_with(prefix)
+        }
+        return path.starts_with(prefix)
+    }
+    pattern == path
+}
+
+priv fn headers_match(required: Map<str, str>, actual: Map<str, str>) -> bool {
+    let keys = required.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if required.get_view(k) is .Some(expected) {
+            if actual.get_view(k) is .Some(got) {
+                if got != expected {
+                    return false
+                }
+            } else {
+                return false
+            }
+        }
+    }
+    true
+}
+
+/// Applies `strip_prefix` and `add_prefix` path rewrites.
+pub fn apply_path_rewrite(
+    path: str,
+    strip_prefix: Option<str>,
+    add_prefix: Option<str>,
+) -> str {
+    let cur = path.clone()
+    if strip_prefix is .Some(sp) {
+        if !sp.is_empty() && cur.starts_with(sp) {
+            let rest = cur[sp.len()..cur.len()].clone()
+            cur = if rest.is_empty() { "/" } else { rest }
+        }
+    }
+    if add_prefix is .Some(ap) {
+        if !ap.is_empty() {
+            cur = "${ap}${cur}"
+        }
+    }
+    cur
+}
+
+/// Generic Cell Rate Algorithm (GCRA) token-bucket rate limiter state.
+pub struct GcraLimiter {
+    pub emission_interval_ms: u64
+    pub delay_tolerance_ms: u64
+    pub tat_by_key: Map<str, u64> = Map.new()
+}
+
+/// Creates a `GcraLimiter` for `per_second` requests/sec with optional `burst`.
+pub fn GcraLimiter.new(per_second: u64, burst: u64) -> GcraLimiter {
+    let rate = if per_second == 0 { 1 } else { per_second }
+    let emission = 1_000 / rate
+    let interval = if emission == 0 { 1 } else { emission }
+    let tol = interval * burst
+    GcraLimiter {
+        emission_interval_ms: interval,
+        delay_tolerance_ms: tol,
+    }
+}
+
+/// Checks and records one request for `key` at timestamp `now_ms`. Returns `true` if allowed.
+pub fn GcraLimiter.check(mut lim: GcraLimiter, key: str, now_ms: u64) -> bool {
+    let tat = lim.tat_by_key.lookup(key) ?? now_ms
+    let allow_at = if tat > lim.delay_tolerance_ms {
+        tat - lim.delay_tolerance_ms
+    } else {
+        0
+    }
+    if now_ms < allow_at {
+        return false
+    }
+    let base = if tat > now_ms { tat } else { now_ms }
+    lim.tat_by_key.insert(key.clone(), base + lim.emission_interval_ms)
+    true
+}

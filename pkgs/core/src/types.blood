@@ -1,0 +1,311 @@
+namespace vaelway.core
+
+/// Public serialization marker; never valid as an operational credential.
+pub const REDACTED_SENTINEL: str = "[REDACTED]"
+
+/// Secret string wrapper that redacts its value in display/serialization.
+@derive(Eq)
+pub struct SecretString {
+    priv raw: str
+}
+
+/// Wraps a secret string value.
+pub fn SecretString.new(move value: str) -> SecretString {
+    SecretString { raw: value }
+}
+
+/// Returns an empty secret string.
+pub fn SecretString.empty() -> SecretString {
+    SecretString { raw: "" }
+}
+
+/// Exposes the underlying secret string slice.
+pub fn SecretString.expose(s: SecretString) -> view str {
+    s.raw
+}
+
+/// Returns an owned copy of the underlying secret string.
+pub fn SecretString.expose_owned(s: SecretString) -> str {
+    s.raw.clone()
+}
+
+/// Returns `true` if the underlying secret is empty.
+pub fn SecretString.is_empty(s: SecretString) -> bool {
+    s.raw.is_empty()
+}
+
+/// Returns the byte length of the underlying secret.
+pub fn SecretString.len(s: SecretString) -> u64 {
+    s.raw.len()
+}
+
+/// Returns the redacted display representation.
+pub fn SecretString.display(s: SecretString) -> str {
+    let _ = s.raw.len()
+    REDACTED_SENTINEL.clone()
+}
+
+/// Returns `true` if the secret equals the `[REDACTED]` sentinel.
+pub fn SecretString.is_redacted_sentinel(s: SecretString) -> bool {
+    s.raw == REDACTED_SENTINEL
+}
+
+/// Clones the secret string.
+pub fn SecretString.clone_secret(s: SecretString) -> SecretString {
+    SecretString { raw: s.raw.clone() }
+}
+
+/// Replaces the underlying secret value.
+pub fn SecretString.set(mut s: SecretString, move value: str) {
+    s.raw = value
+}
+
+/// Failure raised when parsing a duration or byte-size scalar fails.
+pub struct ScalarParseError {
+    pub message: str
+}
+
+/// Human-friendly duration supporting integer milliseconds or strings such as
+/// `"500ms"`, `"30s"`, `"2m"`, `"24h"`, and `"7d"`.
+@derive(Copy, Eq)
+pub struct ConfigDuration {
+    pub millis: u64 = 0
+}
+
+/// Creates a `ConfigDuration` from whole milliseconds.
+pub fn ConfigDuration.from_millis(ms: u64) -> ConfigDuration {
+    ConfigDuration { millis: ms }
+}
+
+/// Creates a `ConfigDuration` from whole seconds.
+pub fn ConfigDuration.from_secs(secs: u64) -> ConfigDuration {
+    ConfigDuration { millis: secs * 1_000 }
+}
+
+/// Returns the duration in whole milliseconds.
+pub fn ConfigDuration.as_millis(d: ConfigDuration) -> u64 {
+    d.millis
+}
+
+/// Returns the duration in whole seconds (truncated).
+pub fn ConfigDuration.as_secs(d: ConfigDuration) -> u64 {
+    d.millis / 1_000
+}
+
+/// Returns `true` if the duration is zero.
+pub fn ConfigDuration.is_zero(d: ConfigDuration) -> bool {
+    d.millis == 0
+}
+
+/// Formats a `ConfigDuration` in canonical human-readable form.
+pub fn ConfigDuration.to_string(d: ConfigDuration) -> str {
+    if d.millis == 0 {
+        return "0s"
+    }
+    if d.millis % 1_000 == 0 {
+        let secs = d.millis / 1_000
+        if secs % 86_400 == 0 {
+            return "${secs / 86_400}d"
+        }
+        if secs % 3_600 == 0 {
+            return "${secs / 3_600}h"
+        }
+        if secs % 60 == 0 {
+            return "${secs / 60}m"
+        }
+        return "${secs}s"
+    }
+    "${d.millis}ms"
+}
+
+/// Parses a duration string (`"500ms"`, `"30s"`, `"2m"`, `"24h"`, `"7d"`, or integer ms).
+pub fn ConfigDuration.parse(raw: str) -> ConfigDuration fails { ScalarParseError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail ScalarParseError { message: "duration string cannot be empty" }
+    }
+    let plain: Option<u64> = try std.num.parse_u64(s)
+    if plain is .Some(ms) {
+        return ConfigDuration { millis: ms }
+    }
+
+    let split_idx = find_unit_start(s)
+    if split_idx == 0 {
+        fail ScalarParseError { message: "missing numeric value in duration '${raw}'" }
+    }
+    if split_idx >= s.len() {
+        fail ScalarParseError { message: "invalid duration '${raw}'" }
+    }
+
+    let num_part = strip_underscores(s[0..split_idx].clone())
+    let value = std.num.parse_u64(num_part) catch {
+        std.Malformed { .. } => fail ScalarParseError { message: "invalid duration number in '${raw}'" }
+        std.Overflow { .. } => fail ScalarParseError { message: "duration overflow in '${raw}'" }
+    }
+
+    let unit = ascii_lower(s[split_idx..s.len()].trim())
+    let mult: u64 = match unit {
+        "ms" => 1
+        "s" => 1_000
+        "m" => 60_000
+        "h" => 3_600_000
+        "d" => 86_400_000
+        _ => fail ScalarParseError {
+            message: "unsupported duration unit '${unit}' in '${raw}' (expected ms, s, m, h, or d)"
+        }
+    }
+
+    if value > std.u64.MAX / mult {
+        fail ScalarParseError { message: "duration overflow in '${raw}'" }
+    }
+    ConfigDuration { millis: value * mult }
+}
+
+/// Human-friendly byte size supporting integer bytes or strings such as
+/// `"512b"`, `"64kib"`, `"10mb"`, and `"1gb"`.
+@derive(Copy, Eq)
+pub struct ConfigByteSize {
+    pub bytes: u64 = 0
+}
+
+/// Creates a `ConfigByteSize` from a raw byte count.
+pub fn ConfigByteSize.from_bytes(bytes: u64) -> ConfigByteSize {
+    ConfigByteSize { bytes }
+}
+
+/// Returns the raw byte count.
+pub fn ConfigByteSize.as_u64(sz: ConfigByteSize) -> u64 {
+    sz.bytes
+}
+
+/// Formats a `ConfigByteSize` in canonical human-readable form.
+pub fn ConfigByteSize.to_string(sz: ConfigByteSize) -> str {
+    let kib: u64 = 1_024
+    let mib: u64 = 1_024 * 1_024
+    let gib: u64 = 1_024 * 1_024 * 1_024
+    let kb: u64 = 1_000
+    let mb: u64 = 1_000_000
+    let gb: u64 = 1_000_000_000
+    let v = sz.bytes
+    if v == 0 {
+        return "0b"
+    }
+    if v % gib == 0 {
+        return "${v / gib}gib"
+    }
+    if v % gb == 0 {
+        return "${v / gb}gb"
+    }
+    if v % mib == 0 {
+        return "${v / mib}mib"
+    }
+    if v % mb == 0 {
+        return "${v / mb}mb"
+    }
+    if v % kib == 0 {
+        return "${v / kib}kib"
+    }
+    if v % kb == 0 {
+        return "${v / kb}kb"
+    }
+    "${v}b"
+}
+
+/// Parses a byte size string (`"512b"`, `"64kib"`, `"10mb"`, `"1gb"`, or integer bytes).
+pub fn ConfigByteSize.parse(raw: str) -> ConfigByteSize fails { ScalarParseError } {
+    let s = raw.trim()
+    if s.is_empty() {
+        fail ScalarParseError { message: "byte size string cannot be empty" }
+    }
+    let plain: Option<u64> = try std.num.parse_u64(s)
+    if plain is .Some(bytes) {
+        return ConfigByteSize { bytes }
+    }
+
+    let split_idx = find_unit_start(s)
+    if split_idx == 0 {
+        fail ScalarParseError { message: "missing numeric value in byte size '${raw}'" }
+    }
+    if split_idx >= s.len() {
+        fail ScalarParseError { message: "invalid byte size '${raw}'" }
+    }
+
+    let num_part = strip_underscores(s[0..split_idx].clone())
+    let value = std.num.parse_u64(num_part) catch {
+        std.Malformed { .. } => fail ScalarParseError { message: "invalid byte size number in '${raw}'" }
+        std.Overflow { .. } => fail ScalarParseError { message: "byte size overflow in '${raw}'" }
+    }
+
+    let unit = ascii_lower(s[split_idx..s.len()].trim())
+    let mult: u64 = match unit {
+        "b" => 1
+        "k" | "kb" => 1_000
+        "kib" => 1_024
+        "m" | "mb" => 1_000_000
+        "mib" => 1_024 * 1_024
+        "g" | "gb" => 1_000_000_000
+        "gib" => 1_024 * 1_024 * 1_024
+        "t" | "tb" => 1_000_000_000_000
+        "tib" => 1_024 * 1_024 * 1_024 * 1_024
+        _ => fail ScalarParseError {
+            message: "unsupported byte size unit '${unit}' in '${raw}' (expected b, kb, kib, mb, mib, gb, gib, tb, or tib)"
+        }
+    }
+
+    if value > std.u64.MAX / mult {
+        fail ScalarParseError { message: "byte size overflow in '${raw}'" }
+    }
+    ConfigByteSize { bytes: value * mult }
+}
+
+priv fn find_unit_start(s: str) -> u64 {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let is_digit = b >= '0' && b <= '9'
+        if !is_digit && b != '_' {
+            return i
+        }
+        i += 1
+    }
+    s.len()
+}
+
+priv fn strip_underscores(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b != '_' {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Converts ASCII uppercase letters to lowercase.
+pub fn ascii_lower(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}
+
+/// Converts ASCII lowercase letters to uppercase.
+pub fn ascii_upper(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'a' && b <= 'z' {
+            out.push_byte(b - 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => s.clone() }
+}

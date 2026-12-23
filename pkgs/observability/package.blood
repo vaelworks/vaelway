@@ -1,0 +1,8 @@
+/// `vaelway.observability`: Prometheus metrics, tamper-evident audit hash chain, and structured logging.
+Package {
+    name: "vaelway.observability"
+    caps: []
+    deps: [
+        Dep { name: "vaelway.core" }
+    ]
+}

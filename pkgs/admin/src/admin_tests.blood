@@ -1,0 +1,77 @@
+namespace vaelway.admin
+
+test "admin_bearer_auth_and_probes" {
+    let cfg = vaelway.core.AdminConfig {
+        enabled: true,
+        bind: "127.0.0.1:9090",
+        bearer_tokens: [vaelway.core.SecretString.new("top-secret")],
+    }
+    let reg = vaelway.observability.MetricsRegistry.new()
+    reg.inc_counter("vaelway_requests_total", 5)
+
+    // Probes do not require auth
+    let hz = handle_admin_request(cfg, "GET", "/healthz", .None, 2, reg)
+    assert hz.status == 200
+
+    let rz = handle_admin_request(cfg, "GET", "/readyz", .None, 2, reg)
+    assert rz.status == 200
+    assert rz.body.contains("\"generation\":2")
+
+    // Control plane rejects missing/wrong bearer token
+    let unauth = handle_admin_request(cfg, "GET", "/api/v1/status", .None, 2, reg)
+    assert unauth.status == 401
+
+    let ok = handle_admin_request(cfg, "GET", "/api/v1/status", .Some("Bearer top-secret"), 2, reg)
+    assert ok.status == 200
+    assert ok.body.contains("\"generation\":2")
+}
+
+test "trusted_proxy_checks_direct_peer_cidr" {
+    let tp = vaelway.core.TrustedProxyAuthConfig {
+        enabled: true,
+        trusted_cidrs: ["10.0.0.0/8"],
+    }
+    let hdrs: Map<str, str> = Map.new()
+    hdrs.insert("x-vaelspire-user", "alice")
+    hdrs.insert("x-vaelspire-role", "admin")
+
+    let trusted_peer = vaelway.core.parse_ip_addr("10.1.2.3") catch {
+        vaelway.core.IpParseError { .. } => return
+    }
+    let id = authenticate_trusted_proxy(tp, trusted_peer, hdrs)
+    assert id is .Some(_)
+
+    let untrusted_peer = vaelway.core.parse_ip_addr("203.0.113.5") catch {
+        vaelway.core.IpParseError { .. } => return
+    }
+    let denied = authenticate_trusted_proxy(tp, untrusted_peer, hdrs)
+    assert denied is .None
+}
+
+test "password_hash_verify_and_signed_session_cookies" {
+    let hashed = hash_password("correct-horse-battery", "salt1234", 1_000) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert verify_password("correct-horse-battery", hashed)
+    assert !verify_password("wrong-password", hashed)
+
+    let sec = vaelway.core.SecretString.new("session-signing-secret")
+    let tok = issue_session_token(sec, "alice", "admin", 1_000, 3_600)
+    let claims = verify_session_token(sec, tok, 2_000)
+    let .Some(c) = claims else {
+        assert false
+        return
+    }
+    assert c.username == "alice"
+    assert c.role == "admin"
+    // Expired token rejected
+    assert verify_session_token(sec, tok, 5_000) is .None
+    // Tampered token rejected
+    assert verify_session_token(sec, "${tok}x", 2_000) is .None
+
+    let html = dashboard_html("/ui")
+    assert html.contains("Vaelway Control Plane")
+}

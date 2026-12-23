@@ -1,0 +1,240 @@
+namespace vaelway.core
+
+/// A single entry in an API-managed or dynamic IP list with optional expiry timestamp (ms).
+pub struct DynamicIpEntry {
+    pub cidr: str
+    pub net: IpNet
+    pub expires_at_ms: Option<u64> = .None
+    pub reason: str = ""
+}
+
+/// Runtime store for named IP lists (`inline`, `file`, `http`, `api`) supporting
+/// per-entry TTLs, `max_entries` caps, and compiled `CompiledIpList` lookups.
+pub struct IpListStore {
+    pub lists: Map<str, Vec<DynamicIpEntry>> = Map.new()
+    pub compiled: Map<str, CompiledIpList> = Map.new()
+    pub max_entries: Map<str, u64> = Map.new()
+    pub allow_catch_all: Map<str, bool> = Map.new()
+}
+
+/// Creates a new empty `IpListStore`.
+pub fn IpListStore.new() -> IpListStore {
+    IpListStore {}
+}
+
+/// Registers a named IP list from its declarative `IpListConfig`.
+pub fn IpListStore.register_config(
+    mut store: IpListStore,
+    name: str,
+    cfg: IpListConfig,
+) fails { VaelwayError } {
+    match cfg {
+        .Inline { cidrs, allow_catch_all } => {
+            store.max_entries.insert(name.clone(), 100_000)
+            store.allow_catch_all.insert(name.clone(), allow_catch_all)
+            let entries: Vec<DynamicIpEntry> = []
+            for c in cidrs {
+                let net = parse_ip_entry(c, allow_catch_all) catch {
+                    IpParseError { message } => fail VaelwayError.Config(message)
+                }
+                entries.push(DynamicIpEntry { cidr: c.clone(), net })
+            }
+            store.lists.insert(name.clone(), move entries)
+            store.recompile(name)
+        }
+        .File { max_entries, allow_catch_all, .. } => {
+            store.max_entries.insert(name.clone(), max_entries)
+            store.allow_catch_all.insert(name.clone(), allow_catch_all)
+            if !store.lists.contains(name) {
+                store.lists.insert(name.clone(), [])
+                store.recompile(name)
+            }
+        }
+        .Http { max_entries, allow_catch_all, .. } => {
+            store.max_entries.insert(name.clone(), max_entries)
+            store.allow_catch_all.insert(name.clone(), allow_catch_all)
+            if !store.lists.contains(name) {
+                store.lists.insert(name.clone(), [])
+                store.recompile(name)
+            }
+        }
+        .Api { max_entries, allow_catch_all } => {
+            store.max_entries.insert(name.clone(), max_entries)
+            store.allow_catch_all.insert(name.clone(), allow_catch_all)
+            if !store.lists.contains(name) {
+                store.lists.insert(name.clone(), [])
+                store.recompile(name)
+            }
+        }
+    }
+}
+
+/// Upserts a CIDR entry into an API-managed IP list with optional `expires_at_ms` TTL.
+pub fn IpListStore.upsert_entry(
+    mut store: IpListStore,
+    list_name: str,
+    cidr: str,
+    expires_at_ms: Option<u64>,
+    move reason: str,
+) fails { VaelwayError } {
+    if !store.lists.contains(list_name) {
+        fail VaelwayError.NotFound("IP list '${list_name}' does not exist")
+    }
+    let allow_ca = store.allow_catch_all.lookup(list_name) ?? false
+    let max_e = store.max_entries.lookup(list_name) ?? 50_000
+    let net = parse_ip_entry(cidr, allow_ca) catch {
+        IpParseError { message } => fail VaelwayError.Config(message)
+    }
+
+    let entries = store.lists.remove(list_name) ?? []
+    let updated: Vec<DynamicIpEntry> = []
+    let replaced = false
+    for e in move entries {
+        if e.net == net {
+            updated.push(DynamicIpEntry {
+                cidr: cidr.clone(),
+                net,
+                expires_at_ms,
+                reason: reason.clone(),
+            })
+            replaced = true
+        } else {
+            updated.push(move e)
+        }
+    }
+    if !replaced {
+        if updated.len() >= max_e {
+            store.lists.insert(list_name.clone(), move updated)
+            fail VaelwayError.Conflict(
+                "IP list '${list_name}' reached max_entries (${max_e})",
+            )
+        }
+        updated.push(DynamicIpEntry {
+            cidr: cidr.clone(),
+            net,
+            expires_at_ms,
+            reason,
+        })
+    }
+    store.lists.insert(list_name.clone(), move updated)
+    store.recompile(list_name)
+}
+
+/// Removes a CIDR entry from a named IP list. Returns `true` if removed.
+pub fn IpListStore.remove_entry(
+    mut store: IpListStore,
+    list_name: str,
+    cidr: str,
+) -> bool {
+    let allow_ca = store.allow_catch_all.lookup(list_name) ?? true
+    let parsed: Option<IpNet> = try parse_ip_entry(cidr, allow_ca)
+    let .Some(target_net) = parsed else { return false }
+    let .Some(entries) = store.lists.remove(list_name) else { return false }
+    let kept: Vec<DynamicIpEntry> = []
+    let removed = false
+    for e in move entries {
+        if e.net == target_net {
+            removed = true
+        } else {
+            kept.push(move e)
+        }
+    }
+    store.lists.insert(list_name.clone(), move kept)
+    if removed {
+        store.recompile(list_name)
+    }
+    removed
+}
+
+/// Prunes all entries whose `expires_at_ms <= now_ms` across all lists and recompiles.
+pub fn IpListStore.prune_expired(mut store: IpListStore, now_ms: u64) -> u64 {
+    let pruned: u64 = 0
+    let names = clone_str_keys(store.lists.keys_view())
+    for name in names {
+        if store.lists.remove(name) is .Some(entries) {
+            let kept: Vec<DynamicIpEntry> = []
+            let changed = false
+            for e in move entries {
+                if e.expires_at_ms is .Some(exp) {
+                    if exp <= now_ms {
+                        pruned += 1
+                        changed = true
+                        continue
+                    }
+                }
+                kept.push(move e)
+            }
+            store.lists.insert(name.clone(), move kept)
+            if changed {
+                store.recompile(name)
+            }
+        }
+    }
+    pruned
+}
+
+/// Returns `true` if `ip` is contained in named IP list `list_name`.
+pub fn IpListStore.contains(store: IpListStore, list_name: str, ip: IpAddr) -> bool {
+    if store.compiled.get_view(list_name) is .Some(c) {
+        return c.contains(ip)
+    }
+    false
+}
+
+/// Evaluates an `IpFilterConfig` against `client_ip` using `store`.
+/// Deny rules always win over allow rules; if any allow rule/list is configured,
+/// the client IP must match at least one allow rule/list.
+pub fn evaluate_ip_filter(
+    filter: IpFilterConfig,
+    store: IpListStore,
+    client_ip: IpAddr,
+) -> bool {
+    for cidr in filter.deny {
+        if (try parse_ip_entry(cidr, true)) is .Ok(net) {
+            if ip_matches_net(net, client_ip) {
+                return false
+            }
+        }
+    }
+    for lname in filter.deny_lists {
+        if store.contains(lname, client_ip) {
+            return false
+        }
+    }
+
+    let has_allow = !filter.allow.is_empty() || !filter.allow_lists.is_empty()
+    if !has_allow {
+        return true
+    }
+    for cidr in filter.allow {
+        if (try parse_ip_entry(cidr, true)) is .Ok(net) {
+            if ip_matches_net(net, client_ip) {
+                return true
+            }
+        }
+    }
+    for lname in filter.allow_lists {
+        if store.contains(lname, client_ip) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn IpListStore.recompile(mut store: IpListStore, name: str) {
+    let nets: Vec<IpNet> = []
+    if store.lists.get_view(name) is .Some(entries) {
+        for e in entries.view_of() {
+            nets.push(e.net)
+        }
+    }
+    store.compiled.insert(name.clone(), CompiledIpList.new(nets.view_of()))
+}
+
+priv fn clone_str_keys(keys: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in keys {
+        out.push(k.clone())
+    }
+    out
+}

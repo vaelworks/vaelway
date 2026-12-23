@@ -1,0 +1,178 @@
+namespace vaelway.proxy
+
+test "l7_router_matches_host_path_rewrite_and_priority" {
+    let cfg = vaelway.core.VaelwayConfig.default()
+    let slots: Map<str, vaelway.core.SlotConfig> = Map.new()
+    slots.insert(
+        "blue",
+        vaelway.core.SlotConfig {
+            weight: 100,
+            upstreams: [vaelway.core.UpstreamConfig { address: "api:8080" }],
+        },
+    )
+    cfg.services.insert("api", vaelway.core.ServiceConfig { slots })
+    cfg.routes.insert(
+        "api",
+        vaelway.core.HttpRouteConfig {
+            priority: 100,
+            hosts: ["api.example.com"],
+            paths: ["/api/{*rest}"],
+            methods: ["GET", "POST"],
+            service: "api",
+            rewrite: .Some(vaelway.core.PathRewriteConfig { strip_prefix: .Some("/api") }),
+        },
+    )
+
+    let engine = ProxyEngine.new()
+    let gen = engine.publish("rev-1", 1, move cfg, Map.new()) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert gen == 1
+
+    let m = engine.route_http("api.example.com:443", "get", "/api/v1/users", Map.new())
+    let .Some(hit) = m else {
+        assert false
+        return
+    }
+    assert hit.route_name == "api"
+    assert hit.service_name == "api"
+    assert hit.rewritten_path == "/v1/users"
+
+    // Method not allowed does not match
+    let miss = engine.route_http("api.example.com", "DELETE", "/api/v1/users", Map.new())
+    assert miss is .None
+}
+
+test "rejected_reload_preserves_previous_generation" {
+    let engine = ProxyEngine.new()
+    let good = vaelway.core.VaelwayConfig.default()
+    let g1 = engine.publish("rev-1", 1, move good, Map.new()) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert g1 == 1
+
+    let bad = vaelway.core.VaelwayConfig.default()
+    bad.version = 99
+    let res: Option<u64> = try engine.publish("rev-2", 2, move bad, Map.new())
+    assert res is .None
+    assert engine.current_generation() == 1
+}
+
+test "l4_postgres_and_mysql_starttls_handshakes" {
+    let gss: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x30]
+    assert classify_postgres_prefix(gss) is .GssEncRequest
+
+    let ssl: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]
+    assert classify_postgres_prefix(ssl) is .SslRequest
+
+    let direct: [u8; 3] = [0x16, 0x03, 0x01]
+    assert classify_postgres_prefix(direct) is .DirectTls
+
+    let seq = MysqlStarttlsSeqState.new()
+    assert seq.client_to_backend(2) == 1
+    assert seq.backend_to_client(1) == 2
+    seq.complete_auth()
+    assert seq.client_to_backend(5) == 5
+    assert seq.backend_to_client(5) == 5
+}
+
+test "proxy_protocol_v1_and_gcra_rate_limiter" {
+    let parsed = parse_proxy_protocol_v1("PROXY TCP4 203.0.113.10 10.0.0.1 54321 443\r\n")
+    let .Some(pp) = parsed else {
+        assert false
+        return
+    }
+    assert pp.protocol == "TCP4"
+    assert pp.src_ip == "203.0.113.10"
+    assert pp.dst_port == 443
+
+    let lim = GcraLimiter.new(10, 1) // 100ms interval, burst 1
+    assert lim.check("10.0.0.1", 1_000)
+    assert lim.check("10.0.0.1", 1_000)
+    assert !lim.check("10.0.0.1", 1_000)
+    assert lim.check("10.0.0.1", 1_150)
+}
+
+test "proxy_protocol_v2_cors_compression_static_and_http1" {
+    // PROXY protocol v2 IPv4 header (16 + 12 = 28 bytes)
+    let pp2: [u8; 28] = [
+        0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a,
+        0x21, 0x11, 0x00, 0x0c,
+        10, 0, 0, 1, 10, 0, 0, 2,
+        0x1f, 0x90, 0x01, 0xbb,
+    ]
+    let p2 = parse_proxy_protocol_v2(pp2)
+    let .Some(hdr) = p2 else {
+        assert false
+        return
+    }
+    assert !hdr.is_local
+    assert hdr.family == 1
+    assert hdr.src_port == 8080
+    assert hdr.dst_port == 443
+    assert hdr.header_len == 28
+
+    // CORS preflight
+    let cors_cfg = vaelway.core.CorsConfig {
+        enabled: true,
+        allow_origins: ["https://app.example.com"],
+        allow_methods: ["GET", "POST"],
+        allow_headers: ["Authorization"],
+    }
+    let cors = evaluate_cors(cors_cfg, "https://app.example.com", "OPTIONS")
+    assert cors.allowed
+    assert cors.is_preflight_short_circuit
+    assert (cors.headers.lookup("access-control-allow-origin") ?? "") == "https://app.example.com"
+
+    // Compression negotiation
+    let comp_cfg = vaelway.core.CompressionConfig {
+        enabled: true,
+        algorithms: [.Zstd, .Brotli, .Gzip],
+        min_bytes: vaelway.core.ConfigByteSize.from_bytes(1024),
+    }
+    assert negotiate_compression(comp_cfg, "gzip, br", 2048) is .Some(.Brotli)
+    assert negotiate_compression(comp_cfg, "gzip, br", 512) is .None
+
+    // Static file path traversal guard
+    let fs_cfg = vaelway.core.FileServerConfig { root: "/var/www", fallback: .Some("index.html") }
+    assert resolve_static_file_path(fs_cfg, "/../etc/passwd") is .None
+    let ok_f = resolve_static_file_path(fs_cfg, "/app.js")
+    let .Some(sf) = ok_f else {
+        assert false
+        return
+    }
+    assert sf.content_type == "application/javascript; charset=utf-8"
+
+    // HTTP/1.1 parse & encode
+    let req_opt = parse_http1_request("GET /healthz HTTP/1.1\r\nHost: localhost:9090\r\n\r\n")
+    let .Some(req) = req_opt else {
+        assert false
+        return
+    }
+    assert req.method == "GET"
+    assert req.path == "/healthz"
+    assert (req.headers.lookup("host") ?? "") == "localhost:9090"
+
+    let resp = encode_http1_response(200, "application/json", Map.new(), "{\"ok\":true}")
+    assert resp.starts_with("HTTP/1.1 200 OK\r\n")
+    assert resp.contains("Content-Length: 11\r\n")
+}
+
+test "bulkhead_and_traffic_mirror" {
+    let bh = Bulkhead { max_in_flight: 2 }
+    assert bh.try_acquire()
+    assert bh.try_acquire()
+    assert !bh.try_acquire()
+    bh.release()
+    assert bh.try_acquire()
+
+    let m = vaelway.core.TrafficMirrorConfig { service: "api", slot: .Some("green"), percentage: 10.0 }
+    assert should_mirror(m, 5.0)
+    assert !should_mirror(m, 15.0)
+}

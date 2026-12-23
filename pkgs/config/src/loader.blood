@@ -1,0 +1,204 @@
+namespace vaelway.config
+
+/// Lists all usernames declared in `admin.users` blocks in raw UCL text.
+pub fn list_admin_users_ucl(raw_ucl: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in raw_ucl.lines() {
+        let t = line.trim()
+        if t.starts_with("users \"") {
+            let rest = t[7..t.len()]
+            if (try rest.find("\"")) is .Ok(end_q) {
+                let uname = rest[0..end_q].clone()
+                if !uname.is_empty() {
+                    out.push(move uname)
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Validates UCL syntax and atomically writes `content` to `path` via a sibling temp file.
+pub fn write_config_atomic(
+    path: str,
+    content: str,
+) needs { std.sys.Fs } fails { vaelway.core.VaelwayError } {
+    // Validate UCL syntax before touching disk
+    let _ = parse_ucl(content) catch {
+        UclParseError { line, message } => fail vaelway.core.VaelwayError.Config(
+            "refusing to write invalid UCL (line ${line}): ${message}",
+        )
+    }
+    let tmp_path = "${path}.vaelway.tmp"
+    std.sys.write_text(tmp_path, content) catch {
+        std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io(
+            "failed to write temporary config '${tmp_path}'",
+        )
+    }
+    std.sys.write_text(path, content) catch {
+        std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io(
+            "failed to write config '${path}'",
+        )
+    }
+}
+
+/// Applies `VAELWAY_` environment variable overrides onto `cfg`.
+pub fn apply_vaelway_env_overrides(
+    mut cfg: vaelway.core.VaelwayConfig,
+    lookup: str -> Option<str>,
+) {
+    if lookup("VAELWAY_STATE_DIR") is .Some(v) {
+        if !v.trim().is_empty() {
+            cfg.state_dir = v.trim()
+        }
+    }
+    if lookup("VAELWAY_ADMIN_BIND") is .Some(v) {
+        if !v.trim().is_empty() {
+            cfg.admin.bind = v.trim()
+        }
+    }
+    if lookup("VAELWAY_ADMIN_ENABLED") is .Some(v) {
+        let low = vaelway.core.ascii_lower(v.trim())
+        cfg.admin.enabled = low == "true" || low == "1" || low == "yes"
+    }
+    if lookup("VAELWAY_LOG_LEVEL") is .Some(v) {
+        if !v.trim().is_empty() {
+            cfg.observability.log_level = v.trim()
+        }
+    }
+    if lookup("VAELWAY_DOCKER_ENABLED") is .Some(v) {
+        let low = vaelway.core.ascii_lower(v.trim())
+        cfg.docker.enabled = low == "true" || low == "1" || low == "yes"
+    }
+    if lookup("VAELWAY_DOCKER_ENDPOINT") is .Some(v) {
+        if !v.trim().is_empty() {
+            cfg.docker.endpoint = v.trim()
+        }
+    }
+}
+
+/// Loads all `.ucl` files in a `conf.d` directory in deterministic sorted order and merges
+/// their listeners, services, routes, tcp_services, and ip_lists into `base`.
+pub fn load_conf_dir(
+    mut base: vaelway.core.VaelwayConfig,
+    dir_path: str,
+) -> u64 needs { std.sys.Fs } fails { vaelway.core.VaelwayError } {
+    let exists = std.sys.Fs.exists(dir_path) catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return 0
+    }
+    let entries = std.sys.Fs.list(dir_path) catch {
+        std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io(
+            "failed to list conf.d directory '${dir_path}'",
+        )
+    }
+    let files: Vec<str> = []
+    for entry in entries {
+        if entry.name.ends_with(".ucl") {
+            files.push(entry.name.clone())
+        }
+    }
+    files.sort()
+
+    let loaded: u64 = 0
+    for fname in files {
+        let full = std.path.join(dir_path, fname)
+        let raw = std.sys.Fs.read_text(full) catch {
+            std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("failed to read '${full}'")
+            std.Malformed { .. } => fail vaelway.core.VaelwayError.Config("invalid UTF-8 in '${full}'")
+        }
+        let frag = load_ucl_config(raw)?
+        merge_fragment(mut base, move frag)
+        loaded += 1
+    }
+    loaded
+}
+
+priv fn merge_fragment(
+    mut base: vaelway.core.VaelwayConfig,
+    move frag: vaelway.core.VaelwayConfig,
+) {
+    let lkeys = clone_keys(frag.listeners.keys_view())
+    for k in lkeys {
+        if frag.listeners.remove(k) is .Some(v) {
+            base.listeners.insert(k.clone(), move v)
+        }
+    }
+    let skeys = clone_keys(frag.services.keys_view())
+    for k in skeys {
+        if frag.services.remove(k) is .Some(v) {
+            base.services.insert(k.clone(), move v)
+        }
+    }
+    let rkeys = clone_keys(frag.routes.keys_view())
+    for k in rkeys {
+        if frag.routes.remove(k) is .Some(v) {
+            base.routes.insert(k.clone(), move v)
+        }
+    }
+    let tkeys = clone_keys(frag.tcp_services.keys_view())
+    for k in tkeys {
+        if frag.tcp_services.remove(k) is .Some(v) {
+            base.tcp_services.insert(k.clone(), move v)
+        }
+    }
+    let ikeys = clone_keys(frag.ip_lists.keys_view())
+    for k in ikeys {
+        if frag.ip_lists.remove(k) is .Some(v) {
+            base.ip_lists.insert(k.clone(), move v)
+        }
+    }
+}
+
+priv fn clone_keys(keys: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in keys {
+        out.push(k.clone())
+    }
+    out
+}
+
+/// Stateful file config provider that detects content changes via SHA-256 digest for hot-reload.
+pub struct FileConfigProvider {
+    pub path: str
+    pub last_digest: Vec<u8> = []
+}
+
+/// Creates a `FileConfigProvider` for `path`.
+pub fn FileConfigProvider.new(move path: str) -> FileConfigProvider {
+    FileConfigProvider { path }
+}
+
+/// Checks if the config file changed since the last reload; if so, parses and returns it.
+pub fn FileConfigProvider.poll_changed(
+    mut prov: FileConfigProvider,
+) -> Option<vaelway.core.VaelwayConfig> needs { std.sys.Fs } fails { vaelway.core.VaelwayError } {
+    let raw = std.sys.Fs.read_text(prov.path) catch {
+        std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("failed to read '${prov.path}'")
+        std.Malformed { .. } => fail vaelway.core.VaelwayError.Config("invalid UTF-8 in '${prov.path}'")
+    }
+    let digest = std.crypto.sha256(std.bytes.of_str(raw).view_of())
+    let same = prov.last_digest.len() == digest.len() && bytes_eq(prov.last_digest.view_of(), digest)
+    if same {
+        return .None
+    }
+    let cfg = load_ucl_config(raw)?
+    let next_d: Vec<u8> = []
+    for b in digest {
+        next_d.push(b)
+    }
+    prov.last_digest = next_d
+    .Some(cfg)
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}

@@ -1,0 +1,425 @@
+namespace vaelway.core
+
+/// Compiled network listener specification.
+pub struct CompiledListener {
+    pub name: str
+    pub bind: SocketAddr
+    pub protocol: ListenerProtocol
+    pub tls: bool
+    pub http2: bool
+    pub h2c: bool
+    pub redirect_https_port: Option<u16>
+    pub read_timeout_ms: u64
+    pub write_timeout_ms: u64
+    pub idle_timeout_ms: u64
+    pub drain_timeout_ms: u64
+    pub max_connections: Option<u64>
+}
+
+/// Compiled L7 HTTP route specification.
+pub struct CompiledRoute {
+    pub name: str
+    pub priority: i32
+    pub hosts: Vec<str>
+    pub paths: Vec<str>
+    pub methods: Vec<str>
+    pub headers: Map<str, str>
+    pub service: str
+    pub websocket: bool
+    pub max_body_bytes: u64
+    pub strip_prefix: Option<str>
+    pub add_prefix: Option<str>
+}
+
+/// Ordered list of compiled HTTP routes sharing a host matcher.
+pub struct CompiledHostBucket {
+    pub host_pattern: str
+    pub routes: Vec<CompiledRoute> = []
+}
+
+/// Compiled L7 HTTP host routing buckets (`exact`, `wildcards`, `fallback`).
+pub struct CompiledHttpHosts {
+    pub exact: Map<str, CompiledHostBucket> = Map.new()
+    pub wildcards: Vec<CompiledHostBucket> = []
+    pub fallback: CompiledHostBucket = CompiledHostBucket { host_pattern: "*" }
+}
+
+/// Compiled upstream backend endpoint.
+pub struct UpstreamTarget {
+    pub address: str
+    pub weight: u32
+}
+
+/// Compiled Blue/Green deployment slot carrying authoritative weight and generation.
+pub struct CompiledSlot {
+    pub name: str
+    pub weight: u8
+    pub generation: u64
+    pub upstreams: Vec<UpstreamTarget>
+}
+
+/// Compiled L7 service specification with authoritative slot weights.
+pub struct CompiledService {
+    pub name: str
+    pub protocol: UpstreamProtocol
+    pub lb: LbAlgorithm
+    pub preserve_host: bool
+    pub upstream_host: Option<str>
+    pub slots: Map<str, CompiledSlot>
+    pub connect_timeout_ms: u64
+    pub request_timeout_ms: u64
+}
+
+/// Compiled L4 TCP / protocol-aware TLS service specification.
+pub struct CompiledTcpService {
+    pub name: str
+    pub listener: str
+    pub mode: TcpTlsMode
+    pub require_tls: bool
+    pub sni: Vec<str>
+    pub lb: LbAlgorithm
+    pub connect_timeout_ms: u64
+    pub idle_timeout_ms: u64
+    pub upstreams: Vec<UpstreamTarget>
+}
+
+/// Pre-validated, immutable runtime snapshot swapped atomically on reload.
+pub struct RuntimeSnapshot {
+    pub revision_id: str
+    pub generation: u64
+    pub config: VaelwayConfig
+    pub listeners: Vec<CompiledListener>
+    pub http_hosts: CompiledHttpHosts
+    pub services: Map<str, CompiledService>
+    pub tcp_services: Map<str, CompiledTcpService>
+}
+
+/// Validates `config`, applies `authoritative_weights` from `DeploymentManager`,
+/// and compiles a deterministic `RuntimeSnapshot`.
+pub fn RuntimeSnapshot.compile(
+    move revision_id: str,
+    generation: u64,
+    move config: VaelwayConfig,
+    authoritative_weights: Map<str, Map<str, u8>>,
+) -> RuntimeSnapshot fails { VaelwayError } {
+    let issues = config.validate()
+    if !issues.is_empty() {
+        fail VaelwayError.Validation(issues)
+    }
+
+    let listeners = compile_listeners(config)?
+    let services = compile_services(config, generation, authoritative_weights)
+    let http_hosts = compile_http_hosts(config)
+    let tcp_services = compile_tcp_services(config)
+
+    RuntimeSnapshot {
+        revision_id,
+        generation,
+        config,
+        listeners,
+        http_hosts,
+        services,
+        tcp_services,
+    }
+}
+
+priv fn compile_listeners(cfg: VaelwayConfig) -> Vec<CompiledListener> fails { VaelwayError } {
+    let out: Vec<CompiledListener> = []
+    let names = cfg.listeners.keys_view()
+    for i in 0..names.len() {
+        let name = names[i]
+        if cfg.listeners.get_view(name) is .Some(l) {
+            let bind = parse_socket_addr(l.bind) catch {
+                IpParseError { message } => fail VaelwayError.Config(message)
+            }
+            out.push(CompiledListener {
+                name: name.clone(),
+                bind,
+                protocol: l.protocol,
+                tls: l.tls,
+                http2: l.http2,
+                h2c: l.h2c,
+                redirect_https_port: l.redirect_https_port,
+                read_timeout_ms: l.read_timeout.as_millis(),
+                write_timeout_ms: l.write_timeout.as_millis(),
+                idle_timeout_ms: l.idle_timeout.as_millis(),
+                drain_timeout_ms: l.drain_timeout.as_millis(),
+                max_connections: l.max_connections,
+            })
+        }
+    }
+    out
+}
+
+priv fn compile_services(
+    cfg: VaelwayConfig,
+    generation: u64,
+    authoritative_weights: Map<str, Map<str, u8>>,
+) -> Map<str, CompiledService> {
+    let out: Map<str, CompiledService> = Map.new()
+    let svc_names = cfg.services.keys_view()
+    for i in 0..svc_names.len() {
+        let sname = svc_names[i]
+        if cfg.services.get_view(sname) is .Some(svc) {
+            let compiled_slots: Map<str, CompiledSlot> = Map.new()
+            let has_auth_svc = authoritative_weights.contains(sname)
+            let slot_names = svc.slots.keys_view()
+            for j in 0..slot_names.len() {
+                let sl_name = slot_names[j]
+                if svc.slots.get_view(sl_name) is .Some(slot) {
+                    // Authoritative weights invariant:
+                    // If DeploymentManager manages this service, use its weight for known slots,
+                    // and start any newly discovered slot at weight 0.
+                    let w: u8 = if has_auth_svc {
+                        if authoritative_weights.get_view(sname) is .Some(slot_map) {
+                            slot_map.lookup(sl_name) ?? 0
+                        } else {
+                            slot.weight
+                        }
+                    } else {
+                        slot.weight
+                    }
+
+                    let upstreams: Vec<UpstreamTarget> = []
+                    for u in slot.upstreams {
+                        upstreams.push(UpstreamTarget {
+                            address: u.address.clone(),
+                            weight: u.weight,
+                        })
+                    }
+                    compiled_slots.insert(
+                        sl_name.clone(),
+                        CompiledSlot {
+                            name: sl_name.clone(),
+                            weight: w,
+                            generation,
+                            upstreams,
+                        },
+                    )
+                }
+            }
+
+            let uh: Option<str> = match svc.upstream_host {
+                .Some(h) => .Some(h.clone())
+                .None => .None
+            }
+            out.insert(
+                sname.clone(),
+                CompiledService {
+                    name: sname.clone(),
+                    protocol: svc.protocol,
+                    lb: svc.lb,
+                    preserve_host: svc.preserve_host,
+                    upstream_host: uh,
+                    slots: compiled_slots,
+                    connect_timeout_ms: svc.connect_timeout.as_millis(),
+                    request_timeout_ms: svc.request_timeout.as_millis(),
+                },
+            )
+        }
+    }
+    out
+}
+
+priv fn compile_http_hosts(cfg: VaelwayConfig) -> CompiledHttpHosts {
+    let hosts = CompiledHttpHosts {}
+    let default_max = cfg.security.default_max_body_bytes.as_u64()
+    let route_names = cfg.routes.keys_view()
+
+    for i in 0..route_names.len() {
+        let rname = route_names[i]
+        if cfg.routes.get_view(rname) is .Some(rt) {
+            let max_bytes = match rt.max_body_bytes {
+                .Some(sz) => sz.as_u64()
+                .None => default_max
+            }
+            let strip_prefix: Option<str> = match rt.rewrite {
+                .Some(rw) => match rw.strip_prefix {
+                    .Some(p) => .Some(p.clone())
+                    .None => .None
+                }
+                .None => .None
+            }
+            let add_prefix: Option<str> = match rt.rewrite {
+                .Some(rw) => match rw.add_prefix {
+                    .Some(p) => .Some(p.clone())
+                    .None => .None
+                }
+                .None => .None
+            }
+
+            let target_hosts: Vec<str> = if rt.hosts.is_empty() {
+                ["*"]
+            } else {
+                let hs: Vec<str> = []
+                for h in rt.hosts {
+                    hs.push(ascii_lower(h.trim()))
+                }
+                hs
+            }
+
+            for host_pat in target_hosts {
+                let cr = make_compiled_route(
+                    rname.clone(),
+                    rt,
+                    max_bytes,
+                    clone_opt_str(strip_prefix),
+                    clone_opt_str(add_prefix),
+                )
+                if host_pat == "*" || host_pat.is_empty() {
+                    hosts.fallback.routes.push(move cr)
+                } else if host_pat.starts_with("*.") {
+                    insert_wildcard_route(mut hosts.wildcards, host_pat, move cr)
+                } else {
+                    if hosts.exact.contains(host_pat) {
+                        if hosts.exact.remove(host_pat) is .Some(bucket) {
+                            let b = bucket
+                            b.routes.push(move cr)
+                            hosts.exact.insert(host_pat.clone(), move b)
+                        }
+                    } else {
+                        let b = CompiledHostBucket { host_pattern: host_pat.clone() }
+                        b.routes.push(move cr)
+                        hosts.exact.insert(host_pat.clone(), move b)
+                    }
+                }
+            }
+        }
+    }
+
+    // Sort routes in fallback bucket by priority descending, then name ascending
+    sort_routes(mut hosts.fallback.routes)
+    // Sort wildcard buckets by pattern length descending (most specific first)
+    hosts.wildcards.sort_by { a, b =>
+        if a.host_pattern.len() > b.host_pattern.len() {
+            .Less
+        } else if a.host_pattern.len() < b.host_pattern.len() {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    for i in 0..hosts.wildcards.len() {
+        let w = hosts.wildcards.get(i) catch { NotFound { .. } => continue }
+        sort_routes(mut w.routes)
+        hosts.wildcards[i] = w
+    }
+
+    hosts
+}
+
+priv fn clone_opt_str(opt: Option<str>) -> Option<str> {
+    match opt {
+        .Some(s) => .Some(s.clone())
+        .None => .None
+    }
+}
+
+priv fn make_compiled_route(
+    move name: str,
+    rt: HttpRouteConfig,
+    max_body_bytes: u64,
+    move strip_prefix: Option<str>,
+    move add_prefix: Option<str>,
+) -> CompiledRoute {
+    let hs: Vec<str> = []
+    for h in rt.hosts {
+        hs.push(ascii_lower(h.trim()))
+    }
+    let ps: Vec<str> = []
+    for p in rt.paths {
+        ps.push(p.clone())
+    }
+    let ms: Vec<str> = []
+    for m in rt.methods {
+        ms.push(ascii_upper(m.trim()))
+    }
+    let hdrs: Map<str, str> = Map.new()
+    let hkeys = rt.headers.keys_view()
+    for i in 0..hkeys.len() {
+        let k = hkeys[i]
+        if rt.headers.get_view(k) is .Some(v) {
+            hdrs.insert(ascii_lower(k), v.to_owned())
+        }
+    }
+    CompiledRoute {
+        name,
+        priority: rt.priority,
+        hosts: hs,
+        paths: ps,
+        methods: ms,
+        headers: hdrs,
+        service: rt.service.clone(),
+        websocket: rt.websocket,
+        max_body_bytes,
+        strip_prefix,
+        add_prefix,
+    }
+}
+
+priv fn insert_wildcard_route(
+    mut wildcards: Vec<CompiledHostBucket>,
+    host_pat: str,
+    move route: CompiledRoute,
+) {
+    for i in 0..wildcards.len() {
+        if wildcards[i].host_pattern == host_pat {
+            let b = wildcards.get(i) catch { NotFound { .. } => break }
+            b.routes.push(move route)
+            wildcards[i] = b
+            return
+        }
+    }
+    let b = CompiledHostBucket { host_pattern: host_pat.clone() }
+    b.routes.push(move route)
+    wildcards.push(move b)
+}
+
+priv fn sort_routes(mut routes: Vec<CompiledRoute>) {
+    routes.sort_by { a, b =>
+        if a.priority > b.priority {
+            .Less
+        } else if a.priority < b.priority {
+            .Greater
+        } else if a.name < b.name {
+            .Less
+        } else if a.name > b.name {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+}
+
+priv fn compile_tcp_services(cfg: VaelwayConfig) -> Map<str, CompiledTcpService> {
+    let out: Map<str, CompiledTcpService> = Map.new()
+    let names = cfg.tcp_services.keys_view()
+    for i in 0..names.len() {
+        let name = names[i]
+        if cfg.tcp_services.get_view(name) is .Some(tcp) {
+            let sni: Vec<str> = []
+            for s in tcp.sni {
+                sni.push(ascii_lower(s.trim()))
+            }
+            let ups: Vec<UpstreamTarget> = []
+            for u in tcp.upstreams {
+                ups.push(UpstreamTarget { address: u.address.clone(), weight: u.weight })
+            }
+            out.insert(
+                name.clone(),
+                CompiledTcpService {
+                    name: name.clone(),
+                    listener: tcp.listener.clone(),
+                    mode: tcp.mode,
+                    require_tls: tcp.require_tls,
+                    sni,
+                    lb: tcp.lb,
+                    connect_timeout_ms: tcp.connect_timeout.as_millis(),
+                    idle_timeout_ms: tcp.idle_timeout.as_millis(),
+                    upstreams: ups,
+                },
+            )
+        }
+    }
+    out
+}

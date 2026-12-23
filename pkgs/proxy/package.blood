@@ -1,0 +1,11 @@
+/// `vaelway.proxy`: L7 HTTP router, GCRA rate limiter, health registry, L4 Postgres/MySQL/PROXY handshakes, and ProxyEngine.
+Package {
+    name: "vaelway.proxy"
+    caps: [.Fs, .Random]
+    deps: [
+        Dep { name: "vaelway.core" }
+        Dep { name: "vaelway.deploy" }
+        Dep { name: "vaelway.observability" }
+        Dep { name: "vaelway.tls", caps: [.Fs, .Random] }
+    ]
+}

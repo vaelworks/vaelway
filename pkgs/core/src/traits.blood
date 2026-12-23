@@ -1,0 +1,46 @@
+namespace vaelway.core
+
+/// File provider priority (lowest).
+pub const PRIORITY_FILE: u32 = 100
+
+/// Docker discovery provider priority (overrides file).
+pub const PRIORITY_DOCKER: u32 = 200
+
+/// Admin API provider priority (highest).
+pub const PRIORITY_ADMIN: u32 = 300
+
+/// Health status of a configuration provider.
+@derive(Copy, Eq)
+pub enum ProviderStatus {
+    Healthy
+    Degraded
+    Unavailable
+}
+
+/// Snapshot of a provider's operational health.
+pub struct ProviderHealth {
+    pub name: str
+    pub priority: u32
+    pub status: ProviderStatus = .Healthy
+    pub message: Option<str> = .None
+}
+
+/// A partial configuration overlay contributed by a provider (File, Docker, or Admin).
+///
+/// Per Vaelway invariants, Docker patches replace the whole named service, route,
+/// or TCP service rather than deep-merging fields.
+pub struct ConfigPatch {
+    pub provider_name: str
+    pub priority: u32
+    pub services: Map<str, ServiceConfig> = Map.new()
+    pub routes: Map<str, HttpRouteConfig> = Map.new()
+    pub tcp_services: Map<str, TcpServiceConfig> = Map.new()
+    pub removed_services: Vec<str> = []
+    pub removed_routes: Vec<str> = []
+    pub removed_tcp_services: Vec<str> = []
+}
+
+/// Creates an empty `ConfigPatch` for the given provider name and priority.
+pub fn ConfigPatch.empty(move provider_name: str, priority: u32) -> ConfigPatch {
+    ConfigPatch { provider_name, priority }
+}

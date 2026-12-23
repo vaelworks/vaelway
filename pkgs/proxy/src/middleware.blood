@@ -1,0 +1,352 @@
+namespace vaelway.proxy
+
+/// Parsed HAProxy PROXY protocol v2 binary header.
+pub struct ProxyProtocolV2 {
+    pub is_local: bool
+    pub family: u8
+    pub src_port: u16
+    pub dst_port: u16
+    pub header_len: u64
+}
+
+/// Parses a HAProxy PROXY protocol v2 binary header (12-byte magic signature + 4-byte header + addr block).
+pub fn parse_proxy_protocol_v2(buf: [u8]) -> Option<ProxyProtocolV2> {
+    if buf.len() < 16 {
+        return .None
+    }
+    let sig: [u8; 12] = [0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a]
+    for i in 0..12 {
+        if buf[i] != sig[i] {
+            return .None
+        }
+    }
+    let ver_cmd = buf[12]
+    if (ver_cmd >> 4) != 2 {
+        return .None
+    }
+    let cmd = ver_cmd & 0x0f
+    if cmd > 1 {
+        return .None
+    }
+    let fam_proto = buf[13]
+    let fam = fam_proto >> 4
+    let addr_len: u64 = ((buf[14].to_u64() << 8) | buf[15].to_u64())
+    let total_len = 16 + addr_len
+    if buf.len() < total_len {
+        return .None
+    }
+    if cmd == 0 {
+        return .Some(ProxyProtocolV2 {
+            is_local: true,
+            family: fam,
+            src_port: 0,
+            dst_port: 0,
+            header_len: total_len,
+        })
+    }
+    // IPv4 (family 1): 4+4+2+2 = 12 bytes
+    if fam == 1 && addr_len >= 12 {
+        let sp = ((buf[24].to_u16() << 8) | buf[25].to_u16())
+        let dp = ((buf[26].to_u16() << 8) | buf[27].to_u16())
+        return .Some(ProxyProtocolV2 {
+            is_local: false,
+            family: 1,
+            src_port: sp,
+            dst_port: dp,
+            header_len: total_len,
+        })
+    }
+    // IPv6 (family 2): 16+16+2+2 = 36 bytes
+    if fam == 2 && addr_len >= 36 {
+        let sp = ((buf[48].to_u16() << 8) | buf[49].to_u16())
+        let dp = ((buf[50].to_u16() << 8) | buf[51].to_u16())
+        return .Some(ProxyProtocolV2 {
+            is_local: false,
+            family: 2,
+            src_port: sp,
+            dst_port: dp,
+            header_len: total_len,
+        })
+    }
+    .None
+}
+
+/// Result of evaluating a route's CORS policy.
+pub struct CorsDecision {
+    pub allowed: bool
+    pub is_preflight_short_circuit: bool
+    pub headers: Map<str, str> = Map.new()
+}
+
+/// Evaluates `CorsConfig` for an incoming request with `Origin` header.
+pub fn evaluate_cors(
+    cfg: vaelway.core.CorsConfig,
+    origin: str,
+    method: str,
+) -> CorsDecision {
+    if !cfg.enabled || origin.trim().is_empty() {
+        return CorsDecision { allowed: false, is_preflight_short_circuit: false }
+    }
+    let matched_origin = false
+    let wildcard = false
+    for o in cfg.allow_origins {
+        if o == "*" {
+            wildcard = true
+            matched_origin = true
+            break
+        }
+        if o == origin {
+            matched_origin = true
+            break
+        }
+    }
+    if !matched_origin {
+        return CorsDecision { allowed: false, is_preflight_short_circuit: false }
+    }
+
+    let hdrs: Map<str, str> = Map.new()
+    if wildcard && !cfg.allow_credentials {
+        hdrs.insert("access-control-allow-origin", "*")
+    } else {
+        hdrs.insert("access-control-allow-origin", origin.clone())
+        hdrs.insert("vary", "Origin")
+    }
+    if cfg.allow_credentials {
+        hdrs.insert("access-control-allow-credentials", "true")
+    }
+    if !cfg.expose_headers.is_empty() {
+        hdrs.insert("access-control-expose-headers", std.text.join(cfg.expose_headers, ", "))
+    }
+
+    let is_preflight = vaelway.core.ascii_upper(method.trim()) == "OPTIONS"
+    if is_preflight {
+        if !cfg.allow_methods.is_empty() {
+            hdrs.insert("access-control-allow-methods", std.text.join(cfg.allow_methods, ", "))
+        }
+        if !cfg.allow_headers.is_empty() {
+            hdrs.insert("access-control-allow-headers", std.text.join(cfg.allow_headers, ", "))
+        }
+        hdrs.insert("access-control-max-age", "${cfg.max_age.as_secs()}")
+    }
+
+    CorsDecision {
+        allowed: true,
+        is_preflight_short_circuit: is_preflight,
+        headers: hdrs,
+    }
+}
+
+/// Negotiates response compression algorithm based on `CompressionConfig`, `Accept-Encoding`,
+/// and response body length.
+pub fn negotiate_compression(
+    cfg: vaelway.core.CompressionConfig,
+    accept_encoding: str,
+    body_bytes: u64,
+) -> Option<vaelway.core.CompressionAlgorithm> {
+    if !cfg.enabled || body_bytes < cfg.min_bytes.as_u64() {
+        return .None
+    }
+    let ae = vaelway.core.ascii_lower(accept_encoding)
+    for alg in cfg.algorithms {
+        match alg {
+            .Zstd => {
+                if ae.contains("zstd") {
+                    return .Some(.Zstd)
+                }
+            }
+            .Brotli => {
+                if ae.contains("br") {
+                    return .Some(.Brotli)
+                }
+            }
+            .Gzip => {
+                if ae.contains("gzip") {
+                    return .Some(.Gzip)
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Resolved static file target with MIME type (guarded against path traversal).
+pub struct StaticFileTarget {
+    pub fs_path: str
+    pub content_type: str
+}
+
+/// Safely resolves a request path under `cfg.root`, rejecting traversal (`..`, `\`, NUL).
+pub fn resolve_static_file_path(
+    cfg: vaelway.core.FileServerConfig,
+    req_path: str,
+) -> Option<StaticFileTarget> {
+    if req_path.contains("..") || req_path.contains("\\") {
+        return .None
+    }
+    for i in 0..req_path.len() {
+        if req_path.byte(i) == 0 {
+            return .None
+        }
+    }
+    let rel = if req_path.starts_with("/") {
+        req_path[1..req_path.len()].clone()
+    } else {
+        req_path.clone()
+    }
+    let effective_rel = if rel.is_empty() {
+        match cfg.fallback {
+            .Some(fb) => fb.clone()
+            .None => "index.html"
+        }
+    } else {
+        rel
+    }
+    let full = std.path.join(cfg.root, effective_rel)
+    .Some(StaticFileTarget {
+        fs_path: full,
+        content_type: mime_for_path(effective_rel),
+    })
+}
+
+/// Returns a standard MIME type for common static file extensions.
+pub fn mime_for_path(path: str) -> str {
+    let p = vaelway.core.ascii_lower(path)
+    if p.ends_with(".html") || p.ends_with(".htm") { return "text/html; charset=utf-8" }
+    if p.ends_with(".css") { return "text/css; charset=utf-8" }
+    if p.ends_with(".js") || p.ends_with(".mjs") { return "application/javascript; charset=utf-8" }
+    if p.ends_with(".json") { return "application/json" }
+    if p.ends_with(".svg") { return "image/svg+xml" }
+    if p.ends_with(".png") { return "image/png" }
+    if p.ends_with(".jpg") || p.ends_with(".jpeg") { return "image/jpeg" }
+    if p.ends_with(".wasm") { return "application/wasm" }
+    if p.ends_with(".txt") { return "text/plain; charset=utf-8" }
+    "application/octet-stream"
+}
+
+/// Applies `HeaderMutationConfig` (`remove`, `set`, `add`) to a header map.
+pub fn apply_header_mutations(
+    mut headers: Map<str, str>,
+    cfg: vaelway.core.HeaderMutationConfig,
+) {
+    for rem in cfg.remove {
+        let _ = headers.remove(vaelway.core.ascii_lower(rem))
+    }
+    let skeys = cfg.set.keys_view()
+    for i in 0..skeys.len() {
+        let k = skeys[i]
+        if cfg.set.lookup(k) is .Some(v) {
+            headers.insert(vaelway.core.ascii_lower(k), v)
+        }
+    }
+    let akeys = cfg.add.keys_view()
+    for i in 0..akeys.len() {
+        let k = akeys[i]
+        let lk = vaelway.core.ascii_lower(k)
+        if cfg.add.lookup(k) is .Some(v) {
+            if headers.lookup(lk) is .Some(existing) {
+                headers.insert(lk, "${existing}, ${v}")
+            } else {
+                headers.insert(lk, v)
+            }
+        }
+    }
+}
+
+/// Selected slot and upstream backend address for an L7 request.
+pub struct SelectedBackend {
+    pub slot_name: str
+    pub address: str
+}
+
+/// Selects a deployment slot (honoring optional slot pinning) and a healthy upstream
+/// endpoint using weighted selection and round-robin index `rr_index`.
+pub fn select_backend(
+    svc: vaelway.core.CompiledService,
+    health: HealthRegistry,
+    pinned_slot: Option<str>,
+    rr_index: u64,
+) -> Option<SelectedBackend> {
+    if pinned_slot is .Some(pname) {
+        if svc.slots.get_view(pname) is .Some(slot) {
+            if pick_healthy_upstream(slot.upstreams.view_of(), health, rr_index) is .Some(addr) {
+                return .Some(SelectedBackend { slot_name: pname.clone(), address: addr })
+            }
+        }
+    }
+
+    // Weighted slot selection over slots with weight > 0
+    let slot_names = svc.slots.keys_view()
+    let total_w: u64 = 0
+    for i in 0..slot_names.len() {
+        if svc.slots.get_view(slot_names[i]) is .Some(sl) {
+            total_w += sl.weight.to_u64()
+        }
+    }
+    if total_w == 0 {
+        return .None
+    }
+    let bucket = rr_index % total_w
+    let acc: u64 = 0
+    for i in 0..slot_names.len() {
+        let sname = slot_names[i]
+        if svc.slots.get_view(sname) is .Some(sl) {
+            let w = sl.weight.to_u64()
+            if w == 0 {
+                continue
+            }
+            acc += w
+            if bucket < acc {
+                if pick_healthy_upstream(sl.upstreams.view_of(), health, rr_index) is .Some(addr) {
+                    return .Some(SelectedBackend { slot_name: sname.clone(), address: addr })
+                }
+            }
+        }
+    }
+    .None
+}
+
+priv fn pick_healthy_upstream(
+    upstreams: [vaelway.core.UpstreamTarget],
+    health: HealthRegistry,
+    rr_index: u64,
+) -> Option<str> {
+    let healthy: Vec<str> = []
+    for u in upstreams {
+        if health.is_healthy(u.address) {
+            healthy.push(u.address.clone())
+        }
+    }
+    if healthy.is_empty() {
+        return .None
+    }
+    let idx = rr_index % healthy.len()
+    .Some(healthy[idx].clone())
+}
+
+/// Concurrency bulkhead tracking active in-flight requests.
+@derive(Copy, Eq)
+pub struct Bulkhead {
+    pub max_in_flight: u64
+    pub in_flight: u64 = 0
+}
+
+/// Attempts to acquire a concurrency slot; returns `false` if saturated.
+pub fn Bulkhead.try_acquire(mut b: Bulkhead) -> bool {
+    if b.in_flight >= b.max_in_flight {
+        return false
+    }
+    b.in_flight += 1
+    true
+}
+
+/// Releases one concurrency slot.
+pub fn Bulkhead.release(mut b: Bulkhead) {
+    if b.in_flight > 0 {
+        b.in_flight -= 1
+    }
+}
+
+/// Returns `true` if traffic mirroring should fire for `roll_pct` in `[0.0, 100.0)`.
+pub fn should_mirror(cfg: vaelway.core.TrafficMirrorConfig, roll_pct: f64) -> bool {
+    cfg.percentage > 0.0 && roll_pct < cfg.percentage
+}

@@ -1,0 +1,900 @@
+namespace vaelway.core
+
+/// Listener wire protocol.
+@derive(Copy, Eq)
+pub enum ListenerProtocol {
+    Http
+    Https
+    Tcp
+}
+
+/// Upstream HTTP protocol.
+@derive(Copy, Eq)
+pub enum UpstreamProtocol {
+    Http1
+    Http2
+    H2c
+    Grpc
+}
+
+/// Load-balancing algorithm.
+@derive(Copy, Eq)
+pub enum LbAlgorithm {
+    RoundRobin
+    LeastConn
+    IpHash
+    Random
+}
+
+/// L4 TCP / protocol-aware TLS mode.
+@derive(Copy, Eq)
+pub enum TcpTlsMode {
+    Raw
+    SniPassthrough
+    Postgres
+    Mysql
+    Redis
+}
+
+/// Minimum TLS version.
+@derive(Copy, Eq)
+pub enum TlsMinVersion {
+    Tls12
+    Tls13
+}
+
+/// ACME challenge type.
+@derive(Copy, Eq)
+pub enum AcmeChallengeType {
+    Http01
+    Dns01
+    TlsAlpn01
+}
+
+/// PROXY protocol header version.
+@derive(Copy, Eq)
+pub enum ProxyProtocolVersion {
+    V1
+    V2
+}
+
+/// Certificate store backend kind.
+@derive(Copy, Eq)
+pub enum CertStoreKind {
+    File
+    Memory
+    Vaelguard
+}
+
+/// Log output format.
+@derive(Copy, Eq)
+pub enum LogFormat {
+    Json
+    Text
+}
+
+/// Log rotation policy.
+@derive(Copy, Eq)
+pub enum LogRotation {
+    Never
+    Daily
+    Hourly
+}
+
+/// Compression algorithm.
+@derive(Copy, Eq)
+pub enum CompressionAlgorithm {
+    Gzip
+    Brotli
+    Zstd
+}
+
+/// Rate-limit key extraction strategy.
+@derive(Copy, Eq)
+pub enum RateLimitKeyBy {
+    Ip
+    Header
+    JwtSub
+    Global
+}
+
+/// Inbound HAProxy PROXY protocol configuration.
+pub struct ProxyProtocolInboundConfig {
+    pub enabled: bool = false
+    pub trusted_cidrs: Vec<str> = []
+    pub max_header_bytes: ConfigByteSize = ConfigByteSize { bytes: 4_096 }
+}
+
+/// HTTP/3 (QUIC) listener configuration.
+pub struct Http3Config {
+    pub enabled: bool = false
+    pub alt_svc_max_age: u64 = 86_400
+}
+
+/// Network listener configuration.
+pub struct ListenerConfig {
+    pub bind: str
+    pub protocol: ListenerProtocol = .Http
+    pub tls: bool = false
+    pub http2: bool = true
+    pub h2c: bool = false
+    pub redirect_https_port: Option<u16> = .None
+    pub read_timeout: ConfigDuration = ConfigDuration { millis: 30_000 }
+    pub write_timeout: ConfigDuration = ConfigDuration { millis: 30_000 }
+    pub idle_timeout: ConfigDuration = ConfigDuration { millis: 60_000 }
+    pub drain_timeout: ConfigDuration = ConfigDuration { millis: 15_000 }
+    pub max_connections: Option<u64> = .None
+    pub proxy_protocol: ProxyProtocolInboundConfig = ProxyProtocolInboundConfig {}
+    pub http3: Option<Http3Config> = .None
+}
+
+/// Upstream backend target entry.
+pub struct UpstreamConfig {
+    pub address: str
+    pub weight: u32 = 1
+}
+
+/// Blue/Green deployment slot configuration.
+pub struct SlotConfig {
+    pub weight: u8 = 100
+    pub upstreams: Vec<UpstreamConfig> = []
+}
+
+/// Slot pinning by header or cookie.
+pub struct SlotPinningConfig {
+    pub header: Option<str> = .None
+    pub cookie: Option<str> = .None
+    pub allow_unhealthy: bool = false
+}
+
+/// Automatic rollback trigger configuration.
+pub struct AutoRollbackConfig {
+    pub enabled: bool = false
+    pub watch_window: ConfigDuration = ConfigDuration { millis: 60_000 }
+    pub eval_interval: ConfigDuration = ConfigDuration { millis: 5_000 }
+    pub error_rate_threshold: f64 = 0.05
+    pub min_requests: u64 = 20
+    pub consecutive_failures: u32 = 5
+}
+
+/// Active HTTP health check configuration.
+pub struct HealthCheckConfig {
+    pub path: str = "/healthz"
+    pub interval: ConfigDuration = ConfigDuration { millis: 10_000 }
+    pub timeout: ConfigDuration = ConfigDuration { millis: 2_000 }
+    pub healthy_threshold: u32 = 2
+    pub unhealthy_threshold: u32 = 3
+}
+
+/// Passive health ejection configuration.
+pub struct PassiveHealthConfig {
+    pub consecutive_failures: u32 = 5
+    pub eject_duration: ConfigDuration = ConfigDuration { millis: 30_000 }
+}
+
+/// Circuit breaker configuration.
+pub struct CircuitBreakerConfig {
+    pub failure_threshold: u32 = 5
+    pub break_duration: ConfigDuration = ConfigDuration { millis: 30_000 }
+}
+
+/// Concurrency bulkhead configuration.
+pub struct BulkheadConfig {
+    pub max_in_flight: u64 = 256
+    pub max_queue: u64 = 64
+}
+
+/// Upstream TLS client configuration.
+pub struct UpstreamTlsConfig {
+    pub enabled: bool = false
+    pub server_name: Option<str> = .None
+    pub insecure_skip_verify: bool = false
+    pub ca_pem: Option<str> = .None
+}
+
+/// Named L7 upstream service configuration.
+pub struct ServiceConfig {
+    pub protocol: UpstreamProtocol = .Http1
+    pub lb: LbAlgorithm = .RoundRobin
+    pub preserve_host: bool = false
+    pub upstream_host: Option<str> = .None
+    pub connect_timeout: ConfigDuration = ConfigDuration { millis: 5_000 }
+    pub request_timeout: ConfigDuration = ConfigDuration { millis: 30_000 }
+    pub slots: Map<str, SlotConfig> = Map.new()
+    pub slot_pinning: Option<SlotPinningConfig> = .None
+    pub auto_rollback: Option<AutoRollbackConfig> = .None
+    pub health_check: Option<HealthCheckConfig> = .None
+    pub passive_health: Option<PassiveHealthConfig> = .None
+    pub circuit_breaker: Option<CircuitBreakerConfig> = .None
+    pub bulkhead: Option<BulkheadConfig> = .None
+    pub tls_upstream: UpstreamTlsConfig = UpstreamTlsConfig {}
+    pub proxy_protocol_out: Option<ProxyProtocolVersion> = .None
+}
+
+/// Path rewrite rules.
+pub struct PathRewriteConfig {
+    pub strip_prefix: Option<str> = .None
+    pub add_prefix: Option<str> = .None
+}
+
+/// GCRA rate limit configuration.
+pub struct RateLimitConfig {
+    pub per_second: u64 = 100
+    pub burst: u64 = 0
+    pub key_by: RateLimitKeyBy = .Ip
+    pub header_name: Option<str> = .None
+}
+
+/// Retry policy configuration.
+pub struct RetryConfig {
+    pub max_attempts: u32 = 3
+    pub base_delay: ConfigDuration = ConfigDuration { millis: 50 }
+    pub max_delay: ConfigDuration = ConfigDuration { millis: 1_000 }
+    pub budget: ConfigDuration = ConfigDuration { millis: 5_000 }
+    pub retry_on_status: bool = true
+}
+
+/// IP allow/deny filter referencing named IP lists or inline CIDRs.
+pub struct IpFilterConfig {
+    pub allow: Vec<str> = []
+    pub deny: Vec<str> = []
+    pub allow_lists: Vec<str> = []
+    pub deny_lists: Vec<str> = []
+}
+
+/// CORS policy configuration.
+pub struct CorsConfig {
+    pub enabled: bool = false
+    pub allow_origins: Vec<str> = []
+    pub allow_methods: Vec<str> = []
+    pub allow_headers: Vec<str> = []
+    pub expose_headers: Vec<str> = []
+    pub allow_credentials: bool = false
+    pub max_age: ConfigDuration = ConfigDuration { millis: 3_600_000 }
+}
+
+/// Dynamic response compression policy.
+pub struct CompressionConfig {
+    pub enabled: bool = false
+    pub algorithms: Vec<CompressionAlgorithm> = []
+    pub min_bytes: ConfigByteSize = ConfigByteSize { bytes: 1_024 }
+    pub gzip_level: u32 = 4
+    pub brotli_quality: u32 = 4
+}
+
+/// JWT/JWKS authentication configuration.
+pub struct JwtAuthConfig {
+    pub enabled: bool = true
+    pub jwks_url: str = ""
+    pub issuer: Option<str> = .None
+    pub audience: Option<str> = .None
+    pub header: str = "authorization"
+}
+
+/// OIDC Authorization Code + PKCE configuration.
+pub struct OidcConfig {
+    pub enabled: bool = true
+    pub issuer: str = ""
+    pub client_id: str = ""
+    pub client_secret: Option<SecretString> = .None
+    pub redirect_url: str = ""
+    pub cookie_secret: SecretString = SecretString { raw: "" }
+}
+
+/// Traffic mirroring policy.
+pub struct TrafficMirrorConfig {
+    pub service: str
+    pub slot: Option<str> = .None
+    pub percentage: f64 = 0.0
+}
+
+/// Static edge-local response.
+pub struct StaticResponseConfig {
+    pub status: u16 = 200
+    pub body: str = ""
+    pub content_type: str = "text/plain; charset=utf-8"
+}
+
+/// Static edge-local redirect.
+pub struct StaticRedirectConfig {
+    pub status: u16 = 308
+    pub location: str
+}
+
+/// Edge-local static file server configuration.
+pub struct FileServerConfig {
+    pub root: str
+    pub fallback: Option<str> = .None
+}
+
+/// Header mutation rules (set/add/remove).
+pub struct HeaderMutationConfig {
+    pub set: Map<str, str> = Map.new()
+    pub add: Map<str, str> = Map.new()
+    pub remove: Vec<str> = []
+}
+
+/// Named L7 HTTP route configuration.
+pub struct HttpRouteConfig {
+    pub priority: i32 = 0
+    pub hosts: Vec<str> = []
+    pub paths: Vec<str> = []
+    pub methods: Vec<str> = []
+    pub headers: Map<str, str> = Map.new()
+    pub service: str = ""
+    pub respond: Option<StaticResponseConfig> = .None
+    pub redirect: Option<StaticRedirectConfig> = .None
+    pub file_server: Option<FileServerConfig> = .None
+    pub rewrite: Option<PathRewriteConfig> = .None
+    pub rate_limit: Option<RateLimitConfig> = .None
+    pub retry: Option<RetryConfig> = .None
+    pub ip_filter: Option<IpFilterConfig> = .None
+    pub cors: Option<CorsConfig> = .None
+    pub compression: Option<CompressionConfig> = .None
+    pub jwt_auth: Option<JwtAuthConfig> = .None
+    pub oidc: Option<OidcConfig> = .None
+    pub mirror: Option<TrafficMirrorConfig> = .None
+    pub request_headers: HeaderMutationConfig = HeaderMutationConfig {}
+    pub response_headers: HeaderMutationConfig = HeaderMutationConfig {}
+    pub websocket: bool = false
+    pub max_body_bytes: Option<ConfigByteSize> = .None
+}
+
+/// Named L4 TCP / protocol-aware TLS service configuration.
+pub struct TcpServiceConfig {
+    pub listener: str
+    pub mode: TcpTlsMode = .Raw
+    pub require_tls: bool = false
+    pub sni: Vec<str> = []
+    pub lb: LbAlgorithm = .RoundRobin
+    pub connect_timeout: ConfigDuration = ConfigDuration { millis: 5_000 }
+    pub idle_timeout: ConfigDuration = ConfigDuration { millis: 300_000 }
+    pub upstreams: Vec<UpstreamConfig> = []
+    pub upstream_tls: UpstreamTlsConfig = UpstreamTlsConfig {}
+}
+
+/// Named IP list source configuration.
+pub enum IpListConfig {
+    Inline {
+        cidrs: Vec<str>
+        allow_catch_all: bool = false
+    }
+    File {
+        path: str
+        max_entries: u64 = 50_000
+        allow_catch_all: bool = false
+    }
+    Http {
+        url: str
+        refresh_interval: ConfigDuration = ConfigDuration { millis: 3_600_000 }
+        max_entries: u64 = 50_000
+        allow_catch_all: bool = false
+        headers: Map<str, SecretString> = Map.new()
+    }
+    Api {
+        max_entries: u64 = 50_000
+        allow_catch_all: bool = false
+    }
+}
+
+/// Certificate store configuration.
+pub struct CertStoreConfig {
+    pub kind: CertStoreKind = .File
+    pub dir: str = "./vaelway-state/certs"
+    pub age_encrypt: bool = false
+    pub age_recipient: Option<str> = .None
+    pub age_identity_file: Option<str> = .None
+}
+
+/// Local Development CA configuration.
+pub struct DevCaConfig {
+    pub enabled: bool = false
+}
+
+/// TLS termination configuration.
+pub struct TlsConfig {
+    pub fallback_self_signed: bool = true
+    pub min_version: TlsMinVersion = .Tls12
+    pub require_client_cert: bool = false
+    pub store: CertStoreConfig = CertStoreConfig {}
+    pub dev_ca: DevCaConfig = DevCaConfig {}
+}
+
+/// On-Demand TLS policy for uncached SNIs.
+pub struct OnDemandTlsConfig {
+    pub enabled: bool = false
+    pub ask_url: Option<str> = .None
+    pub allowed_domain_suffixes: Vec<str> = []
+}
+
+/// ACME (RFC 8555) automatic certificate issuance configuration.
+pub struct AcmeConfig {
+    pub enabled: bool = false
+    pub directory_url: str = "https://acme-v02.api.letsencrypt.org/directory"
+    pub email: str = ""
+    pub agree_tos: bool = false
+    pub challenge: AcmeChallengeType = .Http01
+    pub domains: Vec<str> = []
+    pub renew_before_days: u32 = 30
+    pub check_interval: ConfigDuration = ConfigDuration { millis: 21_600_000 }
+    pub custom_ca_pem: Option<str> = .None
+    pub eab_kid: Option<str> = .None
+    pub eab_hmac_key: Option<SecretString> = .None
+    pub dns: Option<AcmeDnsConfig> = .None
+    pub on_demand: Option<OnDemandTlsConfig> = .None
+}
+
+/// Local dashboard user credential entry (Argon2id hash).
+pub struct AdminUserConfig {
+    pub username: str
+    pub password_hash: SecretString
+    pub role: str = "admin"
+}
+
+/// Trusted identity proxy (e.g. Vaelspire) forwarding configuration.
+pub struct TrustedProxyAuthConfig {
+    pub enabled: bool = false
+    pub trusted_cidrs: Vec<str> = []
+    pub user_header: str = "x-vaelspire-user"
+    pub role_header: str = "x-vaelspire-role"
+    pub shared_secret: Option<SecretString> = .None
+}
+
+/// Admin API & control-plane configuration (startup-only).
+pub struct AdminConfig {
+    pub enabled: bool = false
+    pub bind: str = "127.0.0.1:9090"
+    pub bearer_tokens: Vec<SecretString> = []
+    pub users: Vec<AdminUserConfig> = []
+    pub session_secret: Option<SecretString> = .None
+    pub session_ttl: ConfigDuration = ConfigDuration { millis: 28_800_000 }
+    pub trusted_proxy: Option<TrustedProxyAuthConfig> = .None
+    pub jwt_auth: Option<JwtAuthConfig> = .None
+    pub oidc: Option<OidcConfig> = .None
+    pub metrics_path: str = "/metrics"
+    pub audit_log_path: str = "./vaelway-state/audit.jsonl"
+    pub allow_insecure_no_auth: bool = false
+}
+
+/// Embedded dashboard UI configuration.
+pub struct DashboardConfig {
+    pub enabled: bool = false
+    pub base_path: str = "/ui"
+}
+
+/// Docker Engine label discovery configuration.
+pub struct DockerProviderConfig {
+    pub enabled: bool = false
+    pub endpoint: str = "unix:///var/run/docker.sock"
+    pub label_prefix: str = "vaelway"
+    pub exposed_by_default: bool = false
+    pub poll_fallback_interval: ConfigDuration = ConfigDuration { millis: 30_000 }
+}
+
+/// Rotating file log sink configuration.
+pub struct LogSinkConfig {
+    pub enabled: bool = false
+    pub path: str = ""
+    pub format: LogFormat = .Json
+    pub rotation: LogRotation = .Daily
+}
+
+/// OpenTelemetry OTLP/HTTP trace export configuration.
+pub struct OtelConfig {
+    pub enabled: bool = false
+    pub service_name: str = "vaelway"
+    pub endpoint: str = "http://127.0.0.1:4318/v1/traces"
+    pub sample_rate: f64 = 0.1
+    pub export_interval: ConfigDuration = ConfigDuration { millis: 5_000 }
+    pub batch_size: u64 = 128
+}
+
+/// Observability configuration.
+pub struct ObservabilityConfig {
+    pub log_level: str = "info"
+    pub prometheus_enabled: bool = true
+    pub access_log: LogSinkConfig = LogSinkConfig {}
+    pub error_log: LogSinkConfig = LogSinkConfig {}
+    pub otel: OtelConfig = OtelConfig {}
+}
+
+/// Global security settings.
+pub struct GlobalSecurityConfig {
+    pub trusted_proxies: Vec<str> = []
+    pub trusted_proxies_lists: Vec<str> = []
+    pub ip_filter: Option<IpFilterConfig> = .None
+    pub ip_filter_use_forwarded_ip: bool = false
+    pub default_max_body_bytes: ConfigByteSize = ConfigByteSize { bytes: 10_000_000 }
+    pub compression: Option<CompressionConfig> = .None
+}
+
+/// Top-level declarative configuration for Vaelway.
+pub struct VaelwayConfig {
+    pub version: u32 = 1
+    pub state_dir: str = "./vaelway-state"
+    pub listeners: Map<str, ListenerConfig> = Map.new()
+    pub routes: Map<str, HttpRouteConfig> = Map.new()
+    pub services: Map<str, ServiceConfig> = Map.new()
+    pub tcp_services: Map<str, TcpServiceConfig> = Map.new()
+    pub ip_lists: Map<str, IpListConfig> = Map.new()
+    pub tls: TlsConfig = TlsConfig {}
+    pub acme: AcmeConfig = AcmeConfig {}
+    pub admin: AdminConfig = AdminConfig {}
+    pub dashboard: DashboardConfig = DashboardConfig {}
+    pub docker: DockerProviderConfig = DockerProviderConfig {}
+    pub observability: ObservabilityConfig = ObservabilityConfig {}
+    pub security: GlobalSecurityConfig = GlobalSecurityConfig {}
+}
+
+/// Creates a default `VaelwayConfig` (schema version 1).
+pub fn VaelwayConfig.default() -> VaelwayConfig {
+    VaelwayConfig {}
+}
+
+/// Restores `[REDACTED]` secret markers from `prev` (bearer tokens, `eab_hmac_key`,
+/// and DNS provider secrets when the provider discriminant matches).
+pub fn VaelwayConfig.preserve_redacted_secrets_from(
+    mut cfg: VaelwayConfig,
+    prev: VaelwayConfig,
+) {
+    // Admin bearer tokens (positional restore when redacted)
+    for i in 0..cfg.admin.bearer_tokens.len() {
+        if cfg.admin.bearer_tokens[i].is_redacted_sentinel() && i < prev.admin.bearer_tokens.len() {
+            cfg.admin.bearer_tokens[i] = prev.admin.bearer_tokens[i].clone_secret()
+        }
+    }
+
+    // Admin session secret
+    if cfg.admin.session_secret is .Some(cur_s) {
+        if cur_s.is_redacted_sentinel() {
+            if prev.admin.session_secret is .Some(old_s) {
+                cfg.admin.session_secret = .Some(old_s.clone_secret())
+            }
+        }
+    }
+
+    // ACME EAB HMAC key
+    if cfg.acme.eab_hmac_key is .Some(cur_k) {
+        if cur_k.is_redacted_sentinel() {
+            if prev.acme.eab_hmac_key is .Some(old_k) {
+                cfg.acme.eab_hmac_key = .Some(old_k.clone_secret())
+            }
+        }
+    }
+
+    // ACME DNS provider secrets (only when provider discriminant matches)
+    let cur_dns_opt = std.mem.replace(mut cfg.acme.dns, .None)
+    if cur_dns_opt is .Some(cur_dns) {
+        if prev.acme.dns is .Some(old_dns) {
+            let merged_provider = preserve_dns_secrets(move cur_dns.provider, old_dns.provider)
+            cfg.acme.dns = .Some(AcmeDnsConfig {
+                propagation_delay: cur_dns.propagation_delay,
+                ttl: cur_dns.ttl,
+                provider: merged_provider,
+            })
+        } else {
+            cfg.acme.dns = .Some(cur_dns)
+        }
+    }
+}
+
+/// Validates semantic invariants across the entire `VaelwayConfig`.
+pub fn VaelwayConfig.validate(cfg: VaelwayConfig) -> Vec<ValidationIssue> {
+    let issues: Vec<ValidationIssue> = []
+
+    if cfg.version != 1 {
+        issues.push(ValidationIssue.new(
+            "version",
+            "unsupported config schema version ${cfg.version} (expected 1)",
+        ))
+    }
+
+    if cfg.state_dir.trim().is_empty() {
+        issues.push(ValidationIssue.new("state_dir", "state_dir must not be empty"))
+    }
+
+    // Validate listeners
+    let listener_names = cfg.listeners.keys_view()
+    for i in 0..listener_names.len() {
+        let name = listener_names[i]
+        if cfg.listeners.get_view(name) is .Some(l) {
+            let parsed: Option<SocketAddr> = try parse_socket_addr(l.bind)
+            if parsed is .None {
+                issues.push(ValidationIssue.new(
+                    "listeners.${name}.bind",
+                    "invalid socket address '${l.bind}'",
+                ))
+            }
+            if l.proxy_protocol.enabled {
+                for cidr in l.proxy_protocol.trusted_cidrs {
+                    let ok: Option<IpNet> = try parse_ip_entry(cidr, true)
+                    if ok is .None {
+                        issues.push(ValidationIssue.new(
+                            "listeners.${name}.proxy_protocol.trusted_cidrs",
+                            "invalid CIDR '${cidr}'",
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    // Validate IP lists
+    let ip_list_names = cfg.ip_lists.keys_view()
+    for i in 0..ip_list_names.len() {
+        let name = ip_list_names[i]
+        if cfg.ip_lists.get_view(name) is .Some(list_cfg) {
+            match list_cfg {
+                .Inline { cidrs, allow_catch_all } => {
+                    for cidr in cidrs {
+                        let ok: Option<IpNet> = try parse_ip_entry(cidr, allow_catch_all)
+                        if ok is .None {
+                            issues.push(ValidationIssue.new(
+                                "ip_lists.${name}.cidrs",
+                                "invalid or forbidden CIDR '${cidr}'",
+                            ))
+                        }
+                    }
+                }
+                .File { path, .. } => {
+                    if path.trim().is_empty() {
+                        issues.push(ValidationIssue.new(
+                            "ip_lists.${name}.path",
+                            "file path must not be empty",
+                        ))
+                    }
+                }
+                .Http { url, .. } => {
+                    if !url.starts_with("https://") && !url.starts_with("http://") {
+                        issues.push(ValidationIssue.new(
+                            "ip_lists.${name}.url",
+                            "HTTP IP list url must start with http:// or https://",
+                        ))
+                    }
+                }
+                .Api { max_entries, .. } => {
+                    if max_entries == 0 {
+                        issues.push(ValidationIssue.new(
+                            "ip_lists.${name}.max_entries",
+                            "max_entries must be > 0",
+                        ))
+                    }
+                }
+            }
+        }
+    }
+
+    // Validate services and slot weights (weights must sum to <= 100)
+    let svc_names = cfg.services.keys_view()
+    for i in 0..svc_names.len() {
+        let name = svc_names[i]
+        if cfg.services.get_view(name) is .Some(svc) {
+            if svc.slots.len() == 0 {
+                issues.push(ValidationIssue.new(
+                    "services.${name}.slots",
+                    "service must define at least one slot",
+                ))
+            }
+            let total_weight: u32 = 0
+            let slot_names = svc.slots.keys_view()
+            for j in 0..slot_names.len() {
+                let sname = slot_names[j]
+                if svc.slots.get_view(sname) is .Some(slot) {
+                    total_weight += slot.weight.to_u32()
+                    if slot.upstreams.is_empty() {
+                        issues.push(ValidationIssue.new(
+                            "services.${name}.slots.${sname}.upstreams",
+                            "slot must contain at least one upstream",
+                        ))
+                    }
+                    for u in slot.upstreams {
+                        if u.address.trim().is_empty() {
+                            issues.push(ValidationIssue.new(
+                                "services.${name}.slots.${sname}.upstreams",
+                                "upstream address must not be empty",
+                            ))
+                        }
+                    }
+                }
+            }
+            if total_weight > 100 {
+                issues.push(ValidationIssue.new(
+                    "services.${name}.slots",
+                    "slot weights sum to ${total_weight}, which exceeds 100",
+                ))
+            }
+        }
+    }
+
+    // Validate routes
+    let route_names = cfg.routes.keys_view()
+    for i in 0..route_names.len() {
+        let name = route_names[i]
+        if cfg.routes.get_view(name) is .Some(rt) {
+            let has_local = rt.respond is .Some(_)
+                || rt.redirect is .Some(_)
+                || rt.file_server is .Some(_)
+            if !has_local {
+                if rt.service.trim().is_empty() {
+                    issues.push(ValidationIssue.new(
+                        "routes.${name}.service",
+                        "route must reference a service or define respond/redirect/file_server",
+                    ))
+                } else if !cfg.services.contains(rt.service) {
+                    issues.push(ValidationIssue.new(
+                        "routes.${name}.service",
+                        "referenced service '${rt.service}' does not exist",
+                    ))
+                }
+            }
+            if rt.ip_filter is .Some(filter) {
+                validate_ip_filter("routes.${name}.ip_filter", filter, cfg.ip_lists, mut issues)
+            }
+            if rt.mirror is .Some(m) {
+                if !cfg.services.contains(m.service) {
+                    issues.push(ValidationIssue.new(
+                        "routes.${name}.mirror.service",
+                        "mirror target service '${m.service}' does not exist",
+                    ))
+                }
+                if m.percentage < 0.0 || m.percentage > 100.0 {
+                    issues.push(ValidationIssue.new(
+                        "routes.${name}.mirror.percentage",
+                        "mirror percentage must be in 0.0..=100.0",
+                    ))
+                }
+            }
+        }
+    }
+
+    // Validate TCP services (reject SNI dispatch for postgres and mysql)
+    let tcp_names = cfg.tcp_services.keys_view()
+    for i in 0..tcp_names.len() {
+        let name = tcp_names[i]
+        if cfg.tcp_services.get_view(name) is .Some(tcp) {
+            if !cfg.listeners.contains(tcp.listener) {
+                issues.push(ValidationIssue.new(
+                    "tcp_services.${name}.listener",
+                    "referenced listener '${tcp.listener}' does not exist",
+                ))
+            }
+            if (tcp.mode is .Postgres || tcp.mode is .Mysql) && !tcp.sni.is_empty() {
+                issues.push(ValidationIssue.new(
+                    "tcp_services.${name}.sni",
+                    "SNI dispatch is rejected for postgres and mysql TCP services",
+                ))
+            }
+            if tcp.upstreams.is_empty() {
+                issues.push(ValidationIssue.new(
+                    "tcp_services.${name}.upstreams",
+                    "TCP service must define at least one upstream",
+                ))
+            }
+        }
+    }
+
+    // Validate ACME
+    if cfg.acme.enabled {
+        if !cfg.acme.agree_tos {
+            issues.push(ValidationIssue.new(
+                "acme.agree_tos",
+                "agree_tos must be true when acme.enabled is true",
+            ))
+        }
+        if cfg.acme.domains.is_empty() {
+            issues.push(ValidationIssue.new(
+                "acme.domains",
+                "acme.domains must not be empty when acme.enabled is true",
+            ))
+        }
+        if cfg.acme.eab_hmac_key is .Some(k) {
+            if k.is_redacted_sentinel() {
+                issues.push(ValidationIssue.new(
+                    "acme.eab_hmac_key",
+                    "redacted sentinel '[REDACTED]' is not a valid credential",
+                ))
+            }
+        }
+        if cfg.acme.challenge is .Dns01 {
+            if cfg.acme.dns is .Some(dns) {
+                dns.validate(mut issues)
+            } else {
+                issues.push(ValidationIssue.new(
+                    "acme.dns",
+                    "acme.dns is required for dns-01 challenge",
+                ))
+            }
+        }
+    }
+
+    // Validate Admin exposure invariant: non-loopback bind requires auth or allow_insecure_no_auth
+    if cfg.admin.enabled {
+        let parsed_admin: Option<SocketAddr> = try parse_socket_addr(cfg.admin.bind)
+        if parsed_admin is .Some(addr) {
+            let has_auth = !cfg.admin.bearer_tokens.is_empty()
+                || !cfg.admin.users.is_empty()
+                || cfg.admin.jwt_auth is .Some(_)
+                || cfg.admin.oidc is .Some(_)
+                || (cfg.admin.trusted_proxy is .Some(tp) && tp.enabled)
+            if !addr.ip.is_loopback() && !has_auth && !cfg.admin.allow_insecure_no_auth {
+                issues.push(ValidationIssue.new(
+                    "admin.bind",
+                    "non-loopback admin.bind requires bearer_tokens, users, jwt_auth, oidc, trusted_proxy, or allow_insecure_no_auth = true",
+                ))
+            }
+        } else {
+            issues.push(ValidationIssue.new(
+                "admin.bind",
+                "invalid admin socket address '${cfg.admin.bind}'",
+            ))
+        }
+        for i in 0..cfg.admin.bearer_tokens.len() {
+            if cfg.admin.bearer_tokens[i].is_redacted_sentinel() {
+                issues.push(ValidationIssue.new(
+                    "admin.bearer_tokens[${i}]",
+                    "redacted sentinel '[REDACTED]' is not a valid credential",
+                ))
+            }
+        }
+        for i in 0..cfg.admin.users.len() {
+            if cfg.admin.users[i].password_hash.is_redacted_sentinel() {
+                issues.push(ValidationIssue.new(
+                    "admin.users[${i}].password_hash",
+                    "redacted sentinel '[REDACTED]' is not a valid credential",
+                ))
+            }
+        }
+    }
+
+    // Validate global security trusted_proxies
+    for cidr in cfg.security.trusted_proxies {
+        let ok: Option<IpNet> = try parse_ip_entry(cidr, true)
+        if ok is .None {
+            issues.push(ValidationIssue.new(
+                "security.trusted_proxies",
+                "invalid CIDR '${cidr}'",
+            ))
+        }
+    }
+    if cfg.security.ip_filter is .Some(filter) {
+        validate_ip_filter("security.ip_filter", filter, cfg.ip_lists, mut issues)
+    }
+
+    issues
+}
+
+priv fn validate_ip_filter(
+    prefix: str,
+    filter: IpFilterConfig,
+    ip_lists: Map<str, IpListConfig>,
+    mut issues: Vec<ValidationIssue>,
+) {
+    for cidr in filter.allow {
+        let ok: Option<IpNet> = try parse_ip_entry(cidr, true)
+        if ok is .None {
+            issues.push(ValidationIssue.new("${prefix}.allow", "invalid CIDR '${cidr}'"))
+        }
+    }
+    for cidr in filter.deny {
+        let ok: Option<IpNet> = try parse_ip_entry(cidr, true)
+        if ok is .None {
+            issues.push(ValidationIssue.new("${prefix}.deny", "invalid CIDR '${cidr}'"))
+        }
+    }
+    for list_name in filter.allow_lists {
+        if !ip_lists.contains(list_name) {
+            issues.push(ValidationIssue.new(
+                "${prefix}.allow_lists",
+                "referenced IP list '${list_name}' does not exist",
+            ))
+        }
+    }
+    for list_name in filter.deny_lists {
+        if !ip_lists.contains(list_name) {
+            issues.push(ValidationIssue.new(
+                "${prefix}.deny_lists",
+                "referenced IP list '${list_name}' does not exist",
+            ))
+        }
+    }
+}

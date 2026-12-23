@@ -1,0 +1,172 @@
+namespace vaelway.tls
+
+test "sni_resolver_exact_wildcard_and_fallback" {
+    let r = SniResolver.new()
+    r.insert(CertificateRecord {
+        domain: "api.example.com",
+        cert_pem: "CERT-API",
+        key_pem: vaelway.core.SecretString.new("KEY-API"),
+    })
+    r.insert(CertificateRecord {
+        domain: "*.example.com",
+        cert_pem: "CERT-WILD",
+        key_pem: vaelway.core.SecretString.new("KEY-WILD"),
+    })
+    r.set_fallback(CertificateRecord {
+        domain: "localhost",
+        cert_pem: "CERT-FB",
+        key_pem: vaelway.core.SecretString.new("KEY-FB"),
+    })
+
+    assert (r.resolve_domain("API.EXAMPLE.COM") ?? "") == "api.example.com"
+    assert (r.resolve_domain("web.example.com") ?? "") == "*.example.com"
+    assert (r.resolve_domain("other.net") ?? "") == "localhost"
+}
+
+test "acme_dns_helpers_enforce_porkbun_ttl_clamp_and_fqdn" {
+    assert acme_challenge_fqdn("*.example.com") == "_acme-challenge.example.com"
+    assert acme_challenge_fqdn("app.example.com") == "_acme-challenge.app.example.com"
+
+    let pb = vaelway.core.DnsProviderConfig.Porkbun {
+        api_key: vaelway.core.SecretString.new("k"),
+        secret_api_key: vaelway.core.SecretString.new("s"),
+    }
+    assert effective_dns_ttl(pb, 60) == 600
+    assert effective_dns_ttl(pb, 900) == 900
+
+    let cf = vaelway.core.DnsProviderConfig.Cloudflare {
+        api_token: vaelway.core.SecretString.new("t"),
+    }
+    assert effective_dns_ttl(cf, 60) == 60
+}
+
+test "on_demand_tls_suffix_allowlist" {
+    let cfg = vaelway.core.OnDemandTlsConfig {
+        enabled: true,
+        allowed_domain_suffixes: [".example.com"],
+    }
+    assert is_on_demand_domain_allowed(cfg, "tenant.example.com")
+    assert !is_on_demand_domain_allowed(cfg, "evil.org")
+}
+
+test "age_encrypted_pem_round_trip" {
+    provide { std.sys.Host } {
+        let sealed = seal_pem_with_passphrase("vault-pass", "-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----") catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert !sealed.is_empty()
+        let unsealed = unseal_pem_with_passphrase("vault-pass", sealed.view_of()) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert unsealed.contains("SECRET")
+    }
+}
+
+test "dev_ca_issues_verifiable_leaf_cert_and_file_store_round_trips" {
+    provide { std.sys.Host } {
+        let ca = DevCa.generate("Vaelway Test Root") catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let is_root_ca = inspect_pem_is_ca(ca.ca_cert_pem) catch {
+            err => {
+                let _ = err.message()
+                assert false
+                false
+            }
+        }
+        assert is_root_ca
+
+        let leaf = ca.issue_leaf("app.local.test") catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert leaf.domain == "app.local.test"
+        let is_leaf_ca = inspect_pem_is_ca(leaf.cert_pem) catch {
+            err => {
+                let _ = err.message()
+                assert false
+                true
+            }
+        }
+        assert !is_leaf_ca
+
+        let tmp = std.r#test.TempDir.with_prefix("vaelway-tls-") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let store = FileCertStore {
+            dir: tmp.path(),
+            age_passphrase: .Some(vaelway.core.SecretString.new("store-secret")),
+        }
+        store.save(leaf) catch {
+            _ => {
+                assert false
+                let _ = try std.r#test.TempDir.close(move tmp)
+                return
+            }
+        }
+        let loaded = store.load("app.local.test") catch {
+            _ => {
+                assert false
+                let _ = try std.r#test.TempDir.close(move tmp)
+                return
+            }
+        }
+        assert loaded.cert_pem == leaf.cert_pem
+        assert loaded.key_pem.expose() == leaf.key_pem.expose()
+        let _ = try std.r#test.TempDir.close(move tmp)
+    }
+}
+
+test "dns01_cleanup_runs_even_on_validation_failure_and_pkce_jwt" {
+    let rec = Dns01ChallengeRecord {
+        domain: "example.com",
+        fqdn: acme_challenge_fqdn("example.com"),
+        txt_value: dns01_txt_value("token.thumbprint"),
+        ttl: 60,
+    }
+    assert !rec.txt_value.is_empty()
+    let cleaned = false
+    let res: Result<(), vaelway.core.VaelwayError> = try run_dns01_with_cleanup<vaelway.core.VaelwayError>(
+        rec,
+        { _ => () },
+        { _ => fail vaelway.core.VaelwayError.Acme("CA rejected") },
+        { _ => cleaned = true },
+    )
+    assert res.is_err()
+    assert cleaned
+
+    let ch = pkce_s256_challenge("dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+    assert ch == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM"
+
+    let jwt_cfg = vaelway.core.JwtAuthConfig {
+        jwks_url: "https://auth.example.com/jwks",
+        issuer: .Some("https://auth.example.com"),
+        audience: .Some("api"),
+    }
+    let valid_ok: Option<()> = try validate_jwt_claims(
+        jwt_cfg,
+        ValidatedJwtClaims { sub: "u1", iss: "https://auth.example.com", aud: "api", exp: 2_000 },
+        1_000,
+    )
+    assert valid_ok is .Some(_)
+    let expired: Option<()> = try validate_jwt_claims(
+        jwt_cfg,
+        ValidatedJwtClaims { sub: "u1", iss: "https://auth.example.com", aud: "api", exp: 500 },
+        1_000,
+    )
+    assert expired is .None
+}

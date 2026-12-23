@@ -1,0 +1,126 @@
+namespace vaelway.config
+
+test "ucl_parses_production_like_config_and_validates" {
+    let ucl = """
+    # Production-like config
+    version = 1
+    state_dir = "/var/lib/vaelway"
+
+    listeners "http" {
+      bind = 0.0.0.0:80
+      protocol = http
+      tls = false
+      redirect_https_port = 443
+    }
+
+    listeners "postgres" {
+      bind = 0.0.0.0:5432
+      protocol = tcp
+      tls = true
+    }
+
+    ip_lists "bans" {
+      source = api
+      max_entries = 50000
+    }
+
+    services "api" {
+      protocol = http1
+      lb = round_robin
+      slots "blue" {
+        weight = 100
+        upstreams = [
+          { address = "api-blue:8080", weight = 1 }
+        ]
+      }
+      slots "green" {
+        weight = 0
+        upstreams = [
+          { address = "api-green:8080", weight = 1 }
+        ]
+      }
+    }
+
+    routes "api" {
+      priority = 100
+      hosts = ["api.example.com"]
+      paths = ["/api/{*rest}"]
+      service = api
+      ip_filter {
+        deny_lists = ["bans"]
+      }
+    }
+
+    tcp_services "postgres" {
+      listener = postgres
+      mode = postgres
+      require_tls = true
+      upstreams = [
+        { address = "postgres:5432", weight = 1 }
+      ]
+    }
+
+    admin {
+      enabled = true
+      bind = 0.0.0.0:9090
+      bearer_tokens = ["super-secret-admin-token"]
+    }
+    """
+
+    let cfg = load_ucl_config(ucl) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert cfg.version == 1
+    assert cfg.listeners.len() == 2
+    assert cfg.services.len() == 1
+    assert cfg.routes.len() == 1
+    assert cfg.tcp_services.len() == 1
+    let issues = cfg.validate()
+    assert issues.is_empty()
+}
+
+test "surgical_editor_preserves_comments_and_env_refs" {
+    let raw = "# Keep this comment\nversion = 1\nadmin {\n  enabled = true\n  bearer_tokens = [\"$${VAELWAY_ADMIN_TOKEN}\"]\n}\n"
+    let updated = upsert_admin_user_ucl(raw, "alice", "$$argon2id$$hash", "admin")
+    assert updated.contains("# Keep this comment")
+    assert updated.contains("$${VAELWAY_ADMIN_TOKEN}")
+    assert updated.contains("users \"alice\"")
+
+    let removed = remove_admin_user_ucl(updated, "alice")
+    assert removed.contains("# Keep this comment")
+    assert removed.contains("$${VAELWAY_ADMIN_TOKEN}")
+    assert !removed.contains("users \"alice\"")
+}
+
+test "dotenv_integration_resolves_secret_placeholders" {
+    let env_map = parse_dotenv_map("VAELWAY_ADMIN_TOKEN=from-dotenv-secret\n# comment\n")
+    assert (env_map.lookup("VAELWAY_ADMIN_TOKEN") ?? "") == "from-dotenv-secret"
+
+    let cfg = vaelway.core.VaelwayConfig.default()
+    cfg.admin.enabled = true
+    cfg.admin.bearer_tokens.push(vaelway.core.SecretString.new("$${VAELWAY_ADMIN_TOKEN}"))
+    provide { std.sys.Host } {
+        let issues = resolve_config_secrets_with_dotenv(mut cfg, env_map)
+        assert issues.is_empty()
+    }
+    assert cfg.admin.bearer_tokens[0].expose() == "from-dotenv-secret"
+}
+
+test "list_admin_users_and_env_overrides" {
+    let raw = upsert_admin_user_ucl("", "alice", "hash1", "admin")
+    let raw2 = upsert_admin_user_ucl(raw, "bob", "hash2", "viewer")
+    let users = list_admin_users_ucl(raw2)
+    assert users.len() == 2
+
+    let cfg = vaelway.core.VaelwayConfig.default()
+    apply_vaelway_env_overrides(mut cfg, { k =>
+        if k == "VAELWAY_STATE_DIR" { .Some("/srv/vaelway") }
+        else if k == "VAELWAY_LOG_LEVEL" { .Some("debug") }
+        else { .None }
+    })
+    assert cfg.state_dir == "/srv/vaelway"
+    assert cfg.observability.log_level == "debug"
+}

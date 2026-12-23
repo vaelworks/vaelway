@@ -1,0 +1,8 @@
+/// `vaelway.docker`: `vaelway.*` Docker container label parser and discovery patch builder.
+Package {
+    name: "vaelway.docker"
+    caps: []
+    deps: [
+        Dep { name: "vaelway.core" }
+    ]
+}

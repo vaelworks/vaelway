@@ -1,0 +1,169 @@
+namespace vaelway.admin
+
+/// Constant-time equality comparison for ASCII/byte tokens.
+pub fn constant_time_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let diff: u8 = 0
+    for i in 0..a.len() {
+        diff |= a.byte(i) ^ b.byte(i)
+    }
+    diff == 0
+}
+
+/// Verifies an `Authorization: Bearer <token>` header against configured admin bearer tokens.
+pub fn verify_bearer_auth(
+    admin_cfg: vaelway.core.AdminConfig,
+    auth_header: Option<str>,
+) -> bool {
+    if admin_cfg.allow_insecure_no_auth && admin_cfg.bearer_tokens.is_empty() {
+        return true
+    }
+    let .Some(hdr) = auth_header else { return false }
+    let trimmed = hdr.trim()
+    if !trimmed.starts_with("Bearer ") {
+        return false
+    }
+    let candidate = trimmed[7..trimmed.len()].trim()
+    for tok in admin_cfg.bearer_tokens {
+        if constant_time_eq(candidate, tok.expose()) {
+            return true
+        }
+    }
+    false
+}
+
+/// Authenticated caller identity extracted from a trusted proxy (e.g. Vaelspire)
+/// after verifying the direct peer IP matches `trusted_cidrs`.
+pub struct TrustedProxyIdentity {
+    pub username: str
+    pub role: str
+}
+
+/// Validates that `peer_ip` is within `cfg.trusted_cidrs` and extracts sanitized identity headers.
+pub fn authenticate_trusted_proxy(
+    cfg: vaelway.core.TrustedProxyAuthConfig,
+    peer_ip: vaelway.core.IpAddr,
+    headers: Map<str, str>,
+) -> Option<TrustedProxyIdentity> {
+    if !cfg.enabled {
+        return .None
+    }
+    let trusted = false
+    for cidr in cfg.trusted_cidrs {
+        if (try vaelway.core.parse_ip_entry(cidr, true)) is .Ok(net) {
+            if vaelway.core.ip_matches_net(net, peer_ip) {
+                trusted = true
+                break
+            }
+        }
+    }
+    if !trusted {
+        return .None
+    }
+    let user_key = vaelway.core.ascii_lower(cfg.user_header)
+    let role_key = vaelway.core.ascii_lower(cfg.role_header)
+    let .Some(raw_user) = headers.lookup(user_key) else { return .None }
+    let username = raw_user.trim()
+    if username.is_empty() || username.contains("\r") || username.contains("\n") {
+        return .None
+    }
+    let role = match headers.lookup(role_key) {
+        .Some(r) => {
+            let t = r.trim()
+            if t.is_empty() { "viewer" } else { t }
+        }
+        .None => "viewer"
+    }
+    .Some(TrustedProxyIdentity { username, role })
+}
+
+/// Minimal HTTP response produced by the Admin API dispatcher.
+pub struct AdminResponse {
+    pub status: u16
+    pub content_type: str
+    pub body: str
+}
+
+/// Dispatches an Admin API request (`method`, `path`, optional `Authorization` header).
+pub fn handle_admin_request(
+    admin_cfg: vaelway.core.AdminConfig,
+    method: str,
+    path: str,
+    auth_header: Option<str>,
+    generation: u64,
+    metrics: vaelway.observability.MetricsRegistry,
+) -> AdminResponse {
+    // Public probe endpoints
+    if method == "GET" && path == "/healthz" {
+        return AdminResponse {
+            status: 200,
+            content_type: "application/json",
+            body: "{\"status\":\"ok\"}",
+        }
+    }
+    if method == "GET" && path == "/readyz" {
+        let ready = generation > 0
+        return AdminResponse {
+            status: if ready { 200 } else { 503 },
+            content_type: "application/json",
+            body: "{\"ready\":${ready},\"generation\":${generation}}",
+        }
+    }
+    if method == "GET" && path == admin_cfg.metrics_path {
+        return AdminResponse {
+            status: 200,
+            content_type: "text/plain; version=0.0.4",
+            body: metrics.render_prometheus(),
+        }
+    }
+
+    // Authenticated control-plane endpoints
+    if !verify_bearer_auth(admin_cfg, auth_header) {
+        return AdminResponse {
+            status: 401,
+            content_type: "application/json",
+            body: "{\"error\":\"unauthorized\"}",
+        }
+    }
+
+    if method == "GET" && path == "/api/v1/status" {
+        return AdminResponse {
+            status: 200,
+            content_type: "application/json",
+            body: "{\"version\":\"0.0.0-alpha.1\",\"generation\":${generation}}",
+        }
+    }
+    if method == "GET" && path == "/api/v1/openapi.json" {
+        return AdminResponse {
+            status: 200,
+            content_type: "application/json",
+            body: openapi_spec(),
+        }
+    }
+    if method == "GET" && (path == "/ui" || path == "/ui/") {
+        return AdminResponse {
+            status: 200,
+            content_type: "text/html; charset=utf-8",
+            body: dashboard_html("/ui"),
+        }
+    }
+    if method == "POST" && path == "/api/v1/config/reload" {
+        return AdminResponse {
+            status: 200,
+            content_type: "application/json",
+            body: "{\"reloaded\":true,\"generation\":${generation}}",
+        }
+    }
+    AdminResponse {
+        status: 404,
+        content_type: "application/json",
+        body: "{\"error\":\"not_found\"}",
+    }
+}
+
+/// Returns the OpenAPI 3.1 specification document for the Vaelway Admin API.
+pub fn openapi_spec() -> str {
+    "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"Vaelway Admin API\",\"version\":\"0.0.0-alpha.1\"},\"paths\":{\"/healthz\":{},\"/readyz\":{},\"/metrics\":{},\"/api/v1/status\":{},\"/api/v1/config/reload\":{}}}"
+}

@@ -1,0 +1,8 @@
+/// `vaelway.deploy`: Blue/Green slot state machine, health gate, auto-rollback, and revision ledger.
+Package {
+    name: "vaelway.deploy"
+    caps: []
+    deps: [
+        Dep { name: "vaelway.core" }
+    ]
+}

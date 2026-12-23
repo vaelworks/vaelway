@@ -1,0 +1,128 @@
+namespace vaelway.runtime
+
+test "runtime_merges_docker_override_and_preserves_authoritative_weights" {
+    let rt = VaelwayRuntime.new()
+
+    // Base file config (priority 100)
+    let base = vaelway.core.VaelwayConfig.default()
+    let slots: Map<str, vaelway.core.SlotConfig> = Map.new()
+    slots.insert(
+        "blue",
+        vaelway.core.SlotConfig {
+            weight: 100,
+            upstreams: [vaelway.core.UpstreamConfig { address: "file-blue:8080" }],
+        },
+    )
+    slots.insert(
+        "green",
+        vaelway.core.SlotConfig {
+            weight: 0,
+            upstreams: [vaelway.core.UpstreamConfig { address: "file-green:8080" }],
+        },
+    )
+    base.services.insert("api", vaelway.core.ServiceConfig { slots })
+    base.routes.insert(
+        "api",
+        vaelway.core.HttpRouteConfig {
+            priority: 10,
+            hosts: ["api.example.com"],
+            paths: ["/{*rest}"],
+            service: "api",
+        },
+    )
+
+    let g1 = rt.apply_config("boot", move base, []) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert g1 == 1
+
+    // Promote green to 100% via DeploymentManager
+    let _ = rt.deploy.promote("api", "green", true, "release v2") catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+
+    // Re-apply config with a Docker patch (priority 200) that proposes blue=100, green=0.
+    // Authoritative weights must keep green=100, blue=0!
+    let base2 = vaelway.core.VaelwayConfig.default()
+    let docker_patch = vaelway.core.ConfigPatch.empty("docker", vaelway.core.PRIORITY_DOCKER)
+    let dslots: Map<str, vaelway.core.SlotConfig> = Map.new()
+    dslots.insert(
+        "blue",
+        vaelway.core.SlotConfig {
+            weight: 100,
+            upstreams: [vaelway.core.UpstreamConfig { address: "docker-blue:8080" }],
+        },
+    )
+    dslots.insert(
+        "green",
+        vaelway.core.SlotConfig {
+            weight: 0,
+            upstreams: [vaelway.core.UpstreamConfig { address: "docker-green:8080" }],
+        },
+    )
+    docker_patch.services.insert("api", vaelway.core.ServiceConfig { slots: dslots })
+
+    let g2 = rt.apply_config("reload-1", move base2, [move docker_patch]) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert g2 == 2
+    assert rt.audit.verify()
+    if rt.engine.active is .Some(ag) {
+        if ag.snapshot.services.get_view("api") is .Some(svc) {
+            if svc.slots.get_view("green") is .Some(g) {
+                assert g.weight == 100
+            } else {
+                assert false
+            }
+            if svc.slots.get_view("blue") is .Some(b) {
+                assert b.weight == 0
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "runtime_dev_ca_bootstrap_and_admin_http1_dispatch" {
+    let rt = VaelwayRuntime.new()
+    let cfg = vaelway.core.VaelwayConfig.default()
+    cfg.admin.enabled = true
+    cfg.admin.bind = "127.0.0.1:9090"
+    cfg.admin.bearer_tokens.push(vaelway.core.SecretString.new("rt-token"))
+    let _ = rt.apply_config("boot", move cfg, []) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+
+    provide { std.sys.Host } {
+        rt.bootstrap_dev_ca_cert("dev.local.test") catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+    }
+    assert (rt.tls.resolve_domain("dev.local.test") ?? "") == "dev.local.test"
+
+    let hz = rt.handle_admin_http1("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:9090\r\n\r\n")
+    assert hz.starts_with("HTTP/1.1 200 OK\r\n")
+
+    let st = rt.handle_admin_http1("GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:9090\r\nAuthorization: Bearer rt-token\r\n\r\n")
+    assert st.starts_with("HTTP/1.1 200 OK\r\n")
+    assert st.contains("\"generation\":1")
+}

@@ -1,0 +1,132 @@
+namespace vaelway.proxy
+
+/// Endpoint health state tracked by `HealthRegistry`.
+pub struct EndpointHealth {
+    pub address: str
+    pub healthy: bool = true
+    pub consecutive_failures: u32 = 0
+    pub consecutive_successes: u32 = 0
+    pub circuit_open: bool = false
+}
+
+/// Active/passive health and circuit-breaker registry for upstream endpoints.
+pub struct HealthRegistry {
+    pub endpoints: Map<str, EndpointHealth> = Map.new()
+}
+
+/// Creates a new `HealthRegistry`.
+pub fn HealthRegistry.new() -> HealthRegistry {
+    HealthRegistry {}
+}
+
+/// Records a failed request/probe for `address` and opens the circuit when threshold is reached.
+pub fn HealthRegistry.record_failure(
+    mut reg: HealthRegistry,
+    address: str,
+    unhealthy_threshold: u32,
+) {
+    let cur = reg.endpoints.remove(address) ?? EndpointHealth { address: address.clone() }
+    let fails = cur.consecutive_failures + 1
+    let is_healthy = fails < unhealthy_threshold
+    reg.endpoints.insert(
+        address.clone(),
+        EndpointHealth {
+            address: address.clone(),
+            healthy: is_healthy,
+            consecutive_failures: fails,
+            consecutive_successes: 0,
+            circuit_open: !is_healthy,
+        },
+    )
+}
+
+/// Records a successful request/probe for `address` and restores health once threshold is met.
+pub fn HealthRegistry.record_success(
+    mut reg: HealthRegistry,
+    address: str,
+    healthy_threshold: u32,
+) {
+    let cur = reg.endpoints.remove(address) ?? EndpointHealth { address: address.clone() }
+    let succ = cur.consecutive_successes + 1
+    let is_healthy = cur.healthy || succ >= healthy_threshold
+    reg.endpoints.insert(
+        address.clone(),
+        EndpointHealth {
+            address: address.clone(),
+            healthy: is_healthy,
+            consecutive_failures: 0,
+            consecutive_successes: succ,
+            circuit_open: !is_healthy,
+        },
+    )
+}
+
+/// Returns `true` if `address` is currently healthy (unknown addresses default to healthy).
+pub fn HealthRegistry.is_healthy(reg: HealthRegistry, address: str) -> bool {
+    if reg.endpoints.get_view(address) is .Some(h) {
+        return h.healthy
+    }
+    true
+}
+
+/// Atomic data-plane generation holding a compiled `RuntimeSnapshot` and its forked `HealthRegistry`.
+pub struct ActiveGeneration {
+    pub snapshot: vaelway.core.RuntimeSnapshot
+    pub health: HealthRegistry
+}
+
+/// Data-plane engine enforcing atomic generation swap: a rejected reload leaves the
+/// previous generation completely untouched.
+pub struct ProxyEngine {
+    pub active: Option<ActiveGeneration> = .None
+}
+
+/// Creates a new `ProxyEngine` with no active generation yet.
+pub fn ProxyEngine.new() -> ProxyEngine {
+    ProxyEngine {}
+}
+
+/// Compiles and atomically publishes a new generation. On validation error, the
+/// previous active generation remains in place.
+pub fn ProxyEngine.publish(
+    mut engine: ProxyEngine,
+    move revision_id: str,
+    generation: u64,
+    move config: vaelway.core.VaelwayConfig,
+    authoritative_weights: Map<str, Map<str, u8>>,
+) -> u64 fails { vaelway.core.VaelwayError } {
+    let snap = vaelway.core.RuntimeSnapshot.compile(
+        move revision_id,
+        generation,
+        move config,
+        authoritative_weights,
+    )?
+    let gen_num = snap.generation
+    engine.active = .Some(ActiveGeneration {
+        snapshot: snap,
+        health: HealthRegistry.new(),
+    })
+    gen_num
+}
+
+/// Returns the current active generation number, or `0` if none is published.
+pub fn ProxyEngine.current_generation(engine: ProxyEngine) -> u64 {
+    if engine.active is .Some(ag) {
+        return ag.snapshot.generation
+    }
+    0
+}
+
+/// Routes an HTTP request against the active generation's compiled snapshot.
+pub fn ProxyEngine.route_http(
+    engine: ProxyEngine,
+    host: str,
+    method: str,
+    path: str,
+    headers: Map<str, str>,
+) -> Option<RouteMatch> {
+    if engine.active is .Some(ag) {
+        return match_http_route(ag.snapshot.http_hosts, host, method, path, headers)
+    }
+    .None
+}

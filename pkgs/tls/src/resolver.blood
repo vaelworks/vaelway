@@ -1,0 +1,101 @@
+namespace vaelway.tls
+
+/// Stored TLS certificate + key PEM material.
+pub struct CertificateRecord {
+    pub domain: str
+    pub cert_pem: str
+    pub key_pem: vaelway.core.SecretString
+    pub issuer: str = "self-signed"
+}
+
+/// In-memory SNI certificate store and resolver supporting exact matches,
+/// single-label wildcards (`*.example.com`), and optional fallback certificate.
+pub struct SniResolver {
+    pub certs: Map<str, CertificateRecord> = Map.new()
+    pub fallback: Option<CertificateRecord> = .None
+}
+
+/// Creates a new empty `SniResolver`.
+pub fn SniResolver.new() -> SniResolver {
+    SniResolver {}
+}
+
+/// Inserts or replaces a certificate for `domain` (normalized to lowercase).
+pub fn SniResolver.insert(mut r: SniResolver, move rec: CertificateRecord) {
+    let key = vaelway.core.ascii_lower(rec.domain.trim())
+    r.certs.insert(move key, move rec)
+}
+
+/// Sets the fallback certificate returned when no exact or wildcard match exists.
+pub fn SniResolver.set_fallback(mut r: SniResolver, move rec: CertificateRecord) {
+    r.fallback = .Some(rec)
+}
+
+/// Resolves the certificate domain for an incoming SNI server name:
+/// 1. Exact lowercase match
+/// 2. Single-label wildcard match (`foo.example.com` -> `*.example.com`)
+/// 3. Fallback certificate if configured
+pub fn SniResolver.resolve_domain(r: SniResolver, sni: str) -> Option<str> {
+    let norm = vaelway.core.ascii_lower(sni.trim())
+    if r.certs.contains(norm) {
+        return .Some(norm)
+    }
+    if (try norm.find(".")) is .Ok(dot) {
+        let rest = norm[(dot + 1)..norm.len()]
+        if !rest.is_empty() {
+            let wild = "*.${rest}"
+            if r.certs.contains(wild) {
+                return .Some(wild)
+            }
+        }
+    }
+    if r.fallback is .Some(fb) {
+        return .Some(fb.domain.clone())
+    }
+    .None
+}
+
+/// Returns the `_acme-challenge.<domain>` FQDN for DNS-01 validation (stripping `*.` wildcard prefix).
+pub fn acme_challenge_fqdn(domain: str) -> str {
+    let clean = vaelway.core.ascii_lower(domain.trim())
+    let base = if clean.starts_with("*.") {
+        clean[2..clean.len()].clone()
+    } else {
+        clean
+    }
+    "_acme-challenge.${base}"
+}
+
+/// Enforces provider-specific DNS-01 TTL clamps (Porkbun requires TTL >= 600).
+pub fn effective_dns_ttl(provider: vaelway.core.DnsProviderConfig, requested_ttl: u32) -> u32 {
+    match provider {
+        .Porkbun { .. } => {
+            if requested_ttl < 600 { 600 } else { requested_ttl }
+        }
+        _ => requested_ttl
+    }
+}
+
+/// Checks whether `domain` is allowed by an `OnDemandTlsConfig` suffix allowlist.
+pub fn is_on_demand_domain_allowed(
+    cfg: vaelway.core.OnDemandTlsConfig,
+    domain: str,
+) -> bool {
+    if !cfg.enabled {
+        return false
+    }
+    let norm = vaelway.core.ascii_lower(domain.trim())
+    if norm.is_empty() {
+        return false
+    }
+    if cfg.allowed_domain_suffixes.is_empty() {
+        return true
+    }
+    for suffix in cfg.allowed_domain_suffixes {
+        let s = vaelway.core.ascii_lower(suffix.trim())
+        if norm.ends_with(s) {
+            return true
+        }
+    }
+    false
+}

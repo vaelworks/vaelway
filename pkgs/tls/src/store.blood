@@ -1,0 +1,38 @@
+namespace vaelway.tls
+
+/// Encrypts a PEM private key or certificate bundle with an `age` passphrase using
+/// `neotales.age` for at-rest storage (`tls.store.age_encrypt = true`).
+pub fn seal_pem_with_passphrase(
+    passphrase: str,
+    pem: str,
+) -> Vec<u8> needs { std.sys.Random } fails { vaelway.core.VaelwayError } {
+    neotales.age.encrypt_with_passphrase_work_factor(
+        passphrase,
+        10,
+        std.bytes.of_str(pem).view_of(),
+    ) catch {
+        err => fail vaelway.core.VaelwayError.Tls("age encryption failed: ${err.describe()}")
+    }
+}
+
+/// Decrypts an `age`-encrypted PEM blob produced by `seal_pem_with_passphrase`.
+pub fn unseal_pem_with_passphrase(
+    passphrase: str,
+    ciphertext: [u8],
+) -> str fails { vaelway.core.VaelwayError } {
+    let plain = neotales.age.decrypt_with_passphrase(passphrase, ciphertext) catch {
+        err => fail vaelway.core.VaelwayError.Tls("age decryption failed: ${err.describe()}")
+    }
+    std.text.from_utf8(plain) catch {
+        std.Malformed { .. } => fail vaelway.core.VaelwayError.Tls("decrypted PEM is not valid UTF-8")
+    }
+}
+
+/// Validates and parses an X.509 PEM certificate via `neotales.x509`, returning whether
+/// the certificate is marked as a CA.
+pub fn inspect_pem_is_ca(cert_pem: str) -> bool fails { vaelway.core.VaelwayError } {
+    let cert = neotales.x509.Certificate.from_pem(cert_pem) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("invalid X.509 PEM certificate")
+    }
+    cert.is_ca()
+}

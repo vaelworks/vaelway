@@ -1,0 +1,114 @@
+namespace vaelway.runtime
+
+/// Applies a priority-ordered list of `ConfigPatch` overlays onto `base`.
+///
+/// Enforces the Vaelway Docker invariant: higher-priority patches (Docker=200 > File=100,
+/// Admin=300 > Docker=200) replace the whole named service, route, or TCP service rather
+/// than deep-merging individual fields.
+pub fn merge_config_patches(
+    move base: vaelway.core.VaelwayConfig,
+    move patches: Vec<vaelway.core.ConfigPatch>,
+) -> vaelway.core.VaelwayConfig {
+    let sorted = patches
+    sorted.sort_by { a, b =>
+        if a.priority < b.priority {
+            .Less
+        } else if a.priority > b.priority {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+
+    let cfg = base
+    for patch in move sorted {
+        for rem in patch.removed_services {
+            let _ = cfg.services.remove(rem)
+        }
+        for rem in patch.removed_routes {
+            let _ = cfg.routes.remove(rem)
+        }
+        for rem in patch.removed_tcp_services {
+            let _ = cfg.tcp_services.remove(rem)
+        }
+
+        let skeys = clone_keys(patch.services.keys_view())
+        for k in skeys {
+            if patch.services.remove(k) is .Some(svc) {
+                cfg.services.insert(k.clone(), move svc)
+            }
+        }
+        let rkeys = clone_keys(patch.routes.keys_view())
+        for k in rkeys {
+            if patch.routes.remove(k) is .Some(rt) {
+                cfg.routes.insert(k.clone(), move rt)
+            }
+        }
+        let tkeys = clone_keys(patch.tcp_services.keys_view())
+        for k in tkeys {
+            if patch.tcp_services.remove(k) is .Some(tcp) {
+                cfg.tcp_services.insert(k.clone(), move tcp)
+            }
+        }
+    }
+    cfg
+}
+
+priv fn clone_keys(keys: [str]) -> Vec<str> {
+    let out: Vec<str> = []
+    for k in keys {
+        out.push(k.clone())
+    }
+    out
+}
+
+/// Top-level Vaelway control-plane and data-plane runtime coordinator.
+pub struct VaelwayRuntime {
+    pub engine: vaelway.proxy.ProxyEngine = vaelway.proxy.ProxyEngine.new()
+    pub deploy: vaelway.deploy.DeploymentManager = vaelway.deploy.DeploymentManager.new()
+    pub audit: vaelway.observability.AuditChain = vaelway.observability.AuditChain.new()
+    pub metrics: vaelway.observability.MetricsRegistry = vaelway.observability.MetricsRegistry.new()
+    pub tls: vaelway.tls.SniResolver = vaelway.tls.SniResolver.new()
+    pub next_generation: u64 = 1
+}
+
+/// Creates a new `VaelwayRuntime`.
+pub fn VaelwayRuntime.new() -> VaelwayRuntime {
+    VaelwayRuntime {}
+}
+
+/// Merges `base` with `patches`, synchronizes `DeploymentManager` authoritative weights,
+/// validates and atomically publishes a new `RuntimeSnapshot` generation, and appends
+/// an audit entry.
+pub fn VaelwayRuntime.apply_config(
+    mut rt: VaelwayRuntime,
+    move revision_id: str,
+    move base: vaelway.core.VaelwayConfig,
+    move patches: Vec<vaelway.core.ConfigPatch>,
+) -> u64 fails { vaelway.core.VaelwayError } {
+    let merged = merge_config_patches(move base, move patches)
+
+    // Sync discovered services into DeploymentManager (preserving authoritative weights)
+    let svc_names = clone_keys(merged.services.keys_view())
+    for sname in svc_names {
+        if merged.services.get_view(sname) is .Some(svc) {
+            let slot_w: Map<str, u8> = Map.new()
+            let sl_names = svc.slots.keys_view()
+            for j in 0..sl_names.len() {
+                let sl = sl_names[j]
+                if svc.slots.get_view(sl) is .Some(slot) {
+                    slot_w.insert(sl.clone(), slot.weight)
+                }
+            }
+            rt.deploy.sync_service(sname, slot_w)
+        }
+    }
+
+    let gen = rt.next_generation
+    let published = rt.engine.publish(move revision_id, gen, move merged, rt.deploy.weights)?
+    rt.next_generation = published + 1
+    rt.metrics.inc_counter("vaelway_config_reloads_total", 1)
+    rt.metrics.set_gauge("vaelway_active_generation", published.to_i64())
+    rt.audit.append("runtime", "system", "config.apply", "generation/${published}", "ok")
+    published
+}

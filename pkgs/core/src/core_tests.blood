@@ -1,0 +1,198 @@
+namespace vaelway.core
+
+test "secret_string_redacts_and_detects_sentinel" {
+    let s = SecretString.new("super-secret-token")
+    assert s.expose() == "super-secret-token"
+    assert s.display() == "[REDACTED]"
+    assert !s.is_redacted_sentinel()
+
+    let red = SecretString.new(REDACTED_SENTINEL.clone())
+    assert red.is_redacted_sentinel()
+}
+
+test "config_duration_parse_and_format" {
+    let d1 = ConfigDuration.parse("500ms") catch { ScalarParseError { .. } => ConfigDuration {} }
+    assert d1.as_millis() == 500
+    assert d1.to_string() == "500ms"
+
+    let d2 = ConfigDuration.parse("30s") catch { ScalarParseError { .. } => ConfigDuration {} }
+    assert d2.as_secs() == 30
+    assert d2.to_string() == "30s"
+
+    let d3 = ConfigDuration.parse("6h") catch { ScalarParseError { .. } => ConfigDuration {} }
+    assert d3.as_secs() == 21_600
+    assert d3.to_string() == "6h"
+
+    let d4 = ConfigDuration.parse("7d") catch { ScalarParseError { .. } => ConfigDuration {} }
+    assert d4.to_string() == "7d"
+}
+
+test "config_byte_size_parse_and_format" {
+    let b1 = ConfigByteSize.parse("4kib") catch { ScalarParseError { .. } => ConfigByteSize {} }
+    assert b1.as_u64() == 4_096
+    assert b1.to_string() == "4kib"
+
+    let b2 = ConfigByteSize.parse("10mb") catch { ScalarParseError { .. } => ConfigByteSize {} }
+    assert b2.as_u64() == 10_000_000
+    assert b2.to_string() == "10mb"
+}
+
+test "ip_matcher_coalesces_and_canonicalizes_ipv4_mapped" {
+    let n1 = parse_ip_entry("10.0.0.0/25", false) catch { IpParseError { .. } => return }
+    let n2 = parse_ip_entry("10.0.0.128/25", false) catch { IpParseError { .. } => return }
+    let list = CompiledIpList.new([n1, n2])
+    assert list.len_cidrs() == 2
+    assert list.len_ranges() == 1
+
+    let ip_v4 = parse_ip_addr("10.0.0.42") catch { IpParseError { .. } => return }
+    assert list.contains(ip_v4)
+
+    let ip_mapped = parse_ip_addr("::ffff:10.0.0.42") catch { IpParseError { .. } => return }
+    assert list.contains(ip_mapped)
+
+    let outside = parse_ip_addr("192.168.1.1") catch { IpParseError { .. } => return }
+    assert !list.contains(outside)
+
+    // Catch-all rejected unless allow_catch_all = true
+    let bad: Option<IpNet> = try parse_ip_entry("0.0.0.0/0", false)
+    assert bad is .None
+    let good: Option<IpNet> = try parse_ip_entry("0.0.0.0/0", true)
+    assert good is .Some(_)
+}
+
+test "secret_env_resolution_default_and_required" {
+    let s = SecretString.new("prefix-$${TOKEN:-fallback}-suffix")
+    let issues: Vec<ValidationIssue> = []
+    resolve_secret_env(mut s, "admin.token", true, { _ => .None }, mut issues)
+    assert issues.is_empty()
+    assert s.expose() == "prefix-fallback-suffix"
+
+    let s2 = SecretString.new("$${MISSING_SECRET}")
+    resolve_secret_env(mut s2, "admin.token", true, { _ => .None }, mut issues)
+    assert issues.len() == 1
+}
+
+test "validation_enforces_vaelway_invariants" {
+    let cfg = VaelwayConfig.default()
+    // Non-loopback admin bind without auth must fail
+    cfg.admin.enabled = true
+    cfg.admin.bind = "0.0.0.0:9090"
+    let issues = cfg.validate()
+    assert !issues.is_empty()
+
+    // Adding a bearer token satisfies admin exposure invariant
+    cfg.admin.bearer_tokens.push(SecretString.new("secret-admin-token"))
+    let issues2 = cfg.validate()
+    assert issues2.is_empty()
+
+    // Postgres TCP service with SNI dispatch must be rejected
+    cfg.listeners.insert("pg", ListenerConfig { bind: "0.0.0.0:5432", protocol: .Tcp, tls: true })
+    cfg.tcp_services.insert(
+        "pg",
+        TcpServiceConfig {
+            listener: "pg",
+            mode: .Postgres,
+            sni: ["db.example.com"],
+            upstreams: [UpstreamConfig { address: "pg:5432" }],
+        },
+    )
+    let issues3 = cfg.validate()
+    assert !issues3.is_empty()
+}
+
+test "preserve_redacted_secrets_matches_dns_discriminant" {
+    let prev = VaelwayConfig.default()
+    prev.admin.bearer_tokens.push(SecretString.new("real-token"))
+    prev.acme.dns = .Some(AcmeDnsConfig {
+        provider: .Cloudflare { api_token: SecretString.new("cf-real-key") },
+    })
+
+    let next = VaelwayConfig.default()
+    next.admin.bearer_tokens.push(SecretString.new(REDACTED_SENTINEL.clone()))
+    next.acme.dns = .Some(AcmeDnsConfig {
+        provider: .Cloudflare { api_token: SecretString.new(REDACTED_SENTINEL.clone()) },
+    })
+
+    next.preserve_redacted_secrets_from(prev)
+    assert next.admin.bearer_tokens[0].expose() == "real-token"
+    if next.acme.dns is .Some(d) {
+        if d.provider is .Cloudflare { api_token, .. } {
+            assert api_token.expose() == "cf-real-key"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "runtime_snapshot_applies_authoritative_weights" {
+    let cfg = VaelwayConfig.default()
+    let slots: Map<str, SlotConfig> = Map.new()
+    slots.insert("blue", SlotConfig { weight: 100, upstreams: [UpstreamConfig { address: "b:8080" }] })
+    slots.insert("green", SlotConfig { weight: 0, upstreams: [UpstreamConfig { address: "g:8080" }] })
+    cfg.services.insert("api", ServiceConfig { slots })
+
+    let auth: Map<str, Map<str, u8>> = Map.new()
+    let api_w: Map<str, u8> = Map.new()
+    api_w.insert("blue", 20)
+    api_w.insert("green", 80)
+    auth.insert("api", move api_w)
+
+    let snap = RuntimeSnapshot.compile("rev-1", 1, move cfg, auth) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    if snap.services.get_view("api") is .Some(svc) {
+        if svc.slots.get_view("blue") is .Some(b) {
+            assert b.weight == 20
+        } else {
+            assert false
+        }
+        if svc.slots.get_view("green") is .Some(g) {
+            assert g.weight == 80
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "ip_list_store_ttl_prune_and_filter_precedence" {
+    let store = IpListStore.new()
+    store.register_config("allow", .Inline { cidrs: ["10.0.0.0/8"] }) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    store.register_config("bans", .Api { max_entries: 100 }) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    store.upsert_entry("bans", "10.0.0.99/32", .Some(5_000), "abuse") catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+
+    let filter = IpFilterConfig { allow_lists: ["allow"], deny_lists: ["bans"] }
+    let ok_ip = parse_ip_addr("10.0.0.5") catch { IpParseError { .. } => return }
+    let banned_ip = parse_ip_addr("10.0.0.99") catch { IpParseError { .. } => return }
+    let ext_ip = parse_ip_addr("203.0.113.1") catch { IpParseError { .. } => return }
+
+    assert evaluate_ip_filter(filter, store, ok_ip)
+    assert !evaluate_ip_filter(filter, store, banned_ip)
+    assert !evaluate_ip_filter(filter, store, ext_ip)
+
+    // After TTL expiry, banned IP is pruned and allowed again
+    let pruned = store.prune_expired(6_000)
+    assert pruned == 1
+    assert evaluate_ip_filter(filter, store, banned_ip)
+}

@@ -1,0 +1,149 @@
+namespace vaelway.proxy
+
+/// Postgres GSSENCRequest code (`0x04d21630` = 80877104).
+pub const PG_GSSENC_REQUEST_CODE: u32 = 0x04d2_1630
+
+/// Postgres SSLRequest code (`0x04d2162f` = 80877103).
+pub const PG_SSL_REQUEST_CODE: u32 = 0x04d2_162f
+
+/// MySQL `CLIENT_SSL` capability flag (`0x0800`).
+pub const MYSQL_CLIENT_SSL: u32 = 0x0000_0800
+
+/// Maximum auth-phase rounds for MySQL STARTTLS sequence ID adjustment.
+pub const MYSQL_MAX_AUTH_ROUNDS: u32 = 16
+
+/// Classification of the leading Postgres client wire message.
+@derive(Copy, Eq)
+pub enum PostgresClientHello {
+    /// 8-byte `GSSENCRequest` (reply `'N'`, max 2 per connection).
+    GssEncRequest
+    /// 8-byte `SSLRequest` (reply `'S'`, then upgrade to TLS).
+    SslRequest
+    /// Leading `0x16` byte: PG17 direct TLS (requires ALPN `postgresql`).
+    DirectTls
+    /// Cleartext startup packet or unknown prefix.
+    Cleartext
+}
+
+/// Classifies the first bytes of a Postgres client connection.
+pub fn classify_postgres_prefix(buf: [u8]) -> PostgresClientHello {
+    if buf.len() == 0 {
+        return .Cleartext
+    }
+    if buf[0] == 0x16 {
+        return .DirectTls
+    }
+    if buf.len() >= 8 {
+        let pkt_len = read_u32_be(buf, 0)
+        let code = read_u32_be(buf, 4)
+        if pkt_len == 8 && code == PG_GSSENC_REQUEST_CODE {
+            return .GssEncRequest
+        }
+        if pkt_len == 8 && code == PG_SSL_REQUEST_CODE {
+            return .SslRequest
+        }
+    }
+    .Cleartext
+}
+
+/// MySQL STARTTLS authentication-phase sequence ID translator.
+///
+/// During authentication only (capped at `MYSQL_MAX_AUTH_ROUNDS = 16`), packets toward
+/// the backend have their sequence ID decremented by 1 and packets toward the client
+/// incremented by 1. After auth completes, sequence IDs pass through untouched.
+pub struct MysqlStarttlsSeqState {
+    pub in_auth: bool = true
+    pub rounds: u32 = 0
+}
+
+/// Creates a new `MysqlStarttlsSeqState` at the start of post-SSLRequest authentication.
+pub fn MysqlStarttlsSeqState.new() -> MysqlStarttlsSeqState {
+    MysqlStarttlsSeqState {}
+}
+
+/// Adjusts a MySQL packet sequence ID toward the backend (decrement by 1 during auth).
+pub fn MysqlStarttlsSeqState.client_to_backend(mut st: MysqlStarttlsSeqState, seq: u8) -> u8 {
+    if !st.in_auth || st.rounds >= MYSQL_MAX_AUTH_ROUNDS {
+        return seq
+    }
+    st.rounds += 1
+    if seq == 0 { 255 } else { seq - 1 }
+}
+
+/// Adjusts a MySQL packet sequence ID toward the client (increment by 1 during auth).
+pub fn MysqlStarttlsSeqState.backend_to_client(mut st: MysqlStarttlsSeqState, seq: u8) -> u8 {
+    if !st.in_auth || st.rounds >= MYSQL_MAX_AUTH_ROUNDS {
+        return seq
+    }
+    if seq == 255 { 0 } else { seq + 1 }
+}
+
+/// Marks MySQL authentication complete so subsequent packets are not renumbered.
+pub fn MysqlStarttlsSeqState.complete_auth(mut st: MysqlStarttlsSeqState) {
+    st.in_auth = false
+}
+
+/// Returns `true` if `packet` is a valid MySQL `HandshakeV10` greeting (protocol byte 10, seq 0).
+pub fn is_mysql_handshake_v10(packet: [u8]) -> bool {
+    packet.len() >= 5 && packet[3] == 0 && packet[4] == 10
+}
+
+/// Returns `true` if `packet` is a MySQL 36-byte `SSLRequest` (4-byte header + 32-byte payload, seq 1).
+pub fn is_mysql_ssl_request(packet: [u8]) -> bool {
+    packet.len() == 36 && packet[3] == 1
+}
+
+/// Parsed HAProxy PROXY protocol v1 header.
+pub struct ProxyProtocolV1 {
+    pub protocol: str
+    pub src_ip: str
+    pub dst_ip: str
+    pub src_port: u16
+    pub dst_port: u16
+}
+
+/// Parses a HAProxy PROXY protocol v1 header line (`PROXY TCP4 src dst sport dport\r\n`).
+pub fn parse_proxy_protocol_v1(line: str) -> Option<ProxyProtocolV1> {
+    let trimmed = line.trim()
+    if !trimmed.starts_with("PROXY ") {
+        return .None
+    }
+    let parts = trimmed.split(" ")
+    if parts.len() == 2 && parts[1] == "UNKNOWN" {
+        return .Some(ProxyProtocolV1 {
+            protocol: "UNKNOWN",
+            src_ip: "",
+            dst_ip: "",
+            src_port: 0,
+            dst_port: 0,
+        })
+    }
+    if parts.len() != 6 {
+        return .None
+    }
+    let proto = parts[1]
+    if proto != "TCP4" && proto != "TCP6" {
+        return .None
+    }
+    let sp: Option<u64> = try std.num.parse_u64(parts[4])
+    let dp: Option<u64> = try std.num.parse_u64(parts[5])
+    let .Some(sport) = sp else { return .None }
+    let .Some(dport) = dp else { return .None }
+    if sport > 65_535 || dport > 65_535 {
+        return .None
+    }
+    .Some(ProxyProtocolV1 {
+        protocol: proto.clone(),
+        src_ip: parts[2].clone(),
+        dst_ip: parts[3].clone(),
+        src_port: sport.to_u16(),
+        dst_port: dport.to_u16(),
+    })
+}
+
+priv fn read_u32_be(buf: [u8], offset: u64) -> u32 {
+    (buf[offset].to_u32() << 24)
+        | (buf[offset + 1].to_u32() << 16)
+        | (buf[offset + 2].to_u32() << 8)
+        | buf[offset + 3].to_u32()
+}

@@ -1,0 +1,13 @@
+namespace vaelway.cli
+
+test "cli_version_and_schema_succeed" {
+    provide { std.sys.Host } {
+        assert run_cli(["version"]) == 0
+        assert run_cli(["schema"]) == 0
+        assert run_cli(["--help"]) == 0
+        assert run_cli(["validate", "--config", "examples/vaelway.ucl", "--json"]) == 0
+        assert run_cli(["doctor", "--config", "examples/vaelway.ucl", "--json"]) == 0
+        assert run_cli(["config", "dump", "--config", "examples/vaelway.ucl"]) == 0
+        assert run_cli(["serve", "--config", "examples/vaelway.ucl"]) == 0
+    }
+}

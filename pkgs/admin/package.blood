@@ -1,0 +1,12 @@
+/// `vaelway.admin`: Admin API router, bearer/session/trusted-proxy auth, password hashing, OpenAPI 3.1, and dashboard.
+Package {
+    name: "vaelway.admin"
+    caps: [.Fs, .Random]
+    deps: [
+        Dep { name: "vaelway.core" }
+        Dep { name: "vaelway.deploy" }
+        Dep { name: "vaelway.observability" }
+        Dep { name: "vaelway.tls", caps: [.Fs, .Random] }
+        Dep { name: "neotales.crypto" }
+    ]
+}

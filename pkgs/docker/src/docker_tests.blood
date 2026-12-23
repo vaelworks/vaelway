@@ -1,0 +1,56 @@
+namespace vaelway.docker
+
+test "docker_label_parser_builds_priority_200_patch" {
+    let labels: Map<str, str> = Map.new()
+    labels.insert("vaelway.enable", "true")
+    labels.insert("vaelway.service", "api")
+    labels.insert("vaelway.slot", "green")
+    labels.insert("vaelway.port", "9000")
+    labels.insert("vaelway.host", "api.example.com, api2.example.com")
+    labels.insert("vaelway.priority", "50")
+
+    let opt = parse_container_labels("vaelway", "api-ctr", "172.17.0.5", false, labels)
+    let .Some(patch) = opt else {
+        assert false
+        return
+    }
+    assert patch.priority == vaelway.core.PRIORITY_DOCKER
+    assert patch.services.contains("api")
+    assert patch.routes.contains("api")
+    if patch.routes.get_view("api") is .Some(rt) {
+        assert rt.priority == 50
+        assert rt.hosts.len() == 2
+        assert rt.service == "api"
+    } else {
+        assert false
+    }
+}
+
+test "docker_label_parser_respects_exposed_by_default_false" {
+    let labels: Map<str, str> = Map.new()
+    let opt = parse_container_labels("vaelway", "hidden", "172.17.0.6", false, labels)
+    assert opt is .None
+}
+
+test "docker_tcp_labels_and_reconcile_containers" {
+    let l1: Map<str, str> = Map.new()
+    l1.insert("vaelway.enable", "true")
+    l1.insert("vaelway.tcp.listener", "postgres")
+    l1.insert("vaelway.tcp.mode", "postgres")
+    l1.insert("vaelway.tcp.port", "5432")
+    l1.insert("vaelway.tcp.require_tls", "true")
+
+    let patch = reconcile_containers(
+        "vaelway",
+        false,
+        [DiscoveredContainer { name: "pg-primary", ip: "172.17.0.9", labels: l1 }],
+    )
+    assert patch.tcp_services.contains("pg-primary")
+    if patch.tcp_services.get_view("pg-primary") is .Some(tcp) {
+        assert tcp.listener == "postgres"
+        assert tcp.mode is .Postgres
+        assert tcp.require_tls
+    } else {
+        assert false
+    }
+}

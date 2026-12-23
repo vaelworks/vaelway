@@ -1,0 +1,156 @@
+namespace vaelway.observability
+
+/// Genesis previous-hash value for the first entry in `audit.jsonl`.
+pub const AUDIT_GENESIS_HASH: str = "0000000000000000000000000000000000000000000000000000000000000000"
+
+/// A single tamper-evident entry in the `audit.jsonl` hash chain.
+pub struct AuditEntry {
+    pub seq: u64
+    pub timestamp: str
+    pub actor: str
+    pub action: str
+    pub resource: str
+    pub outcome: str
+    pub prev_hash: str
+    pub hash: str
+}
+
+/// Append-only tamper-evident audit hash chain.
+pub struct AuditChain {
+    pub entries: Vec<AuditEntry> = []
+    pub last_hash: str = AUDIT_GENESIS_HASH
+}
+
+/// Creates a new empty `AuditChain`.
+pub fn AuditChain.new() -> AuditChain {
+    AuditChain {}
+}
+
+/// Computes a deterministic 64-hex digest over the entry payload and previous hash.
+pub fn compute_audit_hash(
+    seq: u64,
+    timestamp: str,
+    actor: str,
+    action: str,
+    resource: str,
+    outcome: str,
+    prev_hash: str,
+) -> str {
+    let payload = "${seq}|${timestamp}|${actor}|${action}|${resource}|${outcome}|${prev_hash}"
+    let digest = std.crypto.sha256(std.bytes.of_str(payload).view_of())
+    hex_encode(digest)
+}
+
+/// Appends a new signed entry to the audit chain.
+pub fn AuditChain.append(
+    mut chain: AuditChain,
+    move timestamp: str,
+    move actor: str,
+    move action: str,
+    move resource: str,
+    move outcome: str,
+) {
+    let seq = chain.entries.len() + 1
+    let prev_hash = chain.last_hash.clone()
+    let hash = compute_audit_hash(seq, timestamp, actor, action, resource, outcome, prev_hash)
+    chain.last_hash = hash.clone()
+    chain.entries.push(AuditEntry {
+        seq,
+        timestamp,
+        actor,
+        action,
+        resource,
+        outcome,
+        prev_hash,
+        hash,
+    })
+}
+
+/// Verifies every link in the audit hash chain from genesis to head.
+pub fn AuditChain.verify(chain: AuditChain) -> bool {
+    let expected_prev = AUDIT_GENESIS_HASH.clone()
+    for i in 0..chain.entries.len() {
+        let e = chain.entries[i]
+        if e.seq != i + 1 {
+            return false
+        }
+        if e.prev_hash != expected_prev {
+            return false
+        }
+        let recomputed = compute_audit_hash(
+            e.seq,
+            e.timestamp,
+            e.actor,
+            e.action,
+            e.resource,
+            e.outcome,
+            e.prev_hash,
+        )
+        if e.hash != recomputed {
+            return false
+        }
+        expected_prev = e.hash.clone()
+    }
+    true
+}
+
+/// Renders an `AuditEntry` as a single JSONL line.
+pub fn AuditEntry.to_jsonl(e: AuditEntry) -> str {
+    "{\"seq\":${e.seq},\"timestamp\":\"${e.timestamp}\",\"actor\":\"${e.actor}\",\"action\":\"${e.action}\",\"resource\":\"${e.resource}\",\"outcome\":\"${e.outcome}\",\"prev_hash\":\"${e.prev_hash}\",\"hash\":\"${e.hash}\"}"
+}
+
+priv fn hex_encode(bytes: [u8]) -> str {
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len() * 2)
+    for b in bytes {
+        let hi = (b >> 4).to_u64()
+        let lo = (b & 0x0f).to_u64()
+        out.push_byte(hex.byte(hi))
+        out.push_byte(hex.byte(lo))
+    }
+    out.to_str() catch { std.Malformed { .. } => AUDIT_GENESIS_HASH.clone() }
+}
+
+/// In-memory Prometheus metrics registry for Vaelway data-plane and control-plane metrics.
+pub struct MetricsRegistry {
+    pub counters: Map<str, u64> = Map.new()
+    pub gauges: Map<str, i64> = Map.new()
+}
+
+/// Creates a new `MetricsRegistry`.
+pub fn MetricsRegistry.new() -> MetricsRegistry {
+    MetricsRegistry {}
+}
+
+/// Increments a named counter by `delta`.
+pub fn MetricsRegistry.inc_counter(mut reg: MetricsRegistry, name: str, delta: u64) {
+    let cur = reg.counters.lookup(name) ?? 0
+    reg.counters.insert(name.clone(), cur + delta)
+}
+
+/// Sets a named gauge to `value`.
+pub fn MetricsRegistry.set_gauge(mut reg: MetricsRegistry, name: str, value: i64) {
+    reg.gauges.insert(name.clone(), value)
+}
+
+/// Renders all registered counters and gauges in Prometheus text exposition format.
+pub fn MetricsRegistry.render_prometheus(reg: MetricsRegistry) -> str {
+    let lines: Vec<str> = []
+    let ckeys = reg.counters.keys_view()
+    for i in 0..ckeys.len() {
+        let k = ckeys[i]
+        if reg.counters.lookup(k) is .Some(v) {
+            lines.push("# TYPE ${k} counter")
+            lines.push("${k} ${v}")
+        }
+    }
+    let gkeys = reg.gauges.keys_view()
+    for i in 0..gkeys.len() {
+        let k = gkeys[i]
+        if reg.gauges.lookup(k) is .Some(v) {
+            lines.push("# TYPE ${k} gauge")
+            lines.push("${k} ${v}")
+        }
+    }
+    std.text.join(lines, "\n")
+}

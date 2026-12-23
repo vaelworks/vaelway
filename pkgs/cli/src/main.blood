@@ -1,0 +1,430 @@
+namespace vaelway.cli
+
+/// Current Vaelway Blood port version.
+pub const VERSION: str = "0.0.0-alpha.1 (blood)"
+
+/// Entry point for the `vaelway` CLI binary.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    run_cli(args)
+}
+
+/// Dispatches CLI arguments and returns a process exit code.
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
+        write_line(usage_text())
+        return 0
+    }
+
+    let cmd = args[0]
+    if cmd == "version" || cmd == "--version" || cmd == "-V" {
+        write_line("vaelway ${VERSION}")
+        return 0
+    }
+    if cmd == "schema" {
+        write_line(vaelway.core.config_json_schema())
+        return 0
+    }
+    if cmd == "validate" {
+        return cmd_validate(args)
+    }
+    if cmd == "explain" {
+        return cmd_explain(args)
+    }
+    if cmd == "auth" {
+        return cmd_auth(args)
+    }
+    if cmd == "doctor" {
+        return cmd_doctor(args)
+    }
+    if cmd == "config" {
+        return cmd_config(args)
+    }
+    if cmd == "serve" {
+        return cmd_serve(args)
+    }
+
+    std.sys.Stdio.eprintln("unknown command '${cmd}'. Run 'vaelway --help' for usage.")
+    2
+}
+
+priv fn cmd_validate(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let explicit = find_flag_value(args, "--config")
+    let json_mode = has_flag(args, "--json")
+    let path_opt = vaelway.config.resolve_config_path(explicit)
+    let .Some(path) = path_opt else {
+        std.sys.Stdio.eprintln("no config file found (pass --config <path>)")
+        return 1
+    }
+
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("failed to read config file '${path}'")
+            return 1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("config file '${path}' is not valid UTF-8")
+            return 1
+        }
+    }
+
+    let cfg = vaelway.config.load_ucl_config(raw) catch {
+        err => {
+            if json_mode {
+                write_line("{\"ok\":false,\"error\":\"${err.message()}\"}")
+            } else {
+                std.sys.Stdio.eprintln(err.message())
+            }
+            return 1
+        }
+    }
+
+    let issues = cfg.validate()
+    if !issues.is_empty() {
+        let joined = vaelway.core.format_validation_issues(issues.view_of())
+        if json_mode {
+            write_line("{\"ok\":false,\"issues\":${issues.len()},\"message\":\"${joined}\"}")
+        } else {
+            std.sys.Stdio.eprintln("validation failed: ${joined}")
+        }
+        return 1
+    }
+
+    if json_mode {
+        write_line(
+            "{\"ok\":true,\"path\":\"${path}\",\"listeners\":${cfg.listeners.len()},\"services\":${cfg.services.len()},\"routes\":${cfg.routes.len()},\"tcp_services\":${cfg.tcp_services.len()}}",
+        )
+    } else {
+        write_line(
+            "ok: ${path} (${cfg.listeners.len()} listeners, ${cfg.services.len()} services, ${cfg.routes.len()} routes, ${cfg.tcp_services.len()} tcp_services)",
+        )
+    }
+    0
+}
+
+priv fn cmd_explain(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let explicit = find_flag_value(args, "--config")
+    let host = find_flag_value(args, "--host") ?? "localhost"
+    let path = find_flag_value(args, "--path") ?? "/"
+    let method = find_flag_value(args, "--method") ?? "GET"
+
+    let cfg_path_opt = vaelway.config.resolve_config_path(explicit)
+    let .Some(cfg_path) = cfg_path_opt else {
+        std.sys.Stdio.eprintln("no config file found (pass --config <path>)")
+        return 1
+    }
+    let raw = std.sys.Fs.read_text(cfg_path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("failed to read '${cfg_path}'")
+            return 1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("invalid UTF-8 in '${cfg_path}'")
+            return 1
+        }
+    }
+    let cfg = vaelway.config.load_ucl_config(raw) catch {
+        err => {
+            std.sys.Stdio.eprintln(err.message())
+            return 1
+        }
+    }
+
+    let rt = vaelway.runtime.VaelwayRuntime.new()
+    let _ = rt.apply_config("explain", move cfg, []) catch {
+        err => {
+            std.sys.Stdio.eprintln(err.message())
+            return 1
+        }
+    }
+
+    if rt.engine.route_http(host, method, path, Map.new()) is .Some(hit) {
+        write_line(
+            "matched route=${hit.route_name} service=${hit.service_name} rewritten_path=${hit.rewritten_path} priority=${hit.priority}",
+        )
+        return 0
+    }
+    write_line("no route matched ${method} ${host}${path}")
+    1
+}
+
+priv fn cmd_auth(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: vaelway auth <set-user|remove-user> <username> [--config <path>]")
+        return 2
+    }
+    let sub = args[1]
+    let explicit = find_flag_value(args, "--config")
+    let path = vaelway.config.resolve_config_path(explicit) ?? "./vaelway.ucl"
+
+    if sub == "set-user" || sub == "add-user" {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("missing username for auth set-user")
+            return 2
+        }
+        let username = args[2]
+        let hash = find_flag_value(args, "--hash") ?? ""
+        if hash.is_empty() {
+            std.sys.Stdio.eprintln("provide a pre-hashed Argon2id string via --hash (raw passwords are never accepted on CLI)")
+            return 2
+        }
+        let role = find_flag_value(args, "--role") ?? "admin"
+        let file_exists = std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false }
+        let existing = if file_exists {
+            std.sys.Fs.read_text(path) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("failed to read '${path}'")
+                    return 1
+                }
+                std.Malformed { .. } => {
+                    std.sys.Stdio.eprintln("invalid UTF-8 in '${path}'")
+                    return 1
+                }
+            }
+        } else {
+            ""
+        }
+        let updated = vaelway.config.upsert_admin_user_ucl(existing, username, hash, role)
+        let write_ok: Option<()> = try std.sys.write_text(path, updated)
+        if write_ok is .None {
+            std.sys.Stdio.eprintln("failed to write '${path}'")
+            return 1
+        }
+        write_line("updated user '${username}' in ${path}")
+        return 0
+    }
+
+    if sub == "remove-user" {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("missing username for auth remove-user")
+            return 2
+        }
+        let username = args[2]
+        let existing = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("failed to read '${path}'")
+                return 1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("invalid UTF-8 in '${path}'")
+                return 1
+            }
+        }
+        let updated = vaelway.config.remove_admin_user_ucl(existing, username)
+        let write_ok: Option<()> = try std.sys.write_text(path, updated)
+        if write_ok is .None {
+            std.sys.Stdio.eprintln("failed to write '${path}'")
+            return 1
+        }
+        write_line("removed user '${username}' from ${path}")
+        return 0
+    }
+
+    if sub == "list-users" {
+        let existing = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("failed to read '${path}'")
+                return 1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("invalid UTF-8 in '${path}'")
+                return 1
+            }
+        }
+        let users = vaelway.config.list_admin_users_ucl(existing)
+        for u in users {
+            write_line(u)
+        }
+        return 0
+    }
+
+    if sub == "hash-password" {
+        // Never accept raw passwords via CLI flag; read from VAELWAY_PASSWORD env or stdin.
+        let pw = match std.sys.Env.var("VAELWAY_PASSWORD") {
+            .Some(v) => v
+            .None => {
+                let buf = std.bytes.Bytes.new()
+                let _ = try std.sys.Stdio.read_in(mut buf)
+                let s = buf.to_str() catch {
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("password on stdin is not valid UTF-8")
+                        return 2
+                    }
+                }
+                s.trim()
+            }
+        }
+        if pw.is_empty() {
+            std.sys.Stdio.eprintln("set VAELWAY_PASSWORD or pipe password on stdin (never pass raw passwords on CLI)")
+            return 2
+        }
+        let hashed = vaelway.admin.hash_password(pw, "vaelway-salt", vaelway.admin.DEFAULT_PBKDF2_ITERS) catch {
+            err => {
+                std.sys.Stdio.eprintln(err.message())
+                return 1
+            }
+        }
+        write_line(hashed)
+        return 0
+    }
+
+    std.sys.Stdio.eprintln("unknown auth subcommand '${sub}'")
+    2
+}
+
+priv fn cmd_doctor(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let explicit = find_flag_value(args, "--config")
+    let json_mode = has_flag(args, "--json")
+    let path_opt = vaelway.config.resolve_config_path(explicit)
+    let .Some(path) = path_opt else {
+        std.sys.Stdio.eprintln("doctor: no config file found (pass --config <path>)")
+        return 1
+    }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("doctor: cannot read '${path}'")
+            return 1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("doctor: invalid UTF-8 in '${path}'")
+            return 1
+        }
+    }
+    let cfg = vaelway.config.load_ucl_config(raw) catch {
+        err => {
+            std.sys.Stdio.eprintln("doctor: ${err.message()}")
+            return 1
+        }
+    }
+    let issues = cfg.validate()
+    if !issues.is_empty() {
+        let msg = vaelway.core.format_validation_issues(issues.view_of())
+        if json_mode {
+            write_line("{\"healthy\":false,\"config\":\"${path}\",\"issues\":\"${msg}\"}")
+        } else {
+            std.sys.Stdio.eprintln("doctor: config issues: ${msg}")
+        }
+        return 1
+    }
+    if json_mode {
+        write_line("{\"healthy\":true,\"config\":\"${path}\",\"state_dir\":\"${cfg.state_dir}\",\"admin_enabled\":${cfg.admin.enabled},\"listeners\":${cfg.listeners.len()}}")
+    } else {
+        write_line("doctor: OK (${path}, state_dir=${cfg.state_dir}, listeners=${cfg.listeners.len()}, services=${cfg.services.len()}, routes=${cfg.routes.len()})")
+    }
+    0
+}
+
+priv fn cmd_config(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("usage: vaelway config <dump> [--config <path>]")
+        return 2
+    }
+    let sub = args[1]
+    if sub == "dump" {
+        let explicit = find_flag_value(args, "--config")
+        let path_opt = vaelway.config.resolve_config_path(explicit)
+        let .Some(path) = path_opt else {
+            std.sys.Stdio.eprintln("no config file found")
+            return 1
+        }
+        let raw = std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { .. } => {
+                std.sys.Stdio.eprintln("failed to read '${path}'")
+                return 1
+            }
+            std.Malformed { .. } => {
+                std.sys.Stdio.eprintln("invalid UTF-8 in '${path}'")
+                return 1
+            }
+        }
+        let cfg = vaelway.config.load_ucl_config(raw) catch {
+            err => {
+                std.sys.Stdio.eprintln(err.message())
+                return 1
+            }
+        }
+        write_line("{\"version\":${cfg.version},\"state_dir\":\"${cfg.state_dir}\",\"listeners\":${cfg.listeners.len()},\"services\":${cfg.services.len()},\"routes\":${cfg.routes.len()},\"tcp_services\":${cfg.tcp_services.len()},\"admin_tokens\":\"${vaelway.core.REDACTED_SENTINEL}\"}")
+        return 0
+    }
+    std.sys.Stdio.eprintln("unknown config subcommand '${sub}'")
+    2
+}
+
+priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let explicit = find_flag_value(args, "--config")
+    let path_opt = vaelway.config.resolve_config_path(explicit)
+    let .Some(path) = path_opt else {
+        std.sys.Stdio.eprintln("serve: no config file found (pass --config <path>)")
+        return 1
+    }
+    let raw = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => {
+            std.sys.Stdio.eprintln("serve: failed to read '${path}'")
+            return 1
+        }
+        std.Malformed { .. } => {
+            std.sys.Stdio.eprintln("serve: invalid UTF-8 in '${path}'")
+            return 1
+        }
+    }
+    let cfg = vaelway.config.load_ucl_config(raw) catch {
+        err => {
+            std.sys.Stdio.eprintln("serve: ${err.message()}")
+            return 1
+        }
+    }
+    vaelway.config.apply_vaelway_env_overrides(mut cfg, { k => std.sys.Env.var(k) })
+    let rt = vaelway.runtime.VaelwayRuntime.new()
+    let gen = rt.apply_config("boot", move cfg, []) catch {
+        err => {
+            std.sys.Stdio.eprintln("serve: ${err.message()}")
+            return 1
+        }
+    }
+    write_line("vaelway runtime booted generation=${gen} audit_valid=${rt.audit.verify()}")
+    0
+}
+
+priv fn find_flag_value(args: Vec<str>, flag: str) -> Option<str> {
+    let i: u64 = 0
+    while i + 1 < args.len() {
+        if args[i] == flag {
+            return .Some(args[i + 1].clone())
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn has_flag(args: Vec<str>, flag: str) -> bool {
+    for a in args {
+        if a == flag {
+            return true
+        }
+    }
+    false
+}
+
+priv fn write_line(s: str) needs { std.sys.Stdio } {
+    let line = "${s}\n"
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())
+}
+
+priv fn usage_text() -> str {
+    """
+    vaelway - Blood-native L7/L4 reverse proxy and edge router
+
+    Usage:
+      vaelway serve    [--config <path>]
+      vaelway validate [--config <path>] [--json]
+      vaelway explain  [--config <path>] --host <host> --path <path> [--method <method>]
+      vaelway doctor   [--config <path>] [--json]
+      vaelway config dump [--config <path>]
+      vaelway auth set-user <username> --hash <hash> [--role <role>] [--config <path>]
+      vaelway auth remove-user <username> [--config <path>]
+      vaelway auth list-users [--config <path>]
+      vaelway auth hash-password (reads VAELWAY_PASSWORD env or stdin)
+      vaelway schema
+      vaelway version
+    """
+}
