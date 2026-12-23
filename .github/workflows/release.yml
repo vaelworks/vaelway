@@ -6,43 +6,66 @@ on:
 
 permissions: {}
 
-# Never cancel a release that may already be uploading artifacts or images.
+# Never cancel a release that may already be uploading artifacts.
 concurrency:
   group: release-${{ github.ref }}
   cancel-in-progress: false
 
+env:
+  BLOOD_VERSION: "0.0.19"
+  BLOOD_INSTALLER_REF: "3c889b769cdcdf0b42da387940485d4677b5fd9b"
+  ZIG_VERSION: "0.14.1"
+
 jobs:
   gate:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
     permissions:
       contents: read
     env:
       RELEASE_TAG: ${{ github.ref_name }}
-      RUST_TEST_THREADS: '1'
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - name: Verify tag and workspace version
+          submodules: recursive
+      - name: Verify exact tag checkout
         shell: bash
         run: |
           set -euo pipefail
           test "$(git describe --tags --exact-match HEAD)" = "$RELEASE_TAG"
-          version=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
-          test -n "$version"
-          test "${RELEASE_TAG#v}" = "$version"
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
-        with:
-          toolchain: 1.100.1
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
-      - run: cargo run --locked --bin vaelway -- validate --config examples/vaelway.ucl --json
-      - run: cargo run --locked --bin vaelway -- validate --config examples/vaelway.toml --json
-      - run: node --check crates/vaelway-admin/assets/app.js
+      - name: Ensure clang >= 16
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+          clang --version
+      - name: Install pinned Blood v0.0.19
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+            "https://raw.githubusercontent.com/neotales/blood-lang/${BLOOD_INSTALLER_REF}/install.sh" \
+            -o "$RUNNER_TEMP/install-blood.sh"
+          BLOOD_VERSION="$BLOOD_VERSION" \
+            BLOOD_INSTALL_DIR="$RUNNER_TEMP/blood-bin" \
+            BLOOD_TOOLCHAIN_DIR="$RUNNER_TEMP/blood-toolchains" \
+            bash "$RUNNER_TEMP/install-blood.sh"
+          echo "$RUNNER_TEMP/blood-bin" >> "$GITHUB_PATH"
+      - name: Run Blood check, test, lint, and CLI smoke gate
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood --version
+          blood check
+          blood test pkgs
+          blood lint pkgs
+          blood build vaelway.cli.main -o "$RUNNER_TEMP/vaelway"
+          "$RUNNER_TEMP/vaelway" validate --config examples/vaelway.ucl --json
+          "$RUNNER_TEMP/vaelway" doctor --config examples/vaelway.ucl --json
 
   build:
     needs: gate
@@ -53,95 +76,167 @@ jobs:
           - slug: linux-amd64
             target: x86_64-unknown-linux-gnu
             runner: ubuntu-24.04
+            blood_cpu: ""
+            use_zig: false
           - slug: linux-arm64
             target: aarch64-unknown-linux-gnu
             runner: ubuntu-24.04-arm
-          - slug: linux-amd64-musl
-            target: x86_64-unknown-linux-musl
+            blood_cpu: generic
+            use_zig: false
+          - slug: macos-arm64
+            target: aarch64-apple-darwin
             runner: ubuntu-24.04
-          - slug: linux-arm64-musl
-            target: aarch64-unknown-linux-musl
-            runner: ubuntu-24.04-arm
-          - slug: linux-arm32
-            target: armv7-unknown-linux-gnueabihf
-            runner: ubuntu-24.04
-          - slug: linux-arm32-musl
-            target: armv7-unknown-linux-musleabihf
-            runner: ubuntu-24.04
+            blood_cpu: ""
+            use_zig: true
           - slug: macos-amd64
             target: x86_64-apple-darwin
             runner: macos-15
-          - slug: macos-arm64
-            target: aarch64-apple-darwin
-            runner: macos-15
+            blood_cpu: ""
+            use_zig: false
           - slug: windows-amd64
             target: x86_64-pc-windows-msvc
-            runner: windows-2022
+            runner: windows-2025
+            blood_cpu: ""
+            use_zig: false
           - slug: windows-arm64
             target: aarch64-pc-windows-msvc
-            runner: windows-11-arm
+            runner: windows-2025
+            blood_cpu: ""
+            use_zig: false
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
+    timeout-minutes: 30
     permissions:
       contents: read
     env:
       RELEASE_TAG: ${{ github.ref_name }}
       TARGET: ${{ matrix.target }}
       SLUG: ${{ matrix.slug }}
+      BLOOD_CPU: ${{ matrix.blood_cpu }}
+      USE_ZIG: ${{ matrix.use_zig }}
     steps:
+      - name: Configure Git for LF endings (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
-        with:
-          toolchain: 1.100.1
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
-        with:
-          key: release-${{ matrix.target }}
-      - name: Configure static musl toolchain
-        if: endsWith(matrix.target, '-musl')
+          submodules: recursive
+      - name: Ensure Unix toolchain (clang + optional Zig)
+        if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools
-          {
-            echo "CC_x86_64_unknown_linux_musl=musl-gcc"
-            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc"
-            echo "CC_aarch64_unknown_linux_musl=musl-gcc"
-            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc"
-            echo "RUSTFLAGS=-C target-feature=+crt-static"
-          } >> "$GITHUB_ENV"
-      - uses: ./.github/actions/arm32-toolchain
-        if: startsWith(matrix.target, 'armv7-')
-        with:
-          target: ${{ matrix.target }}
-      - run: cargo build --locked --release --bin vaelway --target ${{ matrix.target }}
-      - name: Package Unix archive
+          if [ "$(uname -s)" = "Linux" ] && ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang xz-utils
+          fi
+          clang --version
+          if [ "$USE_ZIG" = "true" ]; then
+            curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+              "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
+              -o "$RUNNER_TEMP/zig.tar.xz"
+            mkdir -p "$RUNNER_TEMP/zig"
+            tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
+            echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+            "$RUNNER_TEMP/zig/zig" version
+          fi
+      - name: Ensure Windows MSVC, Clang and lld-link
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsInstall = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1).Trim()
+          $msvcRoot = Join-Path $vsInstall "VC\Tools\MSVC"
+          $clExe = Get-ChildItem -LiteralPath $msvcRoot -Recurse -Filter "cl.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\Hostx64\\x64\\cl\.exe$' } |
+            Select-Object -First 1
+          if ($null -eq $clExe) { throw "cl.exe not found under '$msvcRoot'." }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $clExe.DirectoryName -Encoding utf8
+
+          function Find-Tool {
+            param([string]$Name)
+            $cmd = Get-Command $Name -ErrorAction SilentlyContinue
+            if ($null -ne $cmd) { return $cmd.Source }
+            foreach ($p in @((Join-Path $env:ProgramFiles "LLVM\bin\$Name"), (Join-Path $vsInstall "VC\Tools\Llvm\bin\$Name"))) {
+              if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
+            }
+            throw "$Name not found"
+          }
+          $clangExe = Find-Tool "clang.exe"
+          $lldExe = Find-Tool "lld-link.exe"
+          foreach ($d in @([System.IO.Path]::GetDirectoryName($clangExe), [System.IO.Path]::GetDirectoryName($lldExe)) | Select-Object -Unique) {
+            Add-Content -LiteralPath $env:GITHUB_PATH -Value $d -Encoding utf8
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "BLOOD_CC=$clangExe" -Encoding utf8
+      - name: Install pinned Blood v0.0.19 (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+            "https://raw.githubusercontent.com/neotales/blood-lang/${BLOOD_INSTALLER_REF}/install.sh" \
+            -o "$RUNNER_TEMP/install-blood.sh"
+          BLOOD_VERSION="$BLOOD_VERSION" \
+            BLOOD_INSTALL_DIR="$RUNNER_TEMP/blood-bin" \
+            BLOOD_TOOLCHAIN_DIR="$RUNNER_TEMP/blood-toolchains" \
+            bash "$RUNNER_TEMP/install-blood.sh"
+          echo "$RUNNER_TEMP/blood-bin" >> "$GITHUB_PATH"
+      - name: Install pinned Blood v0.0.19 (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          curl.exe --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 `
+            "https://raw.githubusercontent.com/neotales/blood-lang/${env:BLOOD_INSTALLER_REF}/install.ps1" `
+            -o "$env:RUNNER_TEMP\install-blood.ps1"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download install.ps1" }
+          $env:BLOOD_INSTALL_DIR = "$env:RUNNER_TEMP\blood-bin"
+          $env:BLOOD_TOOLCHAIN_DIR = "$env:RUNNER_TEMP\blood-toolchains"
+          & "$env:RUNNER_TEMP\install-blood.ps1"
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value "$env:RUNNER_TEMP\blood-bin" -Encoding utf8
+      - name: Build and package Unix release archive
         if: runner.os != 'Windows'
         shell: bash
         run: |
           set -euo pipefail
           bundle="vaelway-${RELEASE_TAG}-${SLUG}"
           mkdir -p "dist/$bundle/examples"
-          cp "target/$TARGET/release/vaelway" LICENSE.md README.md CHANGELOG.md "dist/$bundle/"
-          cp examples/vaelway.ucl examples/vaelway.toml "dist/$bundle/examples/"
+          if [ "$USE_ZIG" = "true" ]; then
+            chmod +x eng/zig-blood-cc.sh
+            BLOOD_CC="$PWD/eng/zig-blood-cc.sh" blood build vaelway.cli.main --target "$TARGET" -o "dist/$bundle/vaelway"
+          else
+            blood build vaelway.cli.main --target "$TARGET" -o "dist/$bundle/vaelway"
+          fi
+          file "dist/$bundle/vaelway"
+          cp LICENSE.md README.md CHANGELOG.md "dist/$bundle/"
+          cp examples/vaelway.ucl "dist/$bundle/examples/"
           tar -czf "dist/$bundle.tar.gz" -C dist "$bundle"
           cd dist
-          shasum -a 256 "$bundle.tar.gz" > "$bundle.sha256"
-      - name: Package Windows archive
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$bundle.tar.gz" > "$bundle.sha256"
+          else
+            shasum -a 256 "$bundle.tar.gz" > "$bundle.sha256"
+          fi
+      - name: Build and package Windows release archive
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $ErrorActionPreference = 'Stop'
+          $ErrorActionPreference = "Stop"
           $bundle = "vaelway-$env:RELEASE_TAG-$env:SLUG"
           New-Item -ItemType Directory -Force "dist/$bundle/examples" | Out-Null
-          Copy-Item "target/$env:TARGET/release/vaelway.exe", LICENSE.md, README.md, CHANGELOG.md "dist/$bundle/"
-          Copy-Item examples/vaelway.ucl, examples/vaelway.toml "dist/$bundle/examples/"
+          & blood build vaelway.cli.main --target $env:TARGET -o "dist/$bundle/vaelway.exe"
+          if ($LASTEXITCODE -ne 0) { throw "blood build failed for $env:TARGET" }
+          Copy-Item LICENSE.md, README.md, CHANGELOG.md "dist/$bundle/"
+          Copy-Item examples/vaelway.ucl "dist/$bundle/examples/"
           Compress-Archive -Path "dist/$bundle" -DestinationPath "dist/$bundle.zip"
           $hash = (Get-FileHash "dist/$bundle.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
-          # Emit LF even on Windows so the combined manifest is portable.
           [System.IO.File]::WriteAllText("$PWD/dist/$bundle.sha256", "$hash  $bundle.zip`n", [System.Text.Encoding]::ASCII)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
@@ -153,166 +248,9 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  container-arch:
-    needs: [gate]
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: linux/amd64
-            arch: amd64
-            runner: ubuntu-24.04
-          - platform: linux/arm64
-            arch: arm64
-            runner: ubuntu-24.04-arm
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 60
-    permissions:
-      contents: read
-      packages: write
-    env:
-      REPOSITORY: ${{ github.repository }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Select image name
-        id: image
-        shell: bash
-        run: |
-          set -euo pipefail
-          echo "name=ghcr.io/${REPOSITORY,,}" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        id: build
-        with:
-          context: .
-          file: examples/Dockerfile
-          platforms: ${{ matrix.platform }}
-          outputs: type=image,name=${{ steps.image.outputs.name }},push-by-digest=true,name-canonical=true,push=true
-      - name: Export image digest
-        shell: bash
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/digests"
-          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: container-digest-${{ matrix.arch }}
-          path: ${{ runner.temp }}/digests/*
-          if-no-files-found: error
-          retention-days: 7
-
-  container-arm32:
-    needs: [build]
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
-    permissions:
-      contents: read
-      packages: write
-    env:
-      REPOSITORY: ${{ github.repository }}
-      RELEASE_TAG: ${{ github.ref_name }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          name: vaelway-linux-arm32-musl
-          path: prebuilt
-      - name: Verify and extract static binary
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd prebuilt
-          bundle="vaelway-${RELEASE_TAG}-linux-arm32-musl"
-          sha256sum --check "$bundle.sha256"
-          tar -xzf "$bundle.tar.gz" --strip-components=1 "$bundle/vaelway"
-          file vaelway | grep -Eq 'ELF 32-bit LSB.*ARM.*static-pie linked'
-      - name: Select image name
-        id: image
-        shell: bash
-        run: echo "name=ghcr.io/${REPOSITORY,,}" >> "$GITHUB_OUTPUT"
-      - uses: docker/setup-qemu-action@c7c53464625b32c7a7e944ae62b3e17d2b600130 # v3.7.0
-        with:
-          platforms: arm
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
-        id: build
-        with:
-          context: .
-          file: examples/Dockerfile.prebuilt
-          platforms: linux/arm/v7
-          outputs: type=image,name=${{ steps.image.outputs.name }},push-by-digest=true,name-canonical=true,push=true
-      - name: Export image digest
-        shell: bash
-        env:
-          DIGEST: ${{ steps.build.outputs.digest }}
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/digests"
-          touch "$RUNNER_TEMP/digests/${DIGEST#sha256:}"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: container-digest-arm32
-          path: ${{ runner.temp }}/digests/*
-          if-no-files-found: error
-          retention-days: 7
-
-  container:
-    needs: [container-arch, container-arm32]
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-      packages: write
-    env:
-      RELEASE_TAG: ${{ github.ref_name }}
-      REPOSITORY: ${{ github.repository }}
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          pattern: container-digest-*
-          path: ${{ runner.temp }}/digests
-          merge-multiple: true
-      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
-      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.actor }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-      - name: Publish multi-arch manifest
-        shell: bash
-        run: |
-          set -euo pipefail
-          image="ghcr.io/${REPOSITORY,,}"
-          tags=(--tag "$image:$RELEASE_TAG")
-          if [[ "$RELEASE_TAG" != *-* ]]; then
-            tags+=(--tag "$image:latest")
-          fi
-          sources=()
-          for digest in "$RUNNER_TEMP"/digests/*; do
-            sources+=("$image@sha256:$(basename "$digest")")
-          done
-          test "${#sources[@]}" -eq 3
-          docker buildx imagetools create "${tags[@]}" "${sources[@]}"
-
   publish:
-    needs: [gate, build, container]
-    runs-on: ubuntu-latest
+    needs: [gate, build]
+    runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
       contents: write
@@ -326,12 +264,12 @@ jobs:
           pattern: vaelway-*
           path: dist
           merge-multiple: true
-      - name: Verify checksums and publish
+      - name: Verify checksums and publish GitHub Release
         shell: bash
         run: |
           set -euo pipefail
           cd dist
-          test "$(find . -maxdepth 1 -name '*.sha256' | wc -l)" -eq 10
+          test "$(find . -maxdepth 1 -name '*.sha256' | wc -l)" -eq 6
           cat ./*.sha256 | sort -k2 > SHA256SUMS
           sha256sum --check SHA256SUMS
           args=(--verify-tag --title "$RELEASE_TAG" --generate-notes)

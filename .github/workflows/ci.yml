@@ -2,9 +2,10 @@ name: CI
 
 on:
   push:
-    branches: [dev]
+    branches: [dev, blood]
   pull_request:
-    branches: [dev]
+    branches: [dev, blood]
+  workflow_dispatch:
 
 permissions: {}
 
@@ -12,101 +13,262 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
+env:
+  BLOOD_VERSION: "0.0.19"
+  BLOOD_INSTALLER_REF: "3c889b769cdcdf0b42da387940485d4677b5fd9b"
+  ZIG_VERSION: "0.14.1"
+
 jobs:
-  cross-check:
+  # Native check, test, lint, build, and CLI smoke tests on Linux (amd64 + arm64) and macOS (arm64).
+  blood-unix:
+    name: blood (${{ matrix.label }})
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
-          - runner: ubuntu-24.04
-            target: armv7-unknown-linux-gnueabihf
-          - runner: ubuntu-24.04
-            target: armv7-unknown-linux-musleabihf
-          - runner: macos-15
+          - label: linux-amd64
+            runs-on: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            blood_cpu: ""
+          - label: linux-arm64
+            runs-on: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            blood_cpu: generic
+          - label: macos-arm64
+            runs-on: macos-15
             target: aarch64-apple-darwin
-          - runner: macos-15
-            target: x86_64-apple-darwin
-          - runner: windows-2022
-            target: x86_64-pc-windows-msvc
-          - runner: windows-11-arm
-            target: aarch64-pc-windows-msvc
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 45
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
-        with:
-          toolchain: 1.100.1
-          targets: ${{ matrix.target }}
-      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
-        with:
-          key: cross-check-${{ matrix.target }}
-      - name: Configure static musl toolchain
-        if: endsWith(matrix.target, '-musl')
-        shell: bash
-        run: |
-          set -euo pipefail
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends musl-tools
-          {
-            echo "CC_x86_64_unknown_linux_musl=musl-gcc"
-            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc"
-            echo "RUSTFLAGS=-C target-feature=+crt-static"
-          } >> "$GITHUB_ENV"
-      - uses: ./.github/actions/arm32-toolchain
-        if: startsWith(matrix.target, 'armv7-')
-        with:
-          target: ${{ matrix.target }}
-      - run: cargo check --locked --workspace --all-targets --target ${{ matrix.target }}
-      - name: Prove Linux binary links
-        if: runner.os == 'Linux'
-        run: cargo build --locked --bin vaelway --target ${{ matrix.target }}
-      - name: Verify ARMv7 ELF
-        if: startsWith(matrix.target, 'armv7-')
-        shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-        run: |
-          set -euo pipefail
-          binary="target/$TARGET/debug/vaelway"
-          file "$binary" | tee "$RUNNER_TEMP/arm32-file.txt"
-          grep -Eq 'ELF 32-bit LSB.*ARM.*EABI5' "$RUNNER_TEMP/arm32-file.txt"
-          readelf -h "$binary" | grep -q 'hard-float ABI'
-          if [[ "$TARGET" == *musleabihf ]]; then
-            grep -q 'static-pie linked' "$RUNNER_TEMP/arm32-file.txt"
-            ! readelf -l "$binary" | grep -q INTERP
-            ! readelf -d "$binary" | grep -q NEEDED
-            "$RUNNER_TEMP/arm32-musl/qemu-arm" "$binary" --version
-            "$RUNNER_TEMP/arm32-musl/qemu-arm" "$binary" validate --config examples/vaelway.ucl --json
-          fi
-
-  check:
-    runs-on: ubuntu-latest
-    timeout-minutes: 45
+            blood_cpu: ""
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 20
     permissions:
       contents: read
     env:
-      CARGO_TERM_COLOR: always
-      # Timing-sensitive streaming tests must not compete within a test binary.
-      RUST_TEST_THREADS: '1'
+      BLOOD_CPU: ${{ matrix.blood_cpu }}
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+          submodules: recursive
+      - name: Ensure clang >= 16
+        shell: bash
+        run: |
+          set -euo pipefail
+          case "$(uname -s)" in
+            Darwin)
+              clang --version
+              ;;
+            Linux)
+              clang_major() {
+                command -v clang >/dev/null 2>&1 || return 1
+                clang --version | head -n 1 | grep -oE '[0-9]+' | head -n 1
+              }
+              major="$(clang_major || true)"
+              if [ -z "$major" ] || [ "$major" -lt 16 ]; then
+                sudo apt-get update
+                sudo apt-get install -y --no-install-recommends clang
+              fi
+              clang --version
+              ;;
+          esac
+      - name: Install pinned Blood v0.0.19
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+            "https://raw.githubusercontent.com/neotales/blood-lang/${BLOOD_INSTALLER_REF}/install.sh" \
+            -o "$RUNNER_TEMP/install-blood.sh"
+          BLOOD_VERSION="$BLOOD_VERSION" \
+            BLOOD_INSTALL_DIR="$RUNNER_TEMP/blood-bin" \
+            BLOOD_TOOLCHAIN_DIR="$RUNNER_TEMP/blood-toolchains" \
+            bash "$RUNNER_TEMP/install-blood.sh"
+          echo "$RUNNER_TEMP/blood-bin" >> "$GITHUB_PATH"
+      - name: Verify Blood version
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood --version | tee "$RUNNER_TEMP/blood-version.txt"
+          grep -Eq '^blood[[:space:]]+0\.0\.19([[:space:]]|$)' "$RUNNER_TEMP/blood-version.txt"
+      - name: blood check
+        shell: bash
+        run: blood check
+      - name: blood test pkgs
+        shell: bash
+        run: blood test pkgs
+      - name: blood lint pkgs
+        shell: bash
+        run: blood lint pkgs
+      - name: Build and smoke-test vaelway binary
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          blood build vaelway.cli.main --target "${{ matrix.target }}" -o "$RUNNER_TEMP/out/vaelway"
+          "$RUNNER_TEMP/out/vaelway" version
+          "$RUNNER_TEMP/out/vaelway" validate --config examples/vaelway.ucl --json
+          "$RUNNER_TEMP/out/vaelway" doctor --config examples/vaelway.ucl --json
+          "$RUNNER_TEMP/out/vaelway" explain --config examples/vaelway.ucl --host api.example.com --path /api/v1/users --method GET
+          "$RUNNER_TEMP/out/vaelway" serve --config examples/vaelway.ucl
+
+  # Cross-compile macOS binaries:
+  # - macos-arm64 (aarch64-apple-darwin) on Linux using Zig (`eng/zig-blood-cc.sh`)
+  # - macos-amd64 (x86_64-apple-darwin) on macos-15 (Apple clang Mach-O x86_64)
+  blood-macos-cross:
+    name: blood-cross (${{ matrix.label }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: macos-arm64-via-zig
+            runs-on: ubuntu-24.04
+            target: aarch64-apple-darwin
+            use_zig: true
+            expect_arch: arm64
+          - label: macos-amd64
+            runs-on: macos-15
+            target: x86_64-apple-darwin
+            use_zig: false
+            expect_arch: x86_64
+    runs-on: ${{ matrix.runs-on }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          toolchain: 1.100.1
-          components: rustfmt, clippy
-      - uses: Swatinem/rust-cache@e9d7b9f1e587218970671bac74e5511ed9506e6a # v2
-      - run: cargo fmt --all -- --check
-      - run: cargo clippy --locked --workspace --all-targets -- -D warnings
-      - run: cargo test --locked --workspace
-      - run: cargo run --locked --bin vaelway -- validate --config examples/vaelway.ucl --json
-      - run: cargo run --locked --bin vaelway -- validate --config examples/vaelway.toml --json
-      - run: node --check crates/vaelway-admin/assets/app.js
+          persist-credentials: false
+          submodules: recursive
+      - name: Install clang and Zig (Linux -> macOS cross-compile)
+        if: matrix.use_zig
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang xz-utils
+          fi
+          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+            "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
+            -o "$RUNNER_TEMP/zig.tar.xz"
+          mkdir -p "$RUNNER_TEMP/zig"
+          tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
+          echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/zig/zig" version
+      - name: Install pinned Blood v0.0.19
+        shell: bash
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+            "https://raw.githubusercontent.com/neotales/blood-lang/${BLOOD_INSTALLER_REF}/install.sh" \
+            -o "$RUNNER_TEMP/install-blood.sh"
+          BLOOD_VERSION="$BLOOD_VERSION" \
+            BLOOD_INSTALL_DIR="$RUNNER_TEMP/blood-bin" \
+            BLOOD_TOOLCHAIN_DIR="$RUNNER_TEMP/blood-toolchains" \
+            bash "$RUNNER_TEMP/install-blood.sh"
+          echo "$RUNNER_TEMP/blood-bin" >> "$GITHUB_PATH"
+      - name: Cross-build macOS binary and verify Mach-O architecture
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          USE_ZIG: ${{ matrix.use_zig }}
+          EXPECT_ARCH: ${{ matrix.expect_arch }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/out"
+          if [ "$USE_ZIG" = "true" ]; then
+            chmod +x eng/zig-blood-cc.sh
+            BLOOD_CC="$PWD/eng/zig-blood-cc.sh" blood build vaelway.cli.main --target "$TARGET" -o "$RUNNER_TEMP/out/vaelway"
+          else
+            blood build vaelway.cli.main --target "$TARGET" -o "$RUNNER_TEMP/out/vaelway"
+          fi
+          file "$RUNNER_TEMP/out/vaelway" | tee "$RUNNER_TEMP/macho.txt"
+          grep -qi "Mach-O 64-bit.*${EXPECT_ARCH}" "$RUNNER_TEMP/macho.txt"
+
+  # Native check/test/lint/build for Windows amd64 + cross-build for Windows arm64.
+  blood-windows:
+    name: blood (windows-amd64 + windows-arm64)
+    runs-on: windows-2025
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Configure Git for LF endings
+        run: |
+          $ErrorActionPreference = "Stop"
+          git config --global core.autocrlf false
+          git config --global core.eol lf
+          git config --global core.symlinks false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          submodules: recursive
+      - name: Ensure MSVC, Windows SDK, Clang and lld-link
+        run: |
+          $ErrorActionPreference = "Stop"
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $vsInstall = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1).Trim()
+          $msvcRoot = Join-Path $vsInstall "VC\Tools\MSVC"
+          $clExe = Get-ChildItem -LiteralPath $msvcRoot -Recurse -Filter "cl.exe" -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -match '\\Hostx64\\x64\\cl\.exe$' } |
+            Select-Object -First 1
+          if ($null -eq $clExe) { throw "cl.exe not found under '$msvcRoot'." }
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value $clExe.DirectoryName -Encoding utf8
+
+          function Find-Tool {
+            param([string]$Name)
+            $cmd = Get-Command $Name -ErrorAction SilentlyContinue
+            if ($null -ne $cmd) { return $cmd.Source }
+            foreach ($p in @((Join-Path $env:ProgramFiles "LLVM\bin\$Name"), (Join-Path $vsInstall "VC\Tools\Llvm\bin\$Name"))) {
+              if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
+            }
+            throw "$Name not found"
+          }
+          $clangExe = Find-Tool "clang.exe"
+          $lldExe = Find-Tool "lld-link.exe"
+          foreach ($d in @([System.IO.Path]::GetDirectoryName($clangExe), [System.IO.Path]::GetDirectoryName($lldExe)) | Select-Object -Unique) {
+            Add-Content -LiteralPath $env:GITHUB_PATH -Value $d -Encoding utf8
+          }
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "BLOOD_CC=$clangExe" -Encoding utf8
+          & $clangExe --version
+          & $lldExe --version
+      - name: Install pinned Blood v0.0.19
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ProgressPreference = "SilentlyContinue"
+          curl.exe --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 `
+            "https://raw.githubusercontent.com/neotales/blood-lang/${env:BLOOD_INSTALLER_REF}/install.ps1" `
+            -o "$env:RUNNER_TEMP\install-blood.ps1"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download install.ps1" }
+          $env:BLOOD_INSTALL_DIR = "$env:RUNNER_TEMP\blood-bin"
+          $env:BLOOD_TOOLCHAIN_DIR = "$env:RUNNER_TEMP\blood-toolchains"
+          & "$env:RUNNER_TEMP\install-blood.ps1"
+          Add-Content -LiteralPath $env:GITHUB_PATH -Value "$env:RUNNER_TEMP\blood-bin" -Encoding utf8
+      - name: blood check, test, lint
+        run: |
+          $ErrorActionPreference = "Stop"
+          & blood --version
+          if ($LASTEXITCODE -ne 0) { throw "blood --version failed" }
+          & blood check
+          if ($LASTEXITCODE -ne 0) { throw "blood check failed" }
+          & blood test pkgs
+          if ($LASTEXITCODE -ne 0) { throw "blood test pkgs failed" }
+          & blood lint pkgs
+          if ($LASTEXITCODE -ne 0) { throw "blood lint pkgs failed" }
+      - name: Build Windows amd64 and arm64 binaries
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force "$env:RUNNER_TEMP\out" | Out-Null
+          & blood build vaelway.cli.main --target x86_64-pc-windows-msvc -o "$env:RUNNER_TEMP\out\vaelway-amd64.exe"
+          if ($LASTEXITCODE -ne 0) { throw "windows-amd64 build failed" }
+          & "$env:RUNNER_TEMP\out\vaelway-amd64.exe" version
+          if ($LASTEXITCODE -ne 0) { throw "vaelway-amd64.exe version failed" }
+          & "$env:RUNNER_TEMP\out\vaelway-amd64.exe" validate --config examples/vaelway.ucl --json
+          if ($LASTEXITCODE -ne 0) { throw "vaelway-amd64.exe validate failed" }
+
+          & blood build vaelway.cli.main --target aarch64-pc-windows-msvc -o "$env:RUNNER_TEMP\out\vaelway-arm64.exe"
+          if ($LASTEXITCODE -ne 0) { throw "windows-arm64 cross-build failed" }
+          if (-not (Test-Path -LiteralPath "$env:RUNNER_TEMP\out\vaelway-arm64.exe" -PathType Leaf)) {
+            throw "vaelway-arm64.exe was not produced"
+          }
