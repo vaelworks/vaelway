@@ -1,5 +1,7 @@
 target
 .cargo-targets
+.blood
+crates
 vaelway-state
 .git
 *.log
