@@ -90,9 +90,9 @@ jobs:
             use_zig: true
           - slug: macos-amd64
             target: x86_64-apple-darwin
-            runner: macos-15
+            runner: ubuntu-24.04
             blood_cpu: ""
-            use_zig: false
+            use_zig: true
           - slug: windows-amd64
             target: x86_64-pc-windows-msvc
             runner: windows-2025
@@ -137,9 +137,15 @@ jobs:
           fi
           clang --version
           if [ "$USE_ZIG" = "true" ]; then
-            curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
-              "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
-              -o "$RUNNER_TEMP/zig.tar.xz"
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang llvm xz-utils
+            zig_tar="zig-linux-x86_64-${ZIG_VERSION}.tar.xz"
+            zig_tar_alt="zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+            if ! curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --max-time 60 \
+              "https://pkg.machengine.org/zig/${zig_tar}" -o "$RUNNER_TEMP/zig.tar.xz"; then
+              curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+                "https://ziglang.org/download/${ZIG_VERSION}/${zig_tar_alt}" -o "$RUNNER_TEMP/zig.tar.xz"
+            fi
             mkdir -p "$RUNNER_TEMP/zig"
             tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
             echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
@@ -209,8 +215,8 @@ jobs:
           bundle="vaelway-${RELEASE_TAG}-${SLUG}"
           mkdir -p "dist/$bundle/examples"
           if [ "$USE_ZIG" = "true" ]; then
-            chmod +x eng/zig-blood-cc.sh
-            BLOOD_CC="$PWD/eng/zig-blood-cc.sh" blood build vaelway.cli.main --target "$TARGET" -o "dist/$bundle/vaelway"
+            chmod +x eng/build-macos-zig.sh
+            ./eng/build-macos-zig.sh vaelway.cli.main "$TARGET" "dist/$bundle/vaelway"
           else
             blood build vaelway.cli.main --target "$TARGET" -o "dist/$bundle/vaelway"
           fi

@@ -19,8 +19,8 @@ env:
   ZIG_VERSION: "0.14.1"
 
 jobs:
-  # Native check, test, lint, build, and CLI smoke tests on Linux (amd64 + arm64) and macOS (arm64).
-  blood-unix:
+  # Native check, test, lint, build, and CLI smoke tests on Linux (amd64 + arm64).
+  blood-linux:
     name: blood (${{ matrix.label }})
     strategy:
       fail-fast: false
@@ -34,10 +34,6 @@ jobs:
             runs-on: ubuntu-24.04-arm
             target: aarch64-unknown-linux-gnu
             blood_cpu: generic
-          - label: macos-arm64
-            runs-on: macos-15
-            target: aarch64-apple-darwin
-            blood_cpu: ""
     runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 20
     permissions:
@@ -53,23 +49,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          case "$(uname -s)" in
-            Darwin)
-              clang --version
-              ;;
-            Linux)
-              clang_major() {
-                command -v clang >/dev/null 2>&1 || return 1
-                clang --version | head -n 1 | grep -oE '[0-9]+' | head -n 1
-              }
-              major="$(clang_major || true)"
-              if [ -z "$major" ] || [ "$major" -lt 16 ]; then
-                sudo apt-get update
-                sudo apt-get install -y --no-install-recommends clang
-              fi
-              clang --version
-              ;;
-          esac
+          if ! command -v clang >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends clang
+          fi
+          clang --version
       - name: Install pinned Blood v0.0.19
         shell: bash
         run: |
@@ -109,26 +93,10 @@ jobs:
           "$RUNNER_TEMP/out/vaelway" explain --config examples/vaelway.ucl --host api.example.com --path /api/v1/users --method GET
           "$RUNNER_TEMP/out/vaelway" serve --config examples/vaelway.ucl
 
-  # Cross-compile macOS binaries:
-  # - macos-arm64 (aarch64-apple-darwin) on Linux using Zig (`eng/zig-blood-cc.sh`)
-  # - macos-amd64 (x86_64-apple-darwin) on macos-15 (Apple clang Mach-O x86_64)
-  blood-macos-cross:
-    name: blood-cross (${{ matrix.label }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: macos-arm64-via-zig
-            runs-on: ubuntu-24.04
-            target: aarch64-apple-darwin
-            use_zig: true
-            expect_arch: arm64
-          - label: macos-amd64
-            runs-on: macos-15
-            target: x86_64-apple-darwin
-            use_zig: false
-            expect_arch: x86_64
-    runs-on: ${{ matrix.runs-on }}
+  # Cross-compile macOS arm64 + amd64 Mach-O binaries on Linux using Zig + llvm-link.
+  blood-macos-zig:
+    name: blood (macos-arm64 + macos-amd64 via Zig)
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
@@ -137,18 +105,20 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
-      - name: Install clang and Zig (Linux -> macOS cross-compile)
-        if: matrix.use_zig
+      - name: Install clang, llvm-link, and Zig
         shell: bash
         run: |
           set -euo pipefail
-          if ! command -v clang >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends clang xz-utils
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm xz-utils
+          # Prefer Zig community mirror (fast on GitHub Actions), fallback to ziglang.org.
+          zig_tar="zig-linux-x86_64-${ZIG_VERSION}.tar.xz"
+          zig_tar_alt="zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
+          if ! curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --max-time 60 \
+            "https://pkg.machengine.org/zig/${zig_tar}" -o "$RUNNER_TEMP/zig.tar.xz"; then
+            curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+              "https://ziglang.org/download/${ZIG_VERSION}/${zig_tar_alt}" -o "$RUNNER_TEMP/zig.tar.xz"
           fi
-          curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
-            "https://ziglang.org/download/${ZIG_VERSION}/zig-x86_64-linux-${ZIG_VERSION}.tar.xz" \
-            -o "$RUNNER_TEMP/zig.tar.xz"
           mkdir -p "$RUNNER_TEMP/zig"
           tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
           echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
@@ -165,23 +135,13 @@ jobs:
             BLOOD_TOOLCHAIN_DIR="$RUNNER_TEMP/blood-toolchains" \
             bash "$RUNNER_TEMP/install-blood.sh"
           echo "$RUNNER_TEMP/blood-bin" >> "$GITHUB_PATH"
-      - name: Cross-build macOS binary and verify Mach-O architecture
+      - name: Cross-build macOS arm64 and amd64 Mach-O binaries
         shell: bash
-        env:
-          TARGET: ${{ matrix.target }}
-          USE_ZIG: ${{ matrix.use_zig }}
-          EXPECT_ARCH: ${{ matrix.expect_arch }}
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/out"
-          if [ "$USE_ZIG" = "true" ]; then
-            chmod +x eng/zig-blood-cc.sh
-            BLOOD_CC="$PWD/eng/zig-blood-cc.sh" blood build vaelway.cli.main --target "$TARGET" -o "$RUNNER_TEMP/out/vaelway"
-          else
-            blood build vaelway.cli.main --target "$TARGET" -o "$RUNNER_TEMP/out/vaelway"
-          fi
-          file "$RUNNER_TEMP/out/vaelway" | tee "$RUNNER_TEMP/macho.txt"
-          grep -qi "Mach-O 64-bit.*${EXPECT_ARCH}" "$RUNNER_TEMP/macho.txt"
+          chmod +x eng/build-macos-zig.sh
+          ./eng/build-macos-zig.sh vaelway.cli.main aarch64-apple-darwin "$RUNNER_TEMP/out/vaelway-macos-arm64"
+          ./eng/build-macos-zig.sh vaelway.cli.main x86_64-apple-darwin "$RUNNER_TEMP/out/vaelway-macos-amd64"
 
   # Native check/test/lint/build for Windows amd64 + cross-build for Windows arm64.
   blood-windows:
