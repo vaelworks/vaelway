@@ -95,8 +95,9 @@ pub fn FileCertStore.save(
     store: FileCertStore,
     rec: CertificateRecord,
 ) needs { std.sys.Fs, std.sys.Random } fails { vaelway.core.VaelwayError } {
-    std.sys.Fs.make_dir_all(store.dir) catch {
-        std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("failed to create cert store dir '${store.dir}'")
+    let dir_exists = std.sys.Fs.exists(store.dir) catch { std.sys.IoError { .. } => false }
+    if !dir_exists {
+        let _ = try std.sys.Fs.make_dir_all(store.dir)
     }
     let safe_name = sanitize_domain_filename(rec.domain)
     let cert_path = std.path.join(store.dir, "${safe_name}.crt")

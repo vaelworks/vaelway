@@ -55,14 +55,17 @@ priv fn ensure(cond: bool, move msg: str) fails { vaelway.core.VaelwayError } {
 }
 
 priv fn make_work_dir(sub: str) -> str needs { std.sys.Env, std.sys.Fs } fails { vaelway.core.VaelwayError } {
+    if std.sys.Env.var("VAELWAY_E2E_WORK_DIR") is .Some(pre) {
+        if !pre.trim().is_empty() {
+            return pre
+        }
+    }
     let base = std.sys.Env.var("RUNNER_TEMP")
         ?? std.sys.Env.var("TMPDIR")
         ?? std.sys.Env.var("TEMP")
         ?? "."
     let dir = std.path.join(base, sub)
-    std.sys.Fs.make_dir_all(dir) catch {
-        std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("failed to create work dir '${dir}'")
-    }
+    let _ = try std.sys.Fs.make_dir_all(dir)
     dir
 }
 

@@ -262,7 +262,8 @@ jobs:
             codesign --force --sign - "$bin"
             codesign --force --sign - "$e2e"
           fi
-          "$e2e"
+          mkdir -p "$RUNNER_TEMP/e2e-work"
+          VAELWAY_E2E_WORK_DIR="$RUNNER_TEMP/e2e-work" "$e2e"
           "$bin" version
           "$bin" validate --config examples/vaelway.ucl --json
           "$bin" doctor --config examples/vaelway.ucl --json
