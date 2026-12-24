@@ -222,7 +222,9 @@ jobs:
           - slug: linux-arm64
             runner: ubuntu-24.04-arm
           - slug: macos-arm64
-            runner: macos-14
+            runner: macos-26
+          - slug: macos-amd64
+            runner: macos-26-intel
           - slug: windows-amd64
             runner: windows-2025
     runs-on: ${{ matrix.runner }}
