@@ -54,6 +54,18 @@ priv fn ensure(cond: bool, move msg: str) fails { vaelway.core.VaelwayError } {
     }
 }
 
+priv fn make_work_dir(sub: str) -> str needs { std.sys.Env, std.sys.Fs } fails { vaelway.core.VaelwayError } {
+    let base = std.sys.Env.var("RUNNER_TEMP")
+        ?? std.sys.Env.var("TMPDIR")
+        ?? std.sys.Env.var("TEMP")
+        ?? "."
+    let dir = std.path.join(base, sub)
+    std.sys.Fs.make_dir_all(dir) catch {
+        std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("failed to create work dir '${dir}'")
+    }
+    dir
+}
+
 priv fn check_config_fs() needs { std.sys.Env, std.sys.Fs } fails { vaelway.core.VaelwayError } {
     let ex_exists = std.sys.Fs.exists("examples/vaelway.ucl") catch { std.sys.IoError { .. } => false }
     if ex_exists {
@@ -65,12 +77,8 @@ priv fn check_config_fs() needs { std.sys.Env, std.sys.Fs } fails { vaelway.core
         ensure(cfg.validate().is_empty(), "examples/vaelway.ucl failed validation")?
     }
 
-    let tmp = std.r#test.TempDir.with_prefix("vaelway-e2e-cfg-") catch {
-        std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("failed to create temp dir")
-    }
-    defer std.r#test.TempDir.close_quiet(move tmp)
-
-    let cfg_path = std.path.join(tmp.path(), "vaelway.ucl")
+    let work_dir = make_work_dir("vaelway-e2e-cfg")?
+    let cfg_path = std.path.join(work_dir, "vaelway.ucl")
     let base = "# preserve comment\nversion = 1\nadmin {\n  enabled = true\n  bind = 127.0.0.1:9090\n  bearer_tokens = [\"$${VAELWAY_ADMIN_TOKEN}\"]\n}\n"
     let with_user = vaelway.config.upsert_admin_user_ucl(base, "ops", "hash-val", "admin")
     vaelway.config.write_config_atomic(cfg_path, with_user)?
@@ -93,13 +101,9 @@ priv fn check_tls_dev_ca_and_store() needs { std.sys.Env, std.sys.Fs, std.sys.Ra
     let leaf = ca.issue_leaf("e2e.vaelway.local")?
     ensure(!vaelway.tls.inspect_pem_is_ca(leaf.cert_pem)?, "leaf cert should have is_ca=false")?
 
-    let tmp = std.r#test.TempDir.with_prefix("vaelway-e2e-tls-") catch {
-        std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("failed to create TLS temp dir")
-    }
-    defer std.r#test.TempDir.close_quiet(move tmp)
-
+    let work_dir = make_work_dir("vaelway-e2e-tls")?
     let store = vaelway.tls.FileCertStore {
-        dir: tmp.path(),
+        dir: work_dir,
         age_passphrase: .Some(vaelway.core.SecretString.new("e2e-passphrase")),
     }
     store.save(leaf)?
