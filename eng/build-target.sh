@@ -26,6 +26,7 @@ SLUG="$1"
 ENTRY="$2"
 OUT="$3"
 GLIBC_FLOOR="${GLIBC_FLOOR:-2.28}"
+MACOS_MIN_VERSION="${MACOS_MIN_VERSION:-14.0}"
 
 # Portable ISA baseline across all 6 targets (avoids host-specific AVX2 / v8.2a / apple-m1).
 export BLOOD_CPU=generic
@@ -46,13 +47,15 @@ case "$SLUG" in
   macos-arm64)
     TRIPLE="aarch64-apple-darwin"
     OS_KIND="macos"
-    ZIG_TARGET="aarch64-macos"
+    CLANG_MACOS_TARGET="arm64-apple-macosx${MACOS_MIN_VERSION}"
+    ZIG_TARGET="aarch64-macos.${MACOS_MIN_VERSION}"
     EXPECT_FILE="Mach-O 64-bit arm64 executable"
     ;;
   macos-amd64)
     TRIPLE="x86_64-apple-darwin"
     OS_KIND="macos"
-    ZIG_TARGET="x86_64-macos"
+    CLANG_MACOS_TARGET="x86_64-apple-macosx${MACOS_MIN_VERSION}"
+    ZIG_TARGET="x86_64-macos.${MACOS_MIN_VERSION}"
     EXPECT_FILE="Mach-O 64-bit x86_64 executable"
     ;;
   windows-amd64)
@@ -126,7 +129,14 @@ if [ "$OS_KIND" = "macos" ]; then
     fi
   done
   llvm-link "$FIRST_SHARD" "${OTHER_SHARDS[@]}" -o "$TMPDIR_WORK/merged.bc"
-  clang -c "${MANIFEST_CFLAGS[@]}" "$TMPDIR_WORK/merged.bc" -o "$TMPDIR_WORK/obj/merged.o"
+  MACOS_CFLAGS=()
+  for f in "${MANIFEST_CFLAGS[@]}"; do
+    case "$f" in
+      --target=*) MACOS_CFLAGS+=("--target=${CLANG_MACOS_TARGET}") ;;
+      *) MACOS_CFLAGS+=("$f") ;;
+    esac
+  done
+  clang -c "${MACOS_CFLAGS[@]}" "$TMPDIR_WORK/merged.bc" -o "$TMPDIR_WORK/obj/merged.o"
   zig cc -target "$ZIG_TARGET" "$TMPDIR_WORK/obj/merged.o" -o "$OUT"
   file "$OUT" | tee "$TMPDIR_WORK/file.txt"
   grep -qi "$EXPECT_FILE" "$TMPDIR_WORK/file.txt"
