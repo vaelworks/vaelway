@@ -1,0 +1,180 @@
+namespace vaelway.e2e
+
+/// Runs cross-platform OS, crypto, TLS, config, proxy, admin, and runtime E2E checks.
+/// Exits `0` if every check passes, `1` on any failure.
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+    let passed: u64 = 0
+    let failed: u64 = 0
+
+    let r1: Result<(), vaelway.core.VaelwayError> = try check_config_fs()
+    if report("config_ucl_and_atomic_edit", r1) { passed += 1 } else { failed += 1 }
+
+    let r2: Result<(), vaelway.core.VaelwayError> = try check_tls_dev_ca_and_store()
+    if report("tls_dev_ca_and_age_file_store", r2) { passed += 1 } else { failed += 1 }
+
+    let r3: Result<(), vaelway.core.VaelwayError> = try check_ip_lists()
+    if report("core_ip_lists_and_ttl", r3) { passed += 1 } else { failed += 1 }
+
+    let r4: Result<(), vaelway.core.VaelwayError> = try check_proxy()
+    if report("proxy_l7_l4_ppv2_cors_static", r4) { passed += 1 } else { failed += 1 }
+
+    let r5: Result<(), vaelway.core.VaelwayError> = try check_admin()
+    if report("admin_pbkdf2_sessions_and_auth", r5) { passed += 1 } else { failed += 1 }
+
+    let r6: Result<(), vaelway.core.VaelwayError> = try check_runtime()
+    if report("runtime_merge_deploy_audit_http1", r6) { passed += 1 } else { failed += 1 }
+
+    write_out("vaelway-e2e: passed=${passed} failed=${failed}\n")
+    if failed == 0 { 0 } else { 1 }
+}
+
+priv fn report(name: str, res: Result<(), vaelway.core.VaelwayError>) -> bool needs { std.sys.Stdio } {
+    match res {
+        .Ok(_) => {
+            write_out("  PASS ${name}\n")
+            true
+        }
+        .Err(err) => {
+            std.sys.Stdio.eprintln("  FAIL ${name}: ${err.message()}")
+            false
+        }
+    }
+}
+
+priv fn write_out(msg: str) needs { std.sys.Stdio } {
+    let res: Result<(), std.sys.IoError> = try std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())
+    if res is .Err(_) {
+        std.sys.Stdio.eprintln("vaelway-e2e: stdout write error")
+    }
+}
+
+priv fn ensure(cond: bool, move msg: str) fails { vaelway.core.VaelwayError } {
+    if !cond {
+        fail vaelway.core.VaelwayError.Internal(msg)
+    }
+}
+
+priv fn check_config_fs() needs { std.sys.Env, std.sys.Fs } fails { vaelway.core.VaelwayError } {
+    let ex_exists = std.sys.Fs.exists("examples/vaelway.ucl") catch { std.sys.IoError { .. } => false }
+    if ex_exists {
+        let raw = std.sys.Fs.read_text("examples/vaelway.ucl") catch {
+            std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("failed to read examples/vaelway.ucl")
+            std.Malformed { .. } => fail vaelway.core.VaelwayError.Config("invalid UTF-8 in examples/vaelway.ucl")
+        }
+        let cfg = vaelway.config.load_ucl_config(raw)?
+        ensure(cfg.validate().is_empty(), "examples/vaelway.ucl failed validation")?
+    }
+
+    let tmp = std.r#test.TempDir.with_prefix("vaelway-e2e-cfg-") catch {
+        std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("failed to create temp dir")
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+
+    let cfg_path = std.path.join(tmp.path(), "vaelway.ucl")
+    let base = "# preserve comment\nversion = 1\nadmin {\n  enabled = true\n  bind = 127.0.0.1:9090\n  bearer_tokens = [\"$${VAELWAY_ADMIN_TOKEN}\"]\n}\n"
+    let with_user = vaelway.config.upsert_admin_user_ucl(base, "ops", "hash-val", "admin")
+    vaelway.config.write_config_atomic(cfg_path, with_user)?
+    let read_back = std.sys.Fs.read_text(cfg_path) catch {
+        std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("failed to read back temp config")
+        std.Malformed { .. } => fail vaelway.core.VaelwayError.Config("invalid UTF-8 in temp config")
+    }
+    let users = vaelway.config.list_admin_users_ucl(read_back)
+    ensure(read_back.contains("# preserve comment"), "comment stripped during edit")?
+    ensure(read_back.contains("$${VAELWAY_ADMIN_TOKEN}"), "env ref mutated during edit")?
+    ensure(users.len() == 1 && users[0] == "ops", "expected ops user in edited config")?
+
+    let env_map = vaelway.config.parse_dotenv_map("VAELWAY_TEST_KEY=hello-e2e\n")
+    ensure((env_map.lookup("VAELWAY_TEST_KEY") ?? "") == "hello-e2e", "dotenv parse mismatch")?
+}
+
+priv fn check_tls_dev_ca_and_store() needs { std.sys.Env, std.sys.Fs, std.sys.Random } fails { vaelway.core.VaelwayError } {
+    let ca = vaelway.tls.DevCa.generate("Vaelway E2E Root")?
+    ensure(vaelway.tls.inspect_pem_is_ca(ca.ca_cert_pem)?, "root CA cert should have is_ca=true")?
+    let leaf = ca.issue_leaf("e2e.vaelway.local")?
+    ensure(!vaelway.tls.inspect_pem_is_ca(leaf.cert_pem)?, "leaf cert should have is_ca=false")?
+
+    let tmp = std.r#test.TempDir.with_prefix("vaelway-e2e-tls-") catch {
+        std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("failed to create TLS temp dir")
+    }
+    defer std.r#test.TempDir.close_quiet(move tmp)
+
+    let store = vaelway.tls.FileCertStore {
+        dir: tmp.path(),
+        age_passphrase: .Some(vaelway.core.SecretString.new("e2e-passphrase")),
+    }
+    store.save(leaf)?
+    let loaded = store.load("e2e.vaelway.local")?
+    ensure(loaded.cert_pem == leaf.cert_pem, "loaded cert PEM mismatch")?
+    ensure(loaded.key_pem.expose() == leaf.key_pem.expose(), "loaded key PEM mismatch")?
+}
+
+priv fn check_ip_lists() fails { vaelway.core.VaelwayError } {
+    let store = vaelway.core.IpListStore.new()
+    store.register_config("allow", .Inline { cidrs: ["10.0.0.0/8"] })?
+    store.register_config("bans", .Api { max_entries: 16 })?
+    store.upsert_entry("bans", "10.0.0.77/32", .Some(1_000), "e2e")?
+
+    let filter = vaelway.core.IpFilterConfig { allow_lists: ["allow"], deny_lists: ["bans"] }
+    let ip_ok = vaelway.core.parse_ip_addr("::ffff:10.0.0.5") catch {
+        vaelway.core.IpParseError { message } => fail vaelway.core.VaelwayError.Config(message)
+    }
+    let ip_ban = vaelway.core.parse_ip_addr("10.0.0.77") catch {
+        vaelway.core.IpParseError { message } => fail vaelway.core.VaelwayError.Config(message)
+    }
+    ensure(vaelway.core.evaluate_ip_filter(filter, store, ip_ok), "IPv4-mapped allow failed")?
+    ensure(!vaelway.core.evaluate_ip_filter(filter, store, ip_ban), "banned IP was not denied")?
+    let pruned = store.prune_expired(2_000)
+    ensure(pruned == 1, "expected 1 pruned TTL entry")?
+    ensure(vaelway.core.evaluate_ip_filter(filter, store, ip_ban), "expired ban was not cleared")?
+}
+
+priv fn check_proxy() fails { vaelway.core.VaelwayError } {
+    let gss: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x30]
+    let ssl: [u8; 8] = [0, 0, 0, 8, 0x04, 0xd2, 0x16, 0x2f]
+    ensure(vaelway.proxy.classify_postgres_prefix(gss) is .GssEncRequest, "GSSENCRequest mismatch")?
+    ensure(vaelway.proxy.classify_postgres_prefix(ssl) is .SslRequest, "SSLRequest mismatch")?
+
+    let pp2: [u8; 28] = [
+        0x0d, 0x0a, 0x0d, 0x0a, 0x00, 0x0d, 0x0a, 0x51, 0x55, 0x49, 0x54, 0x0a,
+        0x21, 0x11, 0x00, 0x0c,
+        10, 0, 0, 1, 10, 0, 0, 2,
+        0x1f, 0x90, 0x01, 0xbb,
+    ]
+    let .Some(h2) = vaelway.proxy.parse_proxy_protocol_v2(pp2) else {
+        fail vaelway.core.VaelwayError.Proxy("failed to parse PROXY v2 header")
+    }
+    ensure(h2.src_port == 8080 && h2.dst_port == 443, "PROXY v2 port mismatch")?
+    let fs_cfg = vaelway.core.FileServerConfig { root: "/srv/www" }
+    ensure(vaelway.proxy.resolve_static_file_path(fs_cfg, "/../etc/passwd") is .None, "path traversal not blocked")?
+}
+
+priv fn check_admin() fails { vaelway.core.VaelwayError } {
+    let hashed = vaelway.admin.hash_password("e2e-pass", "e2e-salt", 1_000)?
+    ensure(vaelway.admin.verify_password("e2e-pass", hashed), "valid password rejected")?
+    ensure(!vaelway.admin.verify_password("wrong", hashed), "wrong password accepted")?
+
+    let sec = vaelway.core.SecretString.new("e2e-session-secret")
+    let tok = vaelway.admin.issue_session_token(sec, "alice", "admin", 100, 600)
+    ensure(vaelway.admin.verify_session_token(sec, tok, 200) is .Some(_), "valid session rejected")?
+    ensure(vaelway.admin.verify_session_token(sec, tok, 800) is .None, "expired session accepted")?
+}
+
+priv fn check_runtime() fails { vaelway.core.VaelwayError } {
+    let rt = vaelway.runtime.VaelwayRuntime.new()
+    let cfg = vaelway.core.VaelwayConfig.default()
+    cfg.admin.enabled = true
+    cfg.admin.bind = "127.0.0.1:9090"
+    cfg.admin.bearer_tokens.push(vaelway.core.SecretString.new("e2e-token"))
+    let slots: Map<str, vaelway.core.SlotConfig> = Map.new()
+    slots.insert("blue", vaelway.core.SlotConfig { weight: 100, upstreams: [vaelway.core.UpstreamConfig { address: "b:8080" }] })
+    slots.insert("green", vaelway.core.SlotConfig { weight: 0, upstreams: [vaelway.core.UpstreamConfig { address: "g:8080" }] })
+    cfg.services.insert("api", vaelway.core.ServiceConfig { slots })
+
+    let g1 = rt.apply_config("boot", move cfg, [])?
+    let _ = rt.deploy.promote("api", "green", true, "e2e promote")?
+    let hz = rt.handle_admin_http1("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:9090\r\n\r\n")
+    let st = rt.handle_admin_http1("GET /api/v1/status HTTP/1.1\r\nHost: 127.0.0.1:9090\r\nAuthorization: Bearer e2e-token\r\n\r\n")
+    ensure(g1 == 1 && rt.audit.verify(), "runtime audit or generation failed")?
+    ensure(hz.starts_with("HTTP/1.1 200 OK\r\n"), "healthz did not return 200")?
+    ensure(st.contains("\"generation\":1"), "status missing generation=1")?
+}

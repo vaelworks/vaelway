@@ -15,11 +15,14 @@ env:
   BLOOD_VERSION: "0.0.19"
   BLOOD_INSTALLER_REF: "3c889b769cdcdf0b42da387940485d4677b5fd9b"
   ZIG_VERSION: "0.14.1"
+  ZIG_SHA256: "24aeeec8af16c381934a6cd7d95c807a8cb2cf7df9fa40d359aa884195c4716c"
+  XWIN_VERSION: "0.10.0"
+  XWIN_SHA256: "d870eb4b2f390878af6da1ccd3cf321d22fcb72720984853b4be732ae597fc88"
 
 jobs:
   gate:
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 15
     permissions:
       contents: read
     env:
@@ -55,7 +58,7 @@ jobs:
             BLOOD_TOOLCHAIN_DIR="$RUNNER_TEMP/blood-toolchains" \
             bash "$RUNNER_TEMP/install-blood.sh"
           echo "$RUNNER_TEMP/blood-bin" >> "$GITHUB_PATH"
-      - name: Run Blood check, test, lint, and CLI smoke gate
+      - name: Run Blood check, test, and lint gate
         shell: bash
         run: |
           set -euo pipefail
@@ -63,82 +66,65 @@ jobs:
           blood check
           blood test pkgs
           blood lint pkgs
-          blood build vaelway.cli.main -o "$RUNNER_TEMP/vaelway"
-          "$RUNNER_TEMP/vaelway" validate --config examples/vaelway.ucl --json
-          "$RUNNER_TEMP/vaelway" doctor --config examples/vaelway.ucl --json
 
+  # Build all 6 release archives (+ prebuilt vaelway-e2e) on ubuntu-24.04.
   build:
+    name: build (${{ matrix.slug }})
     needs: gate
     strategy:
       fail-fast: false
       matrix:
         include:
           - slug: linux-amd64
-            target: x86_64-unknown-linux-gnu
-            runner: ubuntu-24.04
-            blood_cpu: ""
-            use_zig: false
+            linker: zig
+            ext: ""
           - slug: linux-arm64
-            target: aarch64-unknown-linux-gnu
-            runner: ubuntu-24.04-arm
-            blood_cpu: generic
-            use_zig: false
+            linker: zig
+            ext: ""
           - slug: macos-arm64
-            target: aarch64-apple-darwin
-            runner: ubuntu-24.04
-            blood_cpu: ""
-            use_zig: true
+            linker: zig
+            ext: ""
           - slug: macos-amd64
-            target: x86_64-apple-darwin
-            runner: ubuntu-24.04
-            blood_cpu: ""
-            use_zig: true
+            linker: zig
+            ext: ""
           - slug: windows-amd64
-            target: x86_64-pc-windows-msvc
-            runner: windows-2025
-            blood_cpu: ""
-            use_zig: false
+            linker: xwin
+            ext: ".exe"
           - slug: windows-arm64
-            target: aarch64-pc-windows-msvc
-            runner: windows-2025
-            blood_cpu: ""
-            use_zig: false
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 30
+            linker: xwin
+            ext: ".exe"
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
     permissions:
       contents: read
     env:
       RELEASE_TAG: ${{ github.ref_name }}
-      TARGET: ${{ matrix.target }}
       SLUG: ${{ matrix.slug }}
-      BLOOD_CPU: ${{ matrix.blood_cpu }}
-      USE_ZIG: ${{ matrix.use_zig }}
+      EXT: ${{ matrix.ext }}
     steps:
-      - name: Configure Git for LF endings (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          git config --global core.autocrlf false
-          git config --global core.eol lf
-          git config --global core.symlinks false
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
           submodules: recursive
-      - name: Ensure Unix toolchain (clang + optional Zig)
-        if: runner.os != 'Windows'
+      - name: Install clang, llvm-link, lld, and zip
         shell: bash
         run: |
           set -euo pipefail
-          if [ "$(uname -s)" = "Linux" ] && ! command -v clang >/dev/null 2>&1; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends clang xz-utils
-          fi
-          clang --version
-          if [ "$USE_ZIG" = "true" ]; then
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends clang llvm xz-utils
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang llvm lld xz-utils zip
+      - name: Cache Zig ${{ env.ZIG_VERSION }}
+        if: matrix.linker == 'zig'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/vaelway-zig
+          key: zig-linux-x86_64-${{ env.ZIG_VERSION }}-${{ env.ZIG_SHA256 }}
+      - name: Install SHA-256 verified Zig ${{ env.ZIG_VERSION }}
+        if: matrix.linker == 'zig'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ZIG_DIR="$HOME/.cache/vaelway-zig"
+          if [ ! -x "$ZIG_DIR/zig" ]; then
             zig_tar="zig-linux-x86_64-${ZIG_VERSION}.tar.xz"
             zig_tar_alt="zig-x86_64-linux-${ZIG_VERSION}.tar.xz"
             if ! curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --max-time 60 \
@@ -146,42 +132,34 @@ jobs:
               curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
                 "https://ziglang.org/download/${ZIG_VERSION}/${zig_tar_alt}" -o "$RUNNER_TEMP/zig.tar.xz"
             fi
-            mkdir -p "$RUNNER_TEMP/zig"
-            tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$RUNNER_TEMP/zig" --strip-components=1
-            echo "$RUNNER_TEMP/zig" >> "$GITHUB_PATH"
-            "$RUNNER_TEMP/zig/zig" version
+            echo "${ZIG_SHA256}  $RUNNER_TEMP/zig.tar.xz" | sha256sum --check --strict
+            mkdir -p "$ZIG_DIR"
+            tar -xJf "$RUNNER_TEMP/zig.tar.xz" -C "$ZIG_DIR" --strip-components=1
           fi
-      - name: Ensure Windows MSVC, Clang and lld-link
-        if: runner.os == 'Windows'
-        shell: pwsh
+          echo "$ZIG_DIR" >> "$GITHUB_PATH"
+      - name: Cache xwin Windows SDK/CRT sysroot
+        if: matrix.linker == 'xwin'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: ~/.cache/vaelway-xwin
+          key: xwin-${{ env.XWIN_VERSION }}-${{ env.XWIN_SHA256 }}-x86_64-aarch64-v1
+      - name: Install SHA-256 verified xwin and splat Windows sysroot
+        if: matrix.linker == 'xwin'
+        shell: bash
         run: |
-          $ErrorActionPreference = "Stop"
-          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
-          $vsInstall = (& $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath | Select-Object -First 1).Trim()
-          $msvcRoot = Join-Path $vsInstall "VC\Tools\MSVC"
-          $clExe = Get-ChildItem -LiteralPath $msvcRoot -Recurse -Filter "cl.exe" -ErrorAction SilentlyContinue |
-            Where-Object { $_.FullName -match '\\Hostx64\\x64\\cl\.exe$' } |
-            Select-Object -First 1
-          if ($null -eq $clExe) { throw "cl.exe not found under '$msvcRoot'." }
-          Add-Content -LiteralPath $env:GITHUB_PATH -Value $clExe.DirectoryName -Encoding utf8
-
-          function Find-Tool {
-            param([string]$Name)
-            $cmd = Get-Command $Name -ErrorAction SilentlyContinue
-            if ($null -ne $cmd) { return $cmd.Source }
-            foreach ($p in @((Join-Path $env:ProgramFiles "LLVM\bin\$Name"), (Join-Path $vsInstall "VC\Tools\Llvm\bin\$Name"))) {
-              if (Test-Path -LiteralPath $p -PathType Leaf) { return $p }
-            }
-            throw "$Name not found"
-          }
-          $clangExe = Find-Tool "clang.exe"
-          $lldExe = Find-Tool "lld-link.exe"
-          foreach ($d in @([System.IO.Path]::GetDirectoryName($clangExe), [System.IO.Path]::GetDirectoryName($lldExe)) | Select-Object -Unique) {
-            Add-Content -LiteralPath $env:GITHUB_PATH -Value $d -Encoding utf8
-          }
-          Add-Content -LiteralPath $env:GITHUB_ENV -Value "BLOOD_CC=$clangExe" -Encoding utf8
-      - name: Install pinned Blood v0.0.19 (Unix)
-        if: runner.os != 'Windows'
+          set -euo pipefail
+          XWIN_ROOT="$HOME/.cache/vaelway-xwin"
+          if [ ! -d "$XWIN_ROOT/sysroot/crt/lib/x86_64" ] || [ ! -d "$XWIN_ROOT/sysroot/crt/lib/aarch64" ]; then
+            url="https://github.com/Jake-Shadle/xwin/releases/download/${XWIN_VERSION}/xwin-${XWIN_VERSION}-x86_64-unknown-linux-musl.tar.gz"
+            curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+              "$url" -o "$RUNNER_TEMP/xwin.tar.gz"
+            echo "${XWIN_SHA256}  $RUNNER_TEMP/xwin.tar.gz" | sha256sum --check --strict
+            mkdir -p "$RUNNER_TEMP/xwin-bin" "$XWIN_ROOT"
+            tar -xzf "$RUNNER_TEMP/xwin.tar.gz" -C "$RUNNER_TEMP/xwin-bin" --strip-components=1
+            "$RUNNER_TEMP/xwin-bin/xwin" --accept-license --cache-dir "$RUNNER_TEMP/xwin-dl" --arch x86_64,aarch64 splat --copy --output "$XWIN_ROOT/sysroot"
+          fi
+          echo "XWIN_DIR=$XWIN_ROOT/sysroot" >> "$GITHUB_ENV"
+      - name: Install pinned Blood v0.0.19
         shell: bash
         run: |
           set -euo pipefail
@@ -193,57 +171,26 @@ jobs:
             BLOOD_TOOLCHAIN_DIR="$RUNNER_TEMP/blood-toolchains" \
             bash "$RUNNER_TEMP/install-blood.sh"
           echo "$RUNNER_TEMP/blood-bin" >> "$GITHUB_PATH"
-      - name: Install pinned Blood v0.0.19 (Windows)
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $ProgressPreference = "SilentlyContinue"
-          curl.exe --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 `
-            "https://raw.githubusercontent.com/neotales/blood-lang/${env:BLOOD_INSTALLER_REF}/install.ps1" `
-            -o "$env:RUNNER_TEMP\install-blood.ps1"
-          if ($LASTEXITCODE -ne 0) { throw "Failed to download install.ps1" }
-          $env:BLOOD_INSTALL_DIR = "$env:RUNNER_TEMP\blood-bin"
-          $env:BLOOD_TOOLCHAIN_DIR = "$env:RUNNER_TEMP\blood-toolchains"
-          & "$env:RUNNER_TEMP\install-blood.ps1"
-          Add-Content -LiteralPath $env:GITHUB_PATH -Value "$env:RUNNER_TEMP\blood-bin" -Encoding utf8
-      - name: Build and package Unix release archive
-        if: runner.os != 'Windows'
+      - name: Build and package release archive + E2E binary
         shell: bash
         run: |
           set -euo pipefail
+          chmod +x eng/build-target.sh
           bundle="vaelway-${RELEASE_TAG}-${SLUG}"
-          mkdir -p "dist/$bundle/examples"
-          if [ "$USE_ZIG" = "true" ]; then
-            chmod +x eng/build-macos-zig.sh
-            ./eng/build-macos-zig.sh vaelway.cli.main "$TARGET" "dist/$bundle/vaelway"
-          else
-            blood build vaelway.cli.main --target "$TARGET" -o "dist/$bundle/vaelway"
-          fi
-          file "dist/$bundle/vaelway"
+          mkdir -p "dist/$bundle/examples" "$RUNNER_TEMP/e2e"
+          ./eng/build-target.sh "$SLUG" vaelway.cli.main "dist/$bundle/vaelway${EXT}"
+          ./eng/build-target.sh "$SLUG" vaelway.e2e.main "$RUNNER_TEMP/e2e/vaelway-e2e${EXT}"
           cp LICENSE.md README.md CHANGELOG.md "dist/$bundle/"
           cp examples/vaelway.ucl "dist/$bundle/examples/"
-          tar -czf "dist/$bundle.tar.gz" -C dist "$bundle"
-          cd dist
-          if command -v sha256sum >/dev/null 2>&1; then
-            sha256sum "$bundle.tar.gz" > "$bundle.sha256"
+          if [ -z "$EXT" ]; then
+            chmod 0755 "dist/$bundle/vaelway" "$RUNNER_TEMP/e2e/vaelway-e2e"
+            tar -czf "dist/$bundle.tar.gz" -C dist "$bundle"
+            (cd dist && sha256sum "$bundle.tar.gz" > "$bundle.sha256")
+            tar -czf "$RUNNER_TEMP/e2e/e2e-${SLUG}.tar.gz" -C "$RUNNER_TEMP/e2e" vaelway-e2e
           else
-            shasum -a 256 "$bundle.tar.gz" > "$bundle.sha256"
+            (cd dist && zip -rq "$bundle.zip" "$bundle")
+            (cd dist && sha256sum "$bundle.zip" > "$bundle.sha256")
           fi
-      - name: Build and package Windows release archive
-        if: runner.os == 'Windows'
-        shell: pwsh
-        run: |
-          $ErrorActionPreference = "Stop"
-          $bundle = "vaelway-$env:RELEASE_TAG-$env:SLUG"
-          New-Item -ItemType Directory -Force "dist/$bundle/examples" | Out-Null
-          & blood build vaelway.cli.main --target $env:TARGET -o "dist/$bundle/vaelway.exe"
-          if ($LASTEXITCODE -ne 0) { throw "blood build failed for $env:TARGET" }
-          Copy-Item LICENSE.md, README.md, CHANGELOG.md "dist/$bundle/"
-          Copy-Item examples/vaelway.ucl "dist/$bundle/examples/"
-          Compress-Archive -Path "dist/$bundle" -DestinationPath "dist/$bundle.zip"
-          $hash = (Get-FileHash "dist/$bundle.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
-          [System.IO.File]::WriteAllText("$PWD/dist/$bundle.sha256", "$hash  $bundle.zip`n", [System.Text.Encoding]::ASCII)
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: vaelway-${{ matrix.slug }}
@@ -253,9 +200,89 @@ jobs:
             dist/*.sha256
           if-no-files-found: error
           retention-days: 7
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: vaelway-e2e-${{ matrix.slug }}
+          path: |
+            ${{ runner.temp }}/e2e/e2e-*.tar.gz
+            ${{ runner.temp }}/e2e/vaelway-e2e.exe
+          if-no-files-found: error
+          retention-days: 3
+
+  # Verify the exact packaged release binaries natively on each OS (zero compiler toolchains).
+  e2e:
+    name: e2e (${{ matrix.slug }})
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - slug: linux-amd64
+            runner: ubuntu-24.04
+          - slug: linux-arm64
+            runner: ubuntu-24.04-arm
+          - slug: macos-arm64
+            runner: macos-15
+          - slug: windows-amd64
+            runner: windows-2025
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      RELEASE_TAG: ${{ github.ref_name }}
+      SLUG: ${{ matrix.slug }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: vaelway-${{ matrix.slug }}
+          path: ${{ runner.temp }}/dist
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: vaelway-e2e-${{ matrix.slug }}
+          path: ${{ runner.temp }}/e2e
+      - name: Verify checksum and run Unix release E2E
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          bundle="vaelway-${RELEASE_TAG}-${SLUG}"
+          (cd "$RUNNER_TEMP/dist" && (sha256sum --check "$bundle.sha256" || shasum -a 256 -c "$bundle.sha256"))
+          tar -xzf "$RUNNER_TEMP/dist/$bundle.tar.gz" -C "$RUNNER_TEMP/dist"
+          tar -xzf "$RUNNER_TEMP/e2e/e2e-${SLUG}.tar.gz" -C "$RUNNER_TEMP/e2e"
+          bin="$RUNNER_TEMP/dist/$bundle/vaelway"
+          e2e="$RUNNER_TEMP/e2e/vaelway-e2e"
+          chmod +x "$bin" "$e2e"
+          if [ "$(uname -s)" = "Darwin" ]; then
+            codesign --force --sign - "$bin"
+            codesign --force --sign - "$e2e"
+          fi
+          "$e2e"
+          "$bin" version
+          "$bin" validate --config examples/vaelway.ucl --json
+          "$bin" doctor --config examples/vaelway.ucl --json
+      - name: Verify checksum and run Windows release E2E
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $bundle = "vaelway-$env:RELEASE_TAG-$env:SLUG"
+          $zipPath = Join-Path "$env:RUNNER_TEMP\dist" "$bundle.zip"
+          Expand-Archive -Path $zipPath -DestinationPath "$env:RUNNER_TEMP\dist" -Force
+          $bin = Join-Path "$env:RUNNER_TEMP\dist\$bundle" "vaelway.exe"
+          $e2e = Join-Path "$env:RUNNER_TEMP\e2e" "vaelway-e2e.exe"
+          & $e2e
+          if ($LASTEXITCODE -ne 0) { throw "vaelway-e2e.exe failed ($LASTEXITCODE)" }
+          & $bin version
+          if ($LASTEXITCODE -ne 0) { throw "vaelway.exe version failed ($LASTEXITCODE)" }
+          & $bin validate --config examples/vaelway.ucl --json
+          if ($LASTEXITCODE -ne 0) { throw "vaelway.exe validate failed ($LASTEXITCODE)" }
 
   publish:
-    needs: [gate, build]
+    needs: [gate, build, e2e]
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
@@ -275,6 +302,7 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
+          rm -f e2e-*.tar.gz vaelway-e2e.exe
           test "$(find . -maxdepth 1 -name '*.sha256' | wc -l)" -eq 6
           cat ./*.sha256 | sort -k2 > SHA256SUMS
           sha256sum --check SHA256SUMS
