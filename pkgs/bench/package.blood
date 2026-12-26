@@ -4,7 +4,7 @@ Package {
     caps: [.Env, .Fs, .Random]
     deps: [
         Dep { name: "vaelway.core" }
-        Dep { name: "vaelway.config", caps: [.Env, .Fs] }
+        Dep { name: "vaelway.config", caps: [.Env, .Fs, .Random] }
         Dep { name: "vaelway.observability" }
         Dep { name: "vaelway.proxy", caps: [.Fs, .Random] }
     ]

@@ -1,9 +1,9 @@
 /// `vaelway.config`: UCL parser, dotenv/env loader, conf.d discovery, and surgical config editor.
 Package {
     name: "vaelway.config"
-    caps: [.Env, .Fs]
+    caps: [.Env, .Fs, .Random]
     deps: [
         Dep { name: "vaelway.core" }
-        Dep { name: "neotales.dotenv" }
+        Dep { name: "neotales.dotenv", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.2", path: "lib/dotenv" }, caps: [.Random] }
     ]
 }

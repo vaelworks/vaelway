@@ -9,7 +9,7 @@ FROM debian:trixie-slim AS builder
 ARG BLOOD_VERSION=0.0.19
 ARG BLOOD_INSTALLER_REF=3c889b769cdcdf0b42da387940485d4677b5fd9b
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates clang curl tar xz-utils \
+    && apt-get install -y --no-install-recommends ca-certificates clang curl git tar xz-utils \
     && rm -rf /var/lib/apt/lists/* \
     && curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error \
        "https://raw.githubusercontent.com/neotales/blood-lang/${BLOOD_INSTALLER_REF}/install.sh" \
@@ -19,10 +19,10 @@ RUN apt-get update \
     && rm -f /tmp/install-blood.sh
 
 WORKDIR /src
-COPY workspace.blood ./
+COPY workspace.blood package.lock ./
 COPY pkgs ./pkgs
-COPY vendor/blood ./vendor/blood
-RUN mkdir -p /out && BLOOD_CPU=generic blood build vaelway.cli.main -o /out/vaelway
+RUN blood pkg fetch \
+    && mkdir -p /out && BLOOD_CPU=generic blood build vaelway.cli.main -o /out/vaelway
 
 FROM debian:trixie-slim AS runtime
 RUN apt-get update \

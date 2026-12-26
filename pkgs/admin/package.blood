@@ -7,6 +7,6 @@ Package {
         Dep { name: "vaelway.deploy" }
         Dep { name: "vaelway.observability" }
         Dep { name: "vaelway.tls", caps: [.Fs, .Random] }
-        Dep { name: "neotales.crypto" }
+        Dep { name: "neotales.crypto", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.2", path: "lib/crypto" }, caps: [.Random] }
     ]
 }

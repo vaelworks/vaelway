@@ -5,8 +5,8 @@ Package {
     test_caps: [.Env, .Fs, .Random]
     deps: [
         Dep { name: "vaelway.core" }
-        Dep { name: "neotales.age", caps: [.Random] }
-        Dep { name: "neotales.x509", caps: [.Random] }
-        Dep { name: "neotales.crypto" }
+        Dep { name: "neotales.age", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.2", path: "lib/age" }, caps: [.Random] }
+        Dep { name: "neotales.x509", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.2", path: "lib/x509" }, caps: [.Random] }
+        Dep { name: "neotales.crypto", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.2", path: "lib/crypto" }, caps: [.Random] }
     ]
 }

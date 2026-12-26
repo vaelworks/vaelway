@@ -31,7 +31,6 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-          submodules: recursive
       - name: Verify exact tag checkout
         shell: bash
         run: |
@@ -63,6 +62,7 @@ jobs:
         run: |
           set -euo pipefail
           blood --version
+          blood pkg fetch
           blood check
           blood test pkgs
           blood lint pkgs
@@ -105,7 +105,6 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
-          submodules: recursive
       - name: Install clang, llvm-link, lld, and zip
         shell: bash
         run: |
@@ -171,6 +170,9 @@ jobs:
             BLOOD_TOOLCHAIN_DIR="$RUNNER_TEMP/blood-toolchains" \
             bash "$RUNNER_TEMP/install-blood.sh"
           echo "$RUNNER_TEMP/blood-bin" >> "$GITHUB_PATH"
+      - name: Fetch Blood packages
+        shell: bash
+        run: blood pkg fetch
       - name: Build and package release archive + E2E binary
         shell: bash
         run: |

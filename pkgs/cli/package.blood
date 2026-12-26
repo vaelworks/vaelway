@@ -5,7 +5,7 @@ Package {
     caps: [.Env, .Fs, .Random, .Stdio]
     deps: [
         Dep { name: "vaelway.core" }
-        Dep { name: "vaelway.config", caps: [.Env, .Fs] }
+        Dep { name: "vaelway.config", caps: [.Env, .Fs, .Random] }
         Dep { name: "vaelway.deploy" }
         Dep { name: "vaelway.docker" }
         Dep { name: "vaelway.observability" }
