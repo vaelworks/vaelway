@@ -1,0 +1,345 @@
+namespace vaelway.runtime
+
+priv fn run_admin_listener_bg(
+    port_ch: std.sync.Channel<u16>,
+    handle_slot: std.sync.Shared<std.sync.Mutex<Option<http.ServerHandle>>>,
+    state: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    tls_server: std.sync.Shared<std.sync.Mutex<TlsServerSlot>>,
+    ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    shutting_down: std.sync.Shared<std.sync.Atomic<bool>>,
+    rr_counter: std.sync.Shared<std.sync.Atomic<u64>>,
+    config_path: Option<str>,
+) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.WorkerLane,
+    http.PipeLane,
+} {
+    let rt = SharedRuntime.from_shared_parts(state, tls_server, ready, shutting_down, rr_counter)
+    defer rt.release()
+    let bound_res = try bind_admin_listener("127.0.0.1:0", 200u64)
+    let .Ok((srv, handle)) = move bound_res else {
+        let _ = port_ch.send(0u16)
+        return
+    }
+    let port = srv.port()
+    let h_share = handle.share()
+    handle_slot.with_mutex(|mut slot: Option<http.ServerHandle>| {
+        let prev = std.mem.replace(mut slot, Option<http.ServerHandle>.Some(move h_share))
+        if move prev is .Some(old) {
+            old.release()
+        }
+    })
+    let _ = port_ch.send(port)
+    let _ = try run_admin_listener(move srv, rt, config_path, Map.new())
+    handle.release()
+}
+
+priv fn admin_test_req(
+    method: http.Method,
+    url: str,
+    bearer: Option<str>,
+    body: Option<str>,
+) -> http.ClientResponse needs { http.Client } fails { http.ClientError } {
+    let req = http.ClientRequest.new(method, url)
+    if bearer is .Some(tok) {
+        let _ = try req.headers.set("Authorization", "Bearer ${tok}")
+    }
+    if body is .Some(text) {
+        req.body = http.ClientBody.Text { data: text.clone() }
+    }
+    http.Client.execute(req)?
+}
+
+test "live_admin_probes_auth_reload_put_deploy_audit_and_ui" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.with_prefix("vaelway-admin-live-") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let cfg_path = std.path.join(tmp.path(), "vaelway.ucl")
+        let audit_path = std.path.join(tmp.path(), "audit.jsonl")
+
+        let ucl_v1 = "version = 1\nadmin {\n  enabled = true\n  bind = \"127.0.0.1:9090\"\n  bearer_tokens = [\"secret-admin-tok\"]\n}\ndashboard {\n  enabled = true\n  base_path = \"/ui\"\n}\nservices \"api\" {\n  slots \"blue\" {\n    weight = 100\n    upstreams = [\"127.0.0.1:8081\"]\n  }\n  slots \"green\" {\n    weight = 0\n    upstreams = [\"127.0.0.1:8082\"]\n  }\n}\nroutes \"api\" {\n  hosts = [\"api.local.test\"]\n  paths = [\"/{*rest}\"]\n  service = \"api\"\n}\n"
+        let _ = try std.sys.write_text(cfg_path, ucl_v1)
+
+        let rt = SharedRuntime.new(VaelwayRuntime.new())
+        rt.set_audit_log_path(.Some(audit_path.clone()))
+        let init_cfg = vaelway.config.load_ucl_config(ucl_v1) catch {
+            _ => {
+                assert false
+                rt.release()
+                let _ = try std.r#test.TempDir.close(move tmp)
+                return
+            }
+        }
+        let g1 = rt.apply_config("boot", move init_cfg, []) catch {
+            _ => {
+                assert false
+                rt.release()
+                let _ = try std.r#test.TempDir.close(move tmp)
+                return
+            }
+        }
+        assert g1 == 1u64
+
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+        let handle_slot = std.sync.Shared.new_mutex<Option<http.ServerHandle>>(Option<http.ServerHandle>.None)
+        let rt_state = rt.state.share()
+        let rt_tls = rt.tls_server.share()
+        let rt_ready = rt.ready.share()
+        let rt_shut = rt.shutting_down.share()
+        let rt_rr = rt.rr_counter.share()
+
+        scope {
+            let t_admin = fork {
+                run_admin_listener_bg(
+                    port_ch,
+                    handle_slot,
+                    rt_state,
+                    rt_tls,
+                    rt_ready,
+                    rt_shut,
+                    rt_rr,
+                    .Some(cfg_path.clone()),
+                )
+            }
+            let port = port_ch.recv() catch { std.sync.ChannelClosed { .. } => 0u16 }
+            assert port > 0u16
+            let base = "http://127.0.0.1:${port}"
+
+            // 1. GET /healthz -> 200; GET /readyz -> 503 before set_ready(true), 200 after
+            let hz = admin_test_req(.Get, "${base}/healthz", .None, .None) catch {
+                _ => {
+                    assert false
+                    shutdown_server_slot(handle_slot)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_admin)
+                    return
+                }
+            }
+            assert hz.status == 200u16
+
+            let rz_before = admin_test_req(.Get, "${base}/readyz", .None, .None) catch {
+                _ => {
+                    assert false
+                    shutdown_server_slot(handle_slot)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_admin)
+                    return
+                }
+            }
+            assert rz_before.status == 503u16
+
+            rt.set_ready(true)
+            let rz_after = admin_test_req(.Get, "${base}/readyz", .None, .None) catch {
+                _ => {
+                    assert false
+                    shutdown_server_slot(handle_slot)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_admin)
+                    return
+                }
+            }
+            assert rz_after.status == 200u16
+            let rz_body = if (try rz_after.text()) is .Ok(s) { s } else { "" }
+            assert rz_body.contains("\"ready\":true")
+
+            // 2. GET /metrics -> 200 Prometheus exposition text
+            let met = admin_test_req(.Get, "${base}/metrics", .None, .None) catch {
+                _ => {
+                    assert false
+                    shutdown_server_slot(handle_slot)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_admin)
+                    return
+                }
+            }
+            assert met.status == 200u16
+            let met_body = if (try met.text()) is .Ok(s) { s } else { "" }
+            assert met_body.contains("vaelway_active_generation")
+
+            // 3. Unauthenticated GET /api/v1/status -> 401; with Bearer token -> 200 with generation
+            let st_unauth = admin_test_req(.Get, "${base}/api/v1/status", .None, .None) catch {
+                _ => {
+                    assert false
+                    shutdown_server_slot(handle_slot)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_admin)
+                    return
+                }
+            }
+            assert st_unauth.status == 401u16
+
+            let st_ok = admin_test_req(.Get, "${base}/api/v1/status", .Some("secret-admin-tok"), .None) catch {
+                _ => {
+                    assert false
+                    shutdown_server_slot(handle_slot)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_admin)
+                    return
+                }
+            }
+            assert st_ok.status == 200u16
+            let st_body = if (try st_ok.text()) is .Ok(s) { s } else { "" }
+            assert st_body.contains("\"generation\":1")
+
+            // 4. POST /api/v1/config/reload bumps generation on valid file, returns 422 on invalid file
+            let _ = try std.sys.write_text(cfg_path, ucl_v1)
+            let rel_ok = admin_test_req(.Post, "${base}/api/v1/config/reload", .Some("secret-admin-tok"), .None) catch {
+                _ => {
+                    assert false
+                    shutdown_server_slot(handle_slot)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_admin)
+                    return
+                }
+            }
+            assert rel_ok.status == 200u16
+            let rel_body = if (try rel_ok.text()) is .Ok(s) { s } else { "" }
+            assert rel_body.contains("\"generation\":2")
+
+            let _ = try std.sys.write_text(cfg_path, "version = 99\n")
+            let rel_bad = admin_test_req(.Post, "${base}/api/v1/config/reload", .Some("secret-admin-tok"), .None) catch {
+                _ => {
+                    assert false
+                    shutdown_server_slot(handle_slot)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_admin)
+                    return
+                }
+            }
+            assert rel_bad.status == 422u16
+            assert rt.current_generation() == 2u64
+
+            // 5. PUT /api/v1/config with [REDACTED] preserves existing bearer token and bumps generation
+            let ucl_redacted = "version = 1\nadmin {\n  enabled = true\n  bind = \"127.0.0.1:9090\"\n  bearer_tokens = [\"[REDACTED]\"]\n}\ndashboard {\n  enabled = true\n  base_path = \"/ui\"\n}\nservices \"api\" {\n  slots \"blue\" {\n    weight = 100\n    upstreams = [\"127.0.0.1:8081\"]\n  }\n  slots \"green\" {\n    weight = 0\n    upstreams = [\"127.0.0.1:8082\"]\n  }\n}\nroutes \"api\" {\n  hosts = [\"api.local.test\"]\n  paths = [\"/{*rest}\"]\n  service = \"api\"\n}\n"
+            let put_ok = admin_test_req(.Put, "${base}/api/v1/config", .Some("secret-admin-tok"), .Some(ucl_redacted)) catch {
+                _ => {
+                    assert false
+                    shutdown_server_slot(handle_slot)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_admin)
+                    return
+                }
+            }
+            assert put_ok.status == 200u16
+            let put_body = if (try put_ok.text()) is .Ok(s) { s } else { "" }
+            assert put_body.contains("\"generation\":3")
+
+            // Verify preserved bearer token still authenticates!
+            let st_after_put = admin_test_req(.Get, "${base}/api/v1/status", .Some("secret-admin-tok"), .None) catch {
+                _ => {
+                    assert false
+                    shutdown_server_slot(handle_slot)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_admin)
+                    return
+                }
+            }
+            assert st_after_put.status == 200u16
+
+            // 6. Blue/green promote + rollback + GET /api/v1/revisions
+            let prom = admin_test_req(
+                .Post,
+                "${base}/api/v1/deployments/api/promote",
+                .Some("secret-admin-tok"),
+                .Some("{\"slot\":\"green\",\"reason\":\"release v2\"}"),
+            ) catch {
+                _ => {
+                    assert false
+                    shutdown_server_slot(handle_slot)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_admin)
+                    return
+                }
+            }
+            assert prom.status == 200u16
+            let prom_body = if (try prom.text()) is .Ok(s) { s } else { "" }
+            assert prom_body.contains("\"green\":100")
+
+            let rb = admin_test_req(
+                .Post,
+                "${base}/api/v1/deployments/api/rollback",
+                .Some("secret-admin-tok"),
+                .Some("{\"reason\":\"revert v2\"}"),
+            ) catch {
+                _ => {
+                    assert false
+                    shutdown_server_slot(handle_slot)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_admin)
+                    return
+                }
+            }
+            assert rb.status == 200u16
+            let rb_body = if (try rb.text()) is .Ok(s) { s } else { "" }
+            assert rb_body.contains("\"blue\":100")
+
+            let revs = admin_test_req(.Get, "${base}/api/v1/revisions", .Some("secret-admin-tok"), .None) catch {
+                _ => {
+                    assert false
+                    shutdown_server_slot(handle_slot)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_admin)
+                    return
+                }
+            }
+            assert revs.status == 200u16
+            let revs_body = if (try revs.text()) is .Ok(s) { s } else { "" }
+            assert revs_body.contains("\"action\":\"promote\"")
+            assert revs_body.contains("\"action\":\"rollback\"")
+
+            // 7. GET /api/v1/audit returns chain_valid: true and audit.jsonl persisted entries
+            let aud = admin_test_req(.Get, "${base}/api/v1/audit", .Some("secret-admin-tok"), .None) catch {
+                _ => {
+                    assert false
+                    shutdown_server_slot(handle_slot)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_admin)
+                    return
+                }
+            }
+            assert aud.status == 200u16
+            let aud_body = if (try aud.text()) is .Ok(s) { s } else { "" }
+            assert aud_body.contains("\"chain_valid\":true")
+            assert aud_body.contains("deploy.promote")
+
+            let persisted_opt: Option<str> = try std.sys.Fs.read_text(audit_path)
+            let persisted_audit = persisted_opt ?? ""
+            assert persisted_audit.contains("\"action\":\"config.reload\"")
+            assert persisted_audit.contains("\"action\":\"deploy.promote\"")
+            assert persisted_audit.contains("\"action\":\"deploy.rollback\"")
+
+            // 8. GET /ui/ returns 200 HTML with Content-Security-Policy header
+            let ui = admin_test_req(.Get, "${base}/ui/", .Some("secret-admin-tok"), .None) catch {
+                _ => {
+                    assert false
+                    shutdown_server_slot(handle_slot)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_admin)
+                    return
+                }
+            }
+            assert ui.status == 200u16
+            let ui_body = if (try ui.text()) is .Ok(s) { s } else { "" }
+            assert ui_body.contains("Vaelway Control Plane")
+            assert (ui.header("content-security-policy") ?? "").contains("default-src 'self'")
+            assert (ui.header("x-content-type-options") ?? "") == "nosniff"
+            assert (ui.header("x-frame-options") ?? "") == "DENY"
+
+            shutdown_server_slot(handle_slot)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_admin)
+        }
+
+        SharedRuntime {
+            state: move rt_state,
+            tls_server: move rt_tls,
+            ready: move rt_ready,
+            shutting_down: move rt_shut,
+            rr_counter: move rt_rr,
+        }.release()
+        rt.release()
+        std.sync.Channel.release<u16>(move port_ch)
+        std.sync.Shared.release_mutex_with<Option<http.ServerHandle>>(move handle_slot, |move opt: Option<http.ServerHandle>| {
+            if move opt is .Some(h) { h.release() }
+        })
+        let _ = try std.r#test.TempDir.close(move tmp)
+    }
+}

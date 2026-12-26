@@ -5,6 +5,7 @@ Package {
     test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "vaelway.core" }
+        Dep { name: "vaelway.config", caps: [.Env, .Fs, .Random] }
         Dep { name: "vaelway.deploy" }
         Dep { name: "vaelway.docker" }
         Dep { name: "vaelway.observability" }

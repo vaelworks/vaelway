@@ -1,0 +1,692 @@
+namespace vaelway.runtime
+
+/// Minimal JSON string field extractor for small Admin API request payloads
+/// (e.g. `{"slot":"green","reason":"v2"}`).
+priv fn extract_json_str_field(body: str, key: str) -> Option<str> {
+    let needle = "\"${key}\""
+    let kpos = body.find(needle) catch { std.NotFound { .. } => return .None }
+    let rest = body[(kpos + needle.len())..body.len()]
+    let colon = rest.find(":") catch { std.NotFound { .. } => return .None }
+    let after_colon = rest[(colon + 1u64)..rest.len()].trim()
+    if !after_colon.starts_with("\"") {
+        return .None
+    }
+    let inner = after_colon[1u64..after_colon.len()]
+    let out = std.bytes.Bytes.with_capacity(inner.len())
+    let i: u64 = 0u64
+    let escaped = false
+    while i < inner.len() {
+        let b = inner.byte(i)
+        if escaped {
+            out.push_byte(b)
+            escaped = false
+        } else if b == '\\' {
+            escaped = true
+        } else if b == '"' {
+            return match (try out.to_str()) {
+                .Ok(s) => .Some(s)
+                .Err(_) => .None
+            }
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Extracts a flat JSON object of integer slot weights (e.g. `{"weights":{"blue":50,"green":50}}`
+/// or `{"blue":50,"green":50}`) into a `Map<str, u8>`.
+priv fn extract_json_weights_map(body: str) -> Map<str, u8> {
+    let out: Map<str, u8> = Map.new()
+    let slice = if (try body.find("\"weights\"")) is .Ok(wp) {
+        let after = body[(wp + 9u64)..body.len()]
+        if (try after.find("{")) is .Ok(ob) {
+            let sub = after[(ob + 1u64)..after.len()]
+            if (try sub.find("}")) is .Ok(cb) {
+                sub[0u64..cb].clone()
+            } else {
+                sub.clone()
+            }
+        } else {
+            body.clone()
+        }
+    } else {
+        let trimmed = body.trim()
+        if trimmed.starts_with("{") && trimmed.ends_with("}") && trimmed.len() >= 2u64 {
+            trimmed[1u64..(trimmed.len() - 1u64)].clone()
+        } else {
+            trimmed
+        }
+    }
+
+    for part in slice.split(",") {
+        let p = part.trim()
+        if (try p.find(":")) is .Ok(col) {
+            let raw_k = p[0u64..col].trim()
+            let raw_v = p[(col + 1u64)..p.len()].trim()
+            if raw_k.starts_with("\"") && raw_k.ends_with("\"") && raw_k.len() >= 2u64 {
+                let k = raw_k[1u64..(raw_k.len() - 1u64)].clone()
+                let parsed_n: Option<u64> = try std.num.parse_u64(raw_v)
+                if parsed_n is .Some(n) {
+                    if n <= 100u64 {
+                        out.insert(move k, n.to_u8())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn admin_json_resp(status: u16, body: str) -> http.Response {
+    http.Response.bytes(status, std.bytes.of_str(body))
+        .with_content_type("application/json")
+}
+
+priv fn render_weights_json(w: Map<str, u8>) -> str {
+    let parts: Vec<str> = []
+    let keys = w.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if w.lookup(k) is .Some(val) {
+            let ek = vaelway.core.json_escape(k)
+            parts.push("\"${ek}\":${val}")
+        }
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn render_routes_json(snap: vaelway.core.RuntimeSnapshot) -> str {
+    let items: Vec<str> = []
+    let rkeys = snap.config.routes.keys_view()
+    for i in 0..rkeys.len() {
+        let name = rkeys[i]
+        if snap.config.routes.get_view(name) is .Some(rt) {
+            let en = vaelway.core.json_escape(name)
+            let es = vaelway.core.json_escape(rt.service)
+            items.push("{\"name\":\"${en}\",\"priority\":${rt.priority},\"service\":\"${es}\"}")
+        }
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+priv fn render_services_json(snap: vaelway.core.RuntimeSnapshot) -> str {
+    let items: Vec<str> = []
+    let skeys = snap.services.keys_view()
+    for i in 0..skeys.len() {
+        let name = skeys[i]
+        if snap.services.get_view(name) is .Some(svc) {
+            let en = vaelway.core.json_escape(name)
+            let wmap: Map<str, u8> = Map.new()
+            let slkeys = svc.slots.keys_view()
+            for j in 0..slkeys.len() {
+                let sl = slkeys[j]
+                if svc.slots.get_view(sl) is .Some(slot) {
+                    wmap.insert(sl.clone(), slot.weight)
+                }
+            }
+            items.push("{\"name\":\"${en}\",\"slots\":${render_weights_json(wmap)}}")
+        }
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+priv fn render_tcp_services_json(snap: vaelway.core.RuntimeSnapshot) -> str {
+    let items: Vec<str> = []
+    let tkeys = snap.tcp_services.keys_view()
+    for i in 0..tkeys.len() {
+        let name = tkeys[i]
+        if snap.tcp_services.get_view(name) is .Some(tcp) {
+            let en = vaelway.core.json_escape(name)
+            let el = vaelway.core.json_escape(tcp.listener)
+            items.push("{\"name\":\"${en}\",\"listener\":\"${el}\",\"require_tls\":${tcp.require_tls},\"upstreams\":${tcp.upstreams.len()}}")
+        }
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+priv fn render_deployments_json(deploy: vaelway.deploy.DeploymentManager) -> str {
+    let parts: Vec<str> = []
+    let keys = deploy.weights.keys_view()
+    for i in 0..keys.len() {
+        let svc = keys[i]
+        if deploy.weights.get_view(svc) is .Some(w) {
+            let es = vaelway.core.json_escape(svc)
+            let gen = deploy.generations.lookup(svc) ?? 0u64
+            parts.push("\"${es}\":{\"generation\":${gen},\"weights\":${render_weights_json(vaelway.deploy.clone_weight_map(w))}}")
+        }
+    }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn render_revisions_json(ledger: vaelway.deploy.RevisionLedger) -> str {
+    let items: Vec<str> = []
+    for e in ledger.entries {
+        let rid = vaelway.core.json_escape(e.revision_id)
+        let svc = vaelway.core.json_escape(e.service)
+        let act = vaelway.core.json_escape(e.action)
+        let rsn = vaelway.core.json_escape(e.reason)
+        items.push("{\"revision_id\":\"${rid}\",\"service\":\"${svc}\",\"action\":\"${act}\",\"generation\":${e.generation},\"reason\":\"${rsn}\",\"weights\":${render_weights_json(e.weights)}}")
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+priv fn render_certs_json(resolver: vaelway.tls.SniResolver) -> str {
+    let items: Vec<str> = []
+    let keys = resolver.certs.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if resolver.certs.get_view(k) is .Some(rec) {
+            let ed = vaelway.core.json_escape(rec.domain)
+            let ei = vaelway.core.json_escape(rec.issuer)
+            let na = match rec.not_after {
+                .Some(t) => "\"${vaelway.core.json_escape(t)}\""
+                .None => "null"
+            }
+            let is_ca = if (try vaelway.tls.inspect_pem_is_ca(rec.cert_pem)) is .Ok(v) { v } else { false }
+            let san_parts: Vec<str> = []
+            for s in rec.sans {
+                san_parts.push("\"${vaelway.core.json_escape(s)}\"")
+            }
+            items.push("{\"domain\":\"${ed}\",\"issuer\":\"${ei}\",\"not_after\":${na},\"is_ca\":${is_ca},\"sans\":[${std.text.join(san_parts, ",")}]}")
+        }
+    }
+    "[${std.text.join(items, ",")}]"
+}
+
+priv fn render_config_summary_json(cfg: vaelway.core.VaelwayConfig) -> str {
+    let sd = vaelway.core.json_escape(cfg.state_dir)
+    let ab = vaelway.core.json_escape(cfg.admin.bind)
+    let tok_parts: Vec<str> = []
+    for _ in cfg.admin.bearer_tokens {
+        tok_parts.push("\"[REDACTED]\"")
+    }
+    "{\"version\":${cfg.version},\"state_dir\":\"${sd}\",\"listeners\":${cfg.listeners.len()},\"services\":${cfg.services.len()},\"routes\":${cfg.routes.len()},\"tcp_services\":${cfg.tcp_services.len()},\"admin\":{\"enabled\":${cfg.admin.enabled},\"bind\":\"${ab}\",\"bearer_tokens\":[${std.text.join(tok_parts, ",")}]}}"
+}
+
+priv fn render_audit_json(chain: vaelway.observability.AuditChain) -> str {
+    let valid = chain.verify()
+    let count = chain.entries.len()
+    let start: u64 = if count > 50u64 { count - 50u64 } else { 0u64 }
+    let items: Vec<str> = []
+    let i = start
+    while i < count {
+        items.push(chain.entries[i].to_jsonl())
+        i += 1u64
+    }
+    "{\"chain_valid\":${valid},\"count\":${count},\"entries\":[${std.text.join(items, ",")}]}"
+}
+
+priv fn split_path_only(target: str) -> str {
+    if (try target.find("?")) is .Ok(idx) {
+        target[0u64..idx].clone()
+    } else {
+        target.clone()
+    }
+}
+
+/// Applies a blue/green deployment mutation (`stage`, `shift`, `promote`, `rollback`) on `rt`,
+/// recompiles the active snapshot with authoritative weights, and persists an audit entry.
+priv fn handle_deployment_action(
+    rt: SharedRuntime,
+    actor: str,
+    service: str,
+    action: str,
+    body_text: str,
+    now_secs: u64,
+) -> http.Response needs { std.sys.Fs } {
+    let res: Result<(str, str, u64), vaelway.core.VaelwayError> = rt.state.with_mutex(
+        |mut st: RuntimeState| -> Result<(str, str, u64), vaelway.core.VaelwayError> {
+            let rev_id = if action == "promote" {
+                let slot = extract_json_str_field(body_text, "slot") ?? ""
+                let reason = extract_json_str_field(body_text, "reason") ?? "admin promote"
+                if slot.is_empty() {
+                    return .Err(vaelway.core.VaelwayError.Deploy("missing 'slot' field"))
+                }
+                // Record baseline revision if this service has no prior ledger entry so rollback works
+                let has_rev = false
+                for e in st.runtime.deploy.ledger.entries {
+                    if e.service == service {
+                        has_rev = true
+                        break
+                    }
+                }
+                if !has_rev {
+                    if st.runtime.deploy.weights.get_view(service) is .Some(cur_w) {
+                        let cur_gen = st.runtime.deploy.generations.lookup(service) ?? 1u64
+                        let _ = st.runtime.deploy.ledger.record(
+                            service.clone(),
+                            "baseline",
+                            vaelway.deploy.clone_weight_map(cur_w),
+                            cur_gen,
+                            "initial weights",
+                        )
+                    }
+                }
+                match (try st.runtime.deploy.promote(service, slot, true, move reason)) {
+                    .Ok(id) => id
+                    .Err(err) => return .Err(err)
+                }
+            } else if action == "rollback" {
+                let reason = extract_json_str_field(body_text, "reason") ?? "admin rollback"
+                let rev_opt = extract_json_str_field(body_text, "revision_id")
+                match rev_opt {
+                    .Some(rid) => match (try st.runtime.deploy.rollback_to(service, rid, move reason)) {
+                        .Ok(id) => id
+                        .Err(err) => return .Err(err)
+                    }
+                    .None => match (try st.runtime.deploy.rollback(service, move reason)) {
+                        .Ok(id) => id
+                        .Err(err) => return .Err(err)
+                    }
+                }
+            } else if action == "shift" {
+                let reason = extract_json_str_field(body_text, "reason") ?? "admin shift"
+                let weights = extract_json_weights_map(body_text)
+                match (try st.runtime.deploy.shift(service, weights, move reason)) {
+                    .Ok(id) => id
+                    .Err(err) => return .Err(err)
+                }
+            } else if action == "stage" {
+                let slot = extract_json_str_field(body_text, "slot") ?? ""
+                if slot.is_empty() {
+                    return .Err(vaelway.core.VaelwayError.Deploy("missing 'slot' field"))
+                }
+                let discovered: Map<str, u8> = Map.new()
+                discovered.insert(slot.clone(), 0u8)
+                st.runtime.deploy.sync_service(service, discovered)
+                "staged-${slot}"
+            } else {
+                return .Err(vaelway.core.VaelwayError.NotFound("unknown deployment action '${action}'"))
+            }
+
+            // Recompile active generation with authoritative weights
+            let gen = if st.runtime.engine.active is .Some(ag) {
+                let cfg_copy = ag.snapshot.config.clone()
+                let next_g = st.runtime.next_generation
+                match (try st.runtime.engine.publish("deploy-${action}", next_g, move cfg_copy, st.runtime.deploy.weights)) {
+                    .Ok(pub_g) => {
+                        st.runtime.next_generation = pub_g + 1u64
+                        pub_g
+                    }
+                    .Err(err) => return .Err(err)
+                }
+            } else {
+                0u64
+            }
+
+            let w_json = if st.runtime.deploy.weights.get_view(service) is .Some(w) {
+                render_weights_json(vaelway.deploy.clone_weight_map(w))
+            } else {
+                "{}"
+            }
+            .Ok((rev_id, w_json, gen))
+        },
+    )
+
+    match res {
+        .Ok((rev_id, w_json, gen)) => {
+            let _ = try rt.append_audit_entry(
+                "${now_secs}",
+                actor.clone(),
+                "deploy.${action}",
+                "service/${service}",
+                "ok",
+            )
+            let er = vaelway.core.json_escape(rev_id)
+            admin_json_resp(200u16, "{\"ok\":true,\"revision_id\":\"${er}\",\"generation\":${gen},\"weights\":${w_json}}")
+        }
+        .Err(err) => {
+            let code: u16 = match err {
+                .NotFound(_) => 404u16
+                .HealthGate(_) => 409u16
+                _ => 422u16
+            }
+            let em = vaelway.core.json_escape(err.message())
+            admin_json_resp(code, "{\"error\":\"${em}\"}")
+        }
+    }
+}
+
+/// Captures the supported `VAELWAY_*` environment variables on startup (main thread) so
+/// hot-reload handlers inside worker tasks can apply env overrides without calling `std.sys.Env`.
+pub fn capture_vaelway_env() -> Map<str, str> needs { std.sys.Env } {
+    let out: Map<str, str> = Map.new()
+    let keys: [str; 6] = [
+        "VAELWAY_STATE_DIR",
+        "VAELWAY_ADMIN_BIND",
+        "VAELWAY_ADMIN_ENABLED",
+        "VAELWAY_LOG_LEVEL",
+        "VAELWAY_DOCKER_ENABLED",
+        "VAELWAY_DOCKER_ENDPOINT",
+    ]
+    for i in 0..6 {
+        let k = keys[i]
+        if std.sys.Env.var(k) is .Some(v) {
+            out.insert(k.clone(), v)
+        }
+    }
+    out
+}
+
+/// Dispatches a single Admin API HTTP request against `rt` and optional `config_path`.
+pub fn dispatch_admin_http(
+    rt: SharedRuntime,
+    config_path: Option<str>,
+    env_overrides: Map<str, str>,
+    method: str,
+    target: str,
+    headers: Map<str, str>,
+    body: Vec<u8>,
+    peer_ip_str: str,
+) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+    let path = split_path_only(target)
+    let now_secs = std.sys.Clock.now() / 1_000_000_000u64
+
+    // Snapshot admin/dashboard config + metrics path under brief lock
+    let (admin_cfg, dash_cfg, active_gen): (vaelway.core.AdminConfig, vaelway.core.DashboardConfig, u64) = rt.state.with_mutex(
+        |mut st: RuntimeState| -> (vaelway.core.AdminConfig, vaelway.core.DashboardConfig, u64) {
+            if st.runtime.engine.active is .Some(ag) {
+                (ag.snapshot.config.admin.clone(), ag.snapshot.config.dashboard.clone(), ag.snapshot.generation)
+            } else {
+                (vaelway.core.AdminConfig {}, vaelway.core.DashboardConfig {}, 0u64)
+            }
+        },
+    )
+
+    // 1. Public unauthenticated endpoints
+    if method == "GET" && path == "/healthz" {
+        return admin_json_resp(200u16, "{\"status\":\"ok\"}")
+    }
+    if method == "GET" && path == "/readyz" {
+        if rt.is_ready() {
+            return admin_json_resp(200u16, "{\"ready\":true,\"generation\":${active_gen}}")
+        }
+        return admin_json_resp(503u16, "{\"ready\":false}")
+    }
+    if method == "GET" && path == admin_cfg.metrics_path {
+        let prom = rt.state.with_mutex(|mut st: RuntimeState| -> str {
+            st.runtime.metrics.render_prometheus()
+        })
+        return http.Response.bytes(200u16, std.bytes.of_str(prom))
+            .with_content_type("text/plain; version=0.0.4")
+    }
+
+    // 2. Authenticate control-plane request
+    let peer_ip = vaelway.core.parse_ip_addr(peer_ip_str) catch {
+        vaelway.core.IpParseError { .. } => vaelway.core.IpAddr.V4(vaelway.core.Ipv4Addr { bits: 0x7f00_0001u32 })
+    }
+    let .Some(actor) = vaelway.admin.authenticate_admin_request(admin_cfg, peer_ip, headers, now_secs) else {
+        return admin_json_resp(401u16, "{\"error\":\"unauthorized\"}")
+    }
+
+    // 3. Dashboard UI (when enabled)
+    let ui_base = if dash_cfg.base_path.trim().is_empty() { "/ui" } else { dash_cfg.base_path.trim() }
+    let ui_slash = if ui_base.ends_with("/") { ui_base.clone() } else { "${ui_base}/" }
+    if dash_cfg.enabled && method == "GET" && (path == ui_base || path == ui_slash) {
+        let html = vaelway.admin.dashboard_html(ui_base)
+        return http.Response.bytes(200u16, std.bytes.of_str(html))
+            .with_content_type("text/html; charset=utf-8")
+            .with_header("content-security-policy", vaelway.admin.DASHBOARD_CSP)
+            .with_header("x-content-type-options", "nosniff")
+            .with_header("x-frame-options", "DENY")
+    }
+
+    // 4. Control-plane API endpoints
+    if method == "GET" && path == "/api/v1/status" {
+        let body_json = rt.state.with_mutex(|mut st: RuntimeState| -> str {
+            let gen = st.runtime.engine.current_generation()
+            let (l_cnt, s_cnt, r_cnt, t_cnt) = if st.runtime.engine.active is .Some(ag) {
+                (
+                    ag.snapshot.listeners.len(),
+                    ag.snapshot.services.len(),
+                    ag.snapshot.config.routes.len(),
+                    ag.snapshot.tcp_services.len(),
+                )
+            } else {
+                (0u64, 0u64, 0u64, 0u64)
+            }
+            let a_cnt = st.runtime.audit.entries.len()
+            let valid = st.runtime.audit.verify()
+            "{\"version\":\"0.0.0-alpha.1\",\"generation\":${gen},\"listeners\":${l_cnt},\"services\":${s_cnt},\"routes\":${r_cnt},\"tcp_services\":${t_cnt},\"audit_entries\":${a_cnt},\"chain_valid\":${valid}}"
+        })
+        return admin_json_resp(200u16, body_json)
+    }
+
+    if method == "GET" && path == "/api/v1/openapi.json" {
+        return admin_json_resp(200u16, vaelway.admin.openapi_spec())
+    }
+
+    if method == "GET" && path == "/api/v1/config" {
+        let body_json = rt.state.with_mutex(|mut st: RuntimeState| -> str {
+            if st.runtime.engine.active is .Some(ag) {
+                render_config_summary_json(ag.snapshot.config)
+            } else {
+                render_config_summary_json(vaelway.core.VaelwayConfig.default())
+            }
+        })
+        return admin_json_resp(200u16, body_json)
+    }
+
+    if method == "PUT" && path == "/api/v1/config" {
+        let .Ok(ucl_text) = (try std.text.from_utf8(body)) else {
+            return admin_json_resp(400u16, "{\"error\":\"invalid UTF-8 body\"}")
+        }
+        let parsed_res = try vaelway.config.load_ucl_config(ucl_text)
+        let .Ok(new_cfg) = move parsed_res else {
+            return admin_json_resp(400u16, "{\"error\":\"invalid UCL syntax\"}")
+        }
+        // Preserve [REDACTED] secrets from previous config and grab latest Docker patch
+        let (prev_opt, docker_opt): (Option<vaelway.core.VaelwayConfig>, Option<vaelway.core.ConfigPatch>) = rt.state.with_mutex(
+            |mut st: RuntimeState| -> (Option<vaelway.core.VaelwayConfig>, Option<vaelway.core.ConfigPatch>) {
+                let p: Option<vaelway.core.VaelwayConfig> = if st.runtime.engine.active is .Some(ag) {
+                    .Some(ag.snapshot.config.clone())
+                } else {
+                    .None
+                }
+                let d: Option<vaelway.core.ConfigPatch> = match st.docker_patch {
+                    .Some(dp) => .Some(dp.clone())
+                    .None => .None
+                }
+                (p, d)
+            },
+        )
+        if prev_opt is .Some(prev_cfg) {
+            new_cfg.preserve_redacted_secrets_from(prev_cfg)
+        }
+        let patches: Vec<vaelway.core.ConfigPatch> = []
+        if docker_opt is .Some(dp) {
+            patches.push(move dp)
+        }
+        match (try rt.apply_config("admin-put", move new_cfg, move patches)) {
+            .Ok(gen) => {
+                let _ = try rt.append_audit_entry("${now_secs}", actor.clone(), "config.put", "generation/${gen}", "ok")
+                return admin_json_resp(200u16, "{\"ok\":true,\"generation\":${gen}}")
+            }
+            .Err(err) => {
+                let em = vaelway.core.json_escape(err.message())
+                return admin_json_resp(422u16, "{\"error\":\"${em}\"}")
+            }
+        }
+    }
+
+    if method == "POST" && path == "/api/v1/config/reload" {
+        let .Some(cpath) = config_path else {
+            return admin_json_resp(422u16, "{\"error\":\"no config_path configured for reload\"}")
+        }
+        let raw_opt: Option<str> = try std.sys.Fs.read_text(cpath)
+        let .Some(raw_ucl) = move raw_opt else {
+            return admin_json_resp(422u16, "{\"error\":\"failed to read config file\"}")
+        }
+        let parsed_res = try vaelway.config.load_ucl_config(raw_ucl)
+        let .Ok(reloaded_cfg) = move parsed_res else {
+            return admin_json_resp(422u16, "{\"error\":\"invalid UCL in config file\"}")
+        }
+        vaelway.config.apply_vaelway_env_overrides(mut reloaded_cfg, { key =>
+            env_overrides.lookup(key)
+        })
+        let docker_opt: Option<vaelway.core.ConfigPatch> = rt.state.with_mutex(
+            |mut st: RuntimeState| -> Option<vaelway.core.ConfigPatch> {
+                match st.docker_patch {
+                    .Some(dp) => .Some(dp.clone())
+                    .None => .None
+                }
+            },
+        )
+        let patches: Vec<vaelway.core.ConfigPatch> = []
+        if docker_opt is .Some(dp) {
+            patches.push(move dp)
+        }
+        match (try rt.apply_config("admin-reload", move reloaded_cfg, move patches)) {
+            .Ok(gen) => {
+                let _ = try rt.append_audit_entry("${now_secs}", actor.clone(), "config.reload", "generation/${gen}", "ok")
+                return admin_json_resp(200u16, "{\"ok\":true,\"generation\":${gen}}")
+            }
+            .Err(err) => {
+                let em = vaelway.core.json_escape(err.message())
+                return admin_json_resp(422u16, "{\"error\":\"${em}\"}")
+            }
+        }
+    }
+
+    if method == "GET" && path == "/api/v1/routes" {
+        let body_json = rt.state.with_mutex(|mut st: RuntimeState| -> str {
+            if st.runtime.engine.active is .Some(ag) { render_routes_json(ag.snapshot) } else { "[]" }
+        })
+        return admin_json_resp(200u16, body_json)
+    }
+
+    if method == "GET" && path == "/api/v1/services" {
+        let body_json = rt.state.with_mutex(|mut st: RuntimeState| -> str {
+            if st.runtime.engine.active is .Some(ag) { render_services_json(ag.snapshot) } else { "[]" }
+        })
+        return admin_json_resp(200u16, body_json)
+    }
+
+    if method == "GET" && path == "/api/v1/tcp-services" {
+        let body_json = rt.state.with_mutex(|mut st: RuntimeState| -> str {
+            if st.runtime.engine.active is .Some(ag) { render_tcp_services_json(ag.snapshot) } else { "[]" }
+        })
+        return admin_json_resp(200u16, body_json)
+    }
+
+    if method == "GET" && path == "/api/v1/deployments" {
+        let body_json = rt.state.with_mutex(|mut st: RuntimeState| -> str {
+            render_deployments_json(st.runtime.deploy)
+        })
+        return admin_json_resp(200u16, body_json)
+    }
+
+    if method == "POST" && path.starts_with("/api/v1/deployments/") {
+        let rest = path[20u64..path.len()]
+        if (try rest.find("/")) is .Ok(slash) {
+            let service = rest[0u64..slash].clone()
+            let action = rest[(slash + 1u64)..rest.len()].clone()
+            let body_text = if (try std.text.from_utf8(body)) is .Ok(s) { s } else { "" }
+            return handle_deployment_action(rt, actor, service, action, body_text, now_secs)
+        }
+    }
+
+    if method == "GET" && path == "/api/v1/revisions" {
+        let body_json = rt.state.with_mutex(|mut st: RuntimeState| -> str {
+            render_revisions_json(st.runtime.deploy.ledger)
+        })
+        return admin_json_resp(200u16, body_json)
+    }
+
+    if method == "GET" && path == "/api/v1/certs" {
+        let body_json = rt.state.with_mutex(|mut st: RuntimeState| -> str {
+            render_certs_json(st.runtime.tls)
+        })
+        return admin_json_resp(200u16, body_json)
+    }
+
+    if method == "GET" && path == "/api/v1/audit" {
+        let body_json = rt.state.with_mutex(|mut st: RuntimeState| -> str {
+            render_audit_json(st.runtime.audit)
+        })
+        return admin_json_resp(200u16, body_json)
+    }
+
+    admin_json_resp(404u16, "{\"error\":\"not_found\"}")
+}
+
+/// `http.Exchange` layer backing Vaelway's live Admin API (`:9090`) `BoundServer`.
+pub layer VaelwayAdminExchange(
+    rt: SharedRuntime,
+    config_path: Option<str>,
+    env_overrides: Map<str, str>,
+): http.Exchange needs { std.sys.Fs, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let methods: [http.Method; 6] = [
+            http.Method.Get,
+            http.Method.Post,
+            http.Method.Put,
+            http.Method.Patch,
+            http.Method.Delete,
+            http.Method.Options,
+        ]
+        for i in 0..6 {
+            let m = methods[i]
+            b.add(m, "/", (i * 2 + 1).to_u32())?
+            b.add(m, "/*rest", (i * 2 + 2).to_u32())?
+        }
+    }
+
+    fn handle(
+        _meta: http.RequestMeta,
+        mut req: http.Request,
+        _body: http.CompletedBody,
+    ) -> http.Outcome {
+        let wire = req.wire()
+        let taken = std.mem.replace(mut req, http.Request.from_wire(wire, std.bytes.Bytes.new()))
+        let rx = taken.into_rx()
+        let live_req = live_request_from_wire(wire, rx.view_of(), "127.0.0.1", false)
+        let resp = dispatch_admin_http(
+            rt,
+            config_path,
+            env_overrides,
+            live_req.method,
+            live_req.target,
+            live_req.headers,
+            live_req.body,
+            live_req.peer_ip,
+        )
+        http.Outcome.Reply(move resp)
+    }
+}
+
+/// Binds the live Admin API HTTP server on `bind_str` (supports IPv4/IPv6 and port `0`).
+pub fn bind_admin_listener(
+    bind_str: str,
+    drain_ms: u64,
+) -> (http.BoundServer, http.ServerHandle) needs { std.sys.Net } fails { vaelway.core.VaelwayError } {
+    bind_http_listener(bind_str, drain_ms)?
+}
+
+/// Runs a bound Admin API HTTP server until its `ServerHandle.shutdown()` is triggered.
+pub fn run_admin_listener(
+    move srv: http.BoundServer,
+    rt: SharedRuntime,
+    config_path: Option<str>,
+    env_overrides: Map<str, str>,
+) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.WorkerLane,
+    http.PipeLane,
+} fails { vaelway.core.VaelwayError } {
+    provide {
+        VaelwayAdminExchange(rt, config_path, env_overrides),
+        http.Ticker.None,
+        http.SseHub.None,
+    } {
+        srv.run() catch {
+            std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("Admin listener I/O error")
+            _ => fail vaelway.core.VaelwayError.Internal("Admin exchange route conflict")
+        }
+    }
+}
