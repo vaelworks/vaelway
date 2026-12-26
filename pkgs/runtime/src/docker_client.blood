@@ -1,0 +1,297 @@
+namespace vaelway.runtime
+
+/// Parses Docker Engine `/containers/json` response bytes into `DiscoveredContainer` records,
+/// honoring `vaelway.network` multi-network selection via `select_container_network_ip`.
+pub fn parse_docker_containers_json(
+    body: [u8],
+    label_prefix: str,
+) -> Vec<vaelway.docker.DiscoveredContainer> fails { vaelway.core.VaelwayError } {
+    let out: Vec<vaelway.docker.DiscoveredContainer> = []
+    let cur = std.json.Cursor.new(body)
+    loop {
+        let elem_opt = cur.next_elem() catch {
+            std.json.Bad { .. } => fail vaelway.core.VaelwayError.Config("invalid Docker /containers/json array")
+        }
+        let .Some(item) = elem_opt else {
+            break
+        }
+
+        // Container name: first entry in Names[] stripped of leading '/', fallback to Id prefix
+        let cname = ""
+        if (try item.get_field("Names")) is .Ok(.Some(names_c)) {
+            let nc = names_c
+            if (try nc.next_elem()) is .Ok(.Some(first_name)) {
+                if (try first_name.as_str()) is .Ok(raw_n) {
+                    cname = if raw_n.starts_with("/") { raw_n[1u64..raw_n.len()].clone() } else { raw_n }
+                }
+            }
+        }
+        if cname.is_empty() {
+            if (try item.opt_str("Id")) is .Ok(.Some(cid)) {
+                cname = if cid.len() > 12u64 { cid[0u64..12u64].clone() } else { cid }
+            }
+        }
+
+        // Labels object -> Map<str, str>
+        let labels: Map<str, str> = Map.new()
+        if (try item.get_field("Labels")) is .Ok(.Some(lbl_c)) {
+            let lc = lbl_c
+            loop {
+                let .Ok(.Some(f)) = (try lc.next_field()) else { break }
+                if (try f.key_str()) is .Ok(k) {
+                    if (try f.value.as_str()) is .Ok(v) {
+                        labels.insert(move k, move v)
+                    }
+                }
+            }
+        }
+
+        // NetworkSettings.Networks.<net>.IPAddress -> Map<str, str>
+        let networks: Map<str, str> = Map.new()
+        if (try item.get_field("NetworkSettings")) is .Ok(.Some(ns_c)) {
+            if (try ns_c.get_field("Networks")) is .Ok(.Some(nets_c)) {
+                let ncur = nets_c
+                loop {
+                    let .Ok(.Some(nf)) = (try ncur.next_field()) else { break }
+                    if (try nf.key_str()) is .Ok(net_name) {
+                        if (try nf.value.opt_str("IPAddress")) is .Ok(.Some(ip)) {
+                            if !ip.trim().is_empty() {
+                                networks.insert(move net_name, ip.trim())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if vaelway.docker.select_container_network_ip(label_prefix, labels, networks) is .Some(ip) {
+            out.push(vaelway.docker.DiscoveredContainer {
+                name: cname,
+                ip,
+                labels,
+            })
+        }
+    }
+    out
+}
+
+priv fn trim_trailing_slash(s: str) -> str {
+    let t = s.trim()
+    if t.ends_with("/") && t.len() > 1u64 {
+        t[0u64..(t.len() - 1u64)].clone()
+    } else {
+        t
+    }
+}
+
+/// Fetches running containers from a Docker HTTP API endpoint (e.g. `http://socket-proxy:2375`).
+pub fn fetch_docker_containers(
+    endpoint: str,
+    label_prefix: str,
+    _exposed_by_default: bool,
+) -> Vec<vaelway.docker.DiscoveredContainer> needs { http.Client } fails { vaelway.core.VaelwayError } {
+    let base = trim_trailing_slash(endpoint)
+    let url = "${base}/containers/json?filters=%7B%22status%22%3A%5B%22running%22%5D%7D"
+    let resp = http.Client.get(url) catch {
+        _ => fail vaelway.core.VaelwayError.Io("failed to query Docker endpoint '${base}'")
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail vaelway.core.VaelwayError.Io("Docker endpoint returned HTTP ${resp.status}")
+    }
+    parse_docker_containers_json(resp.body.view_of(), label_prefix)?
+}
+
+/// Fetches running containers from Docker, builds a priority-200 `ConfigPatch`, preserves
+/// last endpoints of any active managed slot removed by discovery, stores the patch on
+/// `SharedRuntime`, and atomically reconciles config (preserving authoritative weights).
+pub fn sync_docker_once(
+    rt: SharedRuntime,
+    cfg: vaelway.core.DockerProviderConfig,
+) -> u64 needs { http.Client } fails { vaelway.core.VaelwayError } {
+    let containers = fetch_docker_containers(cfg.endpoint, cfg.label_prefix, cfg.exposed_by_default)?
+    let patch = vaelway.docker.reconcile_containers(cfg.label_prefix, cfg.exposed_by_default, containers)
+
+    let res: Result<u64, vaelway.core.VaelwayError> = rt.state.with_mutex(
+        |mut st: RuntimeState| -> Result<u64, vaelway.core.VaelwayError> {
+            let base = match st.base_config {
+                .Some(b) => b.clone()
+                .None => if st.runtime.engine.active is .Some(ag) {
+                    ag.snapshot.config.clone()
+                } else {
+                    vaelway.core.VaelwayConfig.default()
+                }
+            }
+
+            // Active-slot endpoint retention invariant:
+            // If an active managed slot (weight > 0) disappeared from Docker discovery
+            // (and is not in base_config), retain its last known endpoints from active snapshot.
+            if st.runtime.engine.active is .Some(ag) {
+                let mkeys = st.runtime.deploy.weights.keys_view()
+                for i in 0..mkeys.len() {
+                    let sname = mkeys[i]
+                    if st.runtime.deploy.weights.get_view(sname) is .Some(wmap) {
+                        if ag.snapshot.services.get_view(sname) is .Some(prev_svc) {
+                            let sl_keys = wmap.keys_view()
+                            for j in 0..sl_keys.len() {
+                                let sl = sl_keys[j]
+                                let w = wmap.lookup(sl) ?? 0u8
+                                if w == 0u8 {
+                                    continue
+                                }
+                                let in_patch = if patch.services.get_view(sname) is .Some(psvc) {
+                                    psvc.slots.contains(sl)
+                                } else {
+                                    false
+                                }
+                                let in_base = if base.services.get_view(sname) is .Some(bsvc) {
+                                    bsvc.slots.contains(sl)
+                                } else {
+                                    false
+                                }
+                                if !in_patch && !in_base {
+                                    if prev_svc.slots.get_view(sl) is .Some(old_slot) && !old_slot.upstreams.is_empty() {
+                                        let kept_ups: Vec<vaelway.core.UpstreamConfig> = []
+                                        for u in old_slot.upstreams {
+                                            kept_ups.push(vaelway.core.UpstreamConfig {
+                                                address: u.address.clone(),
+                                                weight: u.weight,
+                                            })
+                                        }
+                                        let kept_slot = vaelway.core.SlotConfig {
+                                            weight: w,
+                                            upstreams: kept_ups,
+                                        }
+                                        if patch.services.remove(sname) is .Some(psvc) {
+                                            // Align existing discovered slot weights to DeploymentManager's
+                                            // authoritative weights so pre-compile validation sees sum == 100.
+                                            let p_keys: Vec<str> = []
+                                            let p_view = psvc.slots.keys_view()
+                                            for k in 0..p_view.len() {
+                                                p_keys.push(p_view[k].clone())
+                                            }
+                                            for k in 0..p_keys.len() {
+                                                let pk = p_keys[k]
+                                                if psvc.slots.remove(pk) is .Some(existing_slot) {
+                                                    existing_slot.weight = wmap.lookup(pk) ?? 0u8
+                                                    psvc.slots.insert(pk.clone(), move existing_slot)
+                                                }
+                                            }
+                                            psvc.slots.insert(sl.clone(), move kept_slot)
+                                            patch.services.insert(sname.clone(), move psvc)
+                                        } else {
+                                            let s_map: Map<str, vaelway.core.SlotConfig> = Map.new()
+                                            s_map.insert(sl.clone(), move kept_slot)
+                                            patch.services.insert(sname.clone(), vaelway.core.ServiceConfig { slots: s_map })
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            st.docker_patch = .Some(patch.clone())
+            try st.runtime.apply_config("docker-sync", move base, [move patch])
+        },
+    )
+    match res {
+        .Ok(gen) => gen
+        .Err(err) => fail err
+    }
+}
+
+priv fn is_docker_resync_event(chunk_text: str) -> bool {
+    chunk_text.contains("\"start\"")
+        || chunk_text.contains("\"die\"")
+        || chunk_text.contains("\"stop\"")
+        || chunk_text.contains("\"destroy\"")
+        || chunk_text.contains("\"rename\"")
+}
+
+/// Runs the live Docker discovery loop: performs an initial `sync_docker_once`, streams
+/// `/events` via `http.HttpStream`, resyncs on container lifecycle events and every
+/// `cfg.poll_fallback_interval`, and exits promptly on `stop` or `rt.is_shutting_down()`.
+pub fn run_docker_discovery_loop(
+    rt: SharedRuntime,
+    cfg: vaelway.core.DockerProviderConfig,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+} {
+    let client_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    let poll_ms: u64 = if cfg.poll_fallback_interval.as_millis() == 0u64 {
+        30_000u64
+    } else {
+        cfg.poll_fallback_interval.as_millis()
+    }
+    let base = trim_trailing_slash(cfg.endpoint)
+    let events_url = "${base}/events?filters=%7B%22type%22%3A%5B%22container%22%5D%7D"
+    let stream_cfg = http.StreamConfig {
+        allow_http: true,
+        allow_private_ips: true,
+        max_body_bytes: Option<u64>.None,
+    }
+
+    provide {
+        http.DnsLookup,
+        http.ClientFetch(client_cfg),
+        http.TlsNone,
+    } {
+        let _ = try sync_docker_once(rt, cfg)
+        let backoff_ms: u64 = 500u64
+
+        loop {
+            let should_stop = rt.is_shutting_down()
+                || stop.with(|a: std.sync.Atomic<bool>| -> bool { a.load(std.sync.Ordering.Acquire) })
+            if should_stop {
+                break
+            }
+
+            let req = http.ClientRequest.get(events_url)
+            req.timeout = http.ClientTimeout {
+                connect_ms: 5_000u64,
+                headers_ms: 5_000u64,
+                idle_ms: if poll_ms < 2_000u64 { poll_ms } else { 2_000u64 },
+                total_ms: poll_ms,
+            }
+            let stream_res = try http.HttpStream.open(req, stream_cfg)
+            match move stream_res {
+                .Ok(stream) => {
+                    backoff_ms = 500u64
+                    let s = move stream
+                    loop {
+                        let done = rt.is_shutting_down()
+                            || stop.with(|a: std.sync.Atomic<bool>| -> bool { a.load(std.sync.Ordering.Acquire) })
+                        if done {
+                            break
+                        }
+                        let chunk_res = try s.next_chunk()
+                        match move chunk_res {
+                            .Ok(.Some(bytes)) => {
+                                if (try std.text.from_utf8(bytes)) is .Ok(text) {
+                                    if is_docker_resync_event(text) {
+                                        let _ = try sync_docker_once(rt, cfg)
+                                    }
+                                }
+                            }
+                            .Ok(.None) | .Err(_) => break
+                        }
+                    }
+                    s.close()
+                    let _ = try sync_docker_once(rt, cfg)
+                }
+                .Err(_) => {
+                    wait_briefly(backoff_ms * 1_000_000u64)
+                    backoff_ms = if backoff_ms < 10_000u64 { backoff_ms * 2u64 } else { 10_000u64 }
+                    let _ = try sync_docker_once(rt, cfg)
+                }
+            }
+        }
+    }
+}

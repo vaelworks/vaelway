@@ -1,0 +1,518 @@
+namespace vaelway.tls
+
+priv struct MockAcmeState {
+    base_url: str = ""
+    force_invalid: bool = false
+    txt_created: u32 = 0u32
+    txt_deleted: u32 = 0u32
+    last_txt_fqdn: str = ""
+    last_txt_content: str = ""
+    issued_cert_pem: str = ""
+    ca_cert_pem: str = ""
+    ca_key_pem: str = ""
+    nonce_seq: u32 = 1u32
+}
+
+priv fn base64url_decode_bytes(s: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(s)
+    let out: Vec<u8> = []
+    let buf: u32 = 0u32
+    let bits: u32 = 0u32
+    for i in 0..raw.len() {
+        let b = raw[i]
+        let v: u32 = if b >= 65u8 && b <= 90u8 {
+            (b - 65u8).to_u32()
+        } else if b >= 97u8 && b <= 122u8 {
+            (b - 97u8 + 26u8).to_u32()
+        } else if b >= 48u8 && b <= 57u8 {
+            (b - 48u8 + 52u8).to_u32()
+        } else if b == 45u8 {
+            62u32
+        } else if b == 95u8 {
+            63u32
+        } else {
+            continue
+        }
+        buf = (buf << 6u32) | v
+        bits += 6u32
+        if bits >= 8u32 {
+            bits -= 8u32
+            out.push(((buf >> bits) & 0xffu32).to_u8())
+        }
+    }
+    out
+}
+
+priv fn sign_csr_with_mock_ca(
+    ca_cert_pem: str,
+    ca_key_pem: str,
+    csr_der: [u8],
+) -> str needs { std.sys.Random } fails { vaelway.core.VaelwayError } {
+    let csr = neotales.x509.CertificateRequest.from_der(csr_der) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("mock ACME failed to parse CSR DER")
+    }
+    let pk = csr.public_key() catch {
+        _ => fail vaelway.core.VaelwayError.Tls("mock ACME failed to extract CSR public key")
+    }
+    let subj = if (try csr.subject()) is .Ok(s) {
+        s
+    } else {
+        neotales.x509.DistinguishedName.new().common_name("app.example.test")
+    }
+    let sans = csr.sans()
+    let ca_cert = neotales.x509.Certificate.from_pem(ca_cert_pem) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("mock ACME invalid CA cert")
+    }
+    let ca_key = neotales.x509.PrivateKey.from_pkcs8_pem(ca_key_pem) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("mock ACME invalid CA key")
+    }
+    let issuer = neotales.x509.Issuer.new(move ca_cert, move ca_key) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("mock ACME failed to construct issuer")
+    }
+    let nb = neotales.x509.UtcTime.new(2025, 1, 1, 0, 0, 0) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("bad nb")
+    }
+    let na = neotales.x509.UtcTime.new(2030, 1, 1, 0, 0, 0) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("bad na")
+    }
+    let val = neotales.x509.Validity.new(nb, na) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("bad validity")
+    }
+    let builder = neotales.x509.CertificateBuilder.tls_server(subj, sans, val)
+    let cert = issuer.issue(builder, pk) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("mock ACME failed to sign leaf cert")
+    }
+    cert.to_pem()
+}
+
+priv fn acme_json_reply(status: u16, body: str, nonce: Option<str> = .None, loc: Option<str> = .None) -> http.Outcome {
+    let resp = http.Response.bytes(status, std.bytes.of_str(body))
+        .with_content_type("application/json")
+    if nonce is .Some(n) {
+        resp = resp.with_header("Replay-Nonce", n)
+    }
+    if loc is .Some(l) {
+        resp = resp.with_header("Location", l)
+    }
+    http.Outcome.Reply(move resp)
+}
+
+priv layer MockAcmeCfExchange(
+    state: std.sync.Shared<std.sync.Mutex<MockAcmeState>>,
+): http.Exchange needs { std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let methods: [http.Method; 4] = [
+            http.Method.Get,
+            http.Method.Head,
+            http.Method.Post,
+            http.Method.Delete,
+        ]
+        for i in 0..4 {
+            let m = methods[i]
+            b.add(m, "/", (i * 2 + 1).to_u32())?
+            b.add(m, "/*rest", (i * 2 + 2).to_u32())?
+        }
+    }
+
+    fn handle(
+        _meta: http.RequestMeta,
+        mut req: http.Request,
+        _body: http.CompletedBody,
+    ) -> http.Outcome {
+        let wire = req.wire()
+        let taken = std.mem.replace(mut req, http.Request.from_wire(wire, std.bytes.Bytes.new()))
+        let rx = taken.into_rx()
+        let rx_view = rx.view_of()
+        let method = wire.head.method
+        let t_off = wire.head.target.off.to_u64()
+        let t_end = t_off + wire.head.target.len.to_u64()
+        let target_slice: Vec<u8> = []
+        if t_off < t_end && t_end <= rx_view.len() {
+            for i in t_off..t_end {
+                target_slice.push(rx_view[i])
+            }
+        }
+        let target = if (try std.text.from_utf8(target_slice)) is .Ok(t) { t } else { "/" }
+        let body_start = wire.body.off.to_u64()
+        let body_end = if body_start + wire.body.len.to_u64() <= rx_view.len() {
+            body_start + wire.body.len.to_u64()
+        } else {
+            rx_view.len()
+        }
+        let body_bytes: Vec<u8> = []
+        if body_start < body_end {
+            for i in body_start..body_end {
+                body_bytes.push(rx_view[i])
+            }
+        }
+
+        let base = state.with_mutex(|mut st: MockAcmeState| -> str { st.base_url.clone() })
+        let next_nonce = state.with_mutex(|mut st: MockAcmeState| -> str {
+            let n = st.nonce_seq
+            st.nonce_seq += 1u32
+            "nonce-${n}"
+        })
+
+        // Mock Cloudflare DNS API
+        if target.starts_with("/cf/zones?") {
+            return acme_json_reply(
+                200u16,
+                "{\"success\":true,\"result\":[{\"id\":\"zone-123\",\"name\":\"example.test\"}]}",
+            )
+        }
+        if target == "/cf/zones/zone-123/dns_records" && method == http.Method.Post {
+            let cur = std.json.Cursor.new(body_bytes.view_of())
+            let fqdn = match (try cur.opt_str("name")) {
+                .Ok(.Some(s)) => s
+                _ => ""
+            }
+            let cur2 = std.json.Cursor.new(body_bytes.view_of())
+            let content = match (try cur2.opt_str("content")) {
+                .Ok(.Some(s)) => s
+                _ => ""
+            }
+            state.with_mutex(|mut st: MockAcmeState| {
+                st.txt_created += 1u32
+                st.last_txt_fqdn = fqdn.clone()
+                st.last_txt_content = content.clone()
+            })
+            return acme_json_reply(
+                200u16,
+                "{\"success\":true,\"result\":{\"id\":\"rec-999\"}}",
+            )
+        }
+        if target == "/cf/zones/zone-123/dns_records/rec-999" && method == http.Method.Delete {
+            state.with_mutex(|mut st: MockAcmeState| {
+                st.txt_deleted += 1u32
+            })
+            return acme_json_reply(200u16, "{\"success\":true,\"result\":{\"id\":\"rec-999\"}}")
+        }
+
+        // Mock ACME RFC 8555 server
+        if target == "/acme/directory" {
+            return acme_json_reply(
+                200u16,
+                "{\"newNonce\":\"${base}/acme/new-nonce\",\"newAccount\":\"${base}/acme/new-acct\",\"newOrder\":\"${base}/acme/new-order\"}",
+            )
+        }
+        if target == "/acme/new-nonce" {
+            let resp = http.Response.bytes(200u16, [])
+                .with_header("Replay-Nonce", next_nonce)
+            return http.Outcome.Reply(move resp)
+        }
+        if target == "/acme/new-acct" {
+            return acme_json_reply(
+                201u16,
+                "{\"status\":\"valid\"}",
+                .Some(next_nonce),
+                .Some("${base}/acme/acct/1"),
+            )
+        }
+        if target == "/acme/new-order" {
+            return acme_json_reply(
+                201u16,
+                "{\"status\":\"pending\",\"authorizations\":[\"${base}/acme/authz/1\"],\"finalize\":\"${base}/acme/finalize/1\"}",
+                .Some(next_nonce),
+                .Some("${base}/acme/order/1"),
+            )
+        }
+        if target == "/acme/authz/1" {
+            let (created, force_inv) = state.with_mutex(|mut st: MockAcmeState| -> (u32, bool) {
+                (st.txt_created, st.force_invalid)
+            })
+            let status = if created == 0u32 {
+                "pending"
+            } else if force_inv {
+                "invalid"
+            } else {
+                "valid"
+            }
+            return acme_json_reply(
+                200u16,
+                "{\"status\":\"${status}\",\"identifier\":{\"type\":\"dns\",\"value\":\"app.example.test\"},\"challenges\":[{\"type\":\"dns-01\",\"url\":\"${base}/acme/chall/1\",\"token\":\"tok-abc-123\",\"status\":\"${status}\"}]}",
+                .Some(next_nonce),
+            )
+        }
+        if target == "/acme/chall/1" {
+            return acme_json_reply(200u16, "{\"status\":\"pending\"}", .Some(next_nonce))
+        }
+        if target == "/acme/finalize/1" {
+            // Decode JWS payload -> extract base64url CSR -> sign with DevCa
+            let jws_cur = std.json.Cursor.new(body_bytes.view_of())
+            let payload_b64 = match (try jws_cur.opt_str("payload")) {
+                .Ok(.Some(s)) => s
+                _ => ""
+            }
+            let payload_bytes = base64url_decode_bytes(payload_b64)
+            let p_cur = std.json.Cursor.new(payload_bytes.view_of())
+            let csr_b64 = match (try p_cur.opt_str("csr")) {
+                .Ok(.Some(s)) => s
+                _ => ""
+            }
+            let csr_der = base64url_decode_bytes(csr_b64)
+            let (ca_c, ca_k) = state.with_mutex(|mut st: MockAcmeState| -> (str, str) {
+                (st.ca_cert_pem.clone(), st.ca_key_pem.clone())
+            })
+            let leaf_pem = if (try sign_csr_with_mock_ca(ca_c, ca_k, csr_der.view_of())) is .Ok(p) {
+                p
+            } else {
+                "invalid-cert"
+            }
+            state.with_mutex(|mut st: MockAcmeState| {
+                st.issued_cert_pem = leaf_pem.clone()
+            })
+            return acme_json_reply(
+                200u16,
+                "{\"status\":\"valid\",\"certificate\":\"${base}/acme/cert/1\"}",
+                .Some(next_nonce),
+            )
+        }
+        if target == "/acme/cert/1" {
+            let pem = state.with_mutex(|mut st: MockAcmeState| -> str { st.issued_cert_pem.clone() })
+            let resp = http.Response.bytes(200u16, std.bytes.of_str(pem))
+                .with_content_type("application/pem-certificate-chain")
+                .with_header("Replay-Nonce", next_nonce)
+            return http.Outcome.Reply(move resp)
+        }
+
+        let resp = http.Response.bytes(404u16, std.bytes.of_str("not found"))
+        http.Outcome.Reply(move resp)
+    }
+}
+
+priv fn drop_acme_handle_slot(
+    move handle_slot: std.sync.Shared<std.sync.Mutex<Option<http.ServerHandle>>>,
+) {
+    std.sync.Shared.release_mutex_with(move handle_slot, |move opt: Option<http.ServerHandle>| {
+        if move opt is .Some(h) {
+            h.release()
+        }
+    })
+}
+
+priv fn run_mock_acme_bg(
+    port_ch: std.sync.Channel<u16>,
+    move handle_slot: std.sync.Shared<std.sync.Mutex<Option<http.ServerHandle>>>,
+    move state: std.sync.Shared<std.sync.Mutex<MockAcmeState>>,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    http.WorkerLane,
+    http.PipeLane,
+} {
+    let .Ok(sock_addr) = (try std.sys.SocketAddr.parse("127.0.0.1:0")) else {
+        let _ = port_ch.send(0u16)
+        drop_acme_handle_slot(move handle_slot)
+        std.sync.Shared.release_mutex(move state)
+        return
+    }
+    let .Ok(listen_fd) = (try std.sys.Net.listen(
+        sock_addr,
+        std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 64 },
+    )) else {
+        let _ = port_ch.send(0u16)
+        drop_acme_handle_slot(move handle_slot)
+        std.sync.Shared.release_mutex(move state)
+        return
+    }
+    let .Ok(port) = (try std.sys.Net.local_port(listen_fd)) else {
+        std.sys.Net.close_quiet(move listen_fd)
+        let _ = port_ch.send(0u16)
+        drop_acme_handle_slot(move handle_slot)
+        std.sync.Shared.release_mutex(move state)
+        return
+    }
+    let ipv4_bits: u32 = match sock_addr {
+        .V4 { ip, .. } => ip.bits()
+        .V6 { .. } => 0u32
+    }
+    let scfg = http.ServerConfig { addr: ipv4_bits, port, drain_ms: 200u64 }
+    let (srv, handle) = http.BoundServer.from_listener(
+        move listen_fd,
+        http.BoundAddr.Tcp { addr: ipv4_bits, port },
+        move scfg,
+    )
+    state.with_mutex(|mut st: MockAcmeState| {
+        st.base_url = "http://127.0.0.1:${port}"
+    })
+    let h_share = handle.share()
+    handle_slot.with_mutex(|mut slot: Option<http.ServerHandle>| {
+        let prev = std.mem.replace(mut slot, Option<http.ServerHandle>.Some(move h_share))
+        if move prev is .Some(old) {
+            old.release()
+        }
+    })
+    let _ = port_ch.send(port)
+    provide { http.SseHub.None, http.Ticker.None, MockAcmeCfExchange(state) } {
+        let _: Option<()> = try srv.run()
+    }
+    handle.release()
+    drop_acme_handle_slot(move handle_slot)
+    std.sync.Shared.release_mutex(move state)
+}
+
+priv fn release_acme_server_handle(
+    handle_slot: std.sync.Shared<std.sync.Mutex<Option<http.ServerHandle>>>,
+) {
+    handle_slot.with_mutex(|mut slot: Option<http.ServerHandle>| {
+        let cur = std.mem.replace(mut slot, Option<http.ServerHandle>.None)
+        if move cur is .Some(h) {
+            h.shutdown()
+            h.release()
+        }
+    })
+}
+
+test "live_acme_dns01_cloudflare_happy_path_and_tls_identity" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        http.DnsLookup,
+    } {
+        let ca = DevCa.generate("Mock ACME Test CA") catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let state = std.sync.Shared.new(std.sync.Mutex.new(MockAcmeState {
+            ca_cert_pem: ca.ca_cert_pem.clone(),
+            ca_key_pem: "${ca.ca_key_pem.expose()}",
+        }))
+        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new(1u64)
+        let handle_slot: std.sync.Shared<std.sync.Mutex<Option<http.ServerHandle>>> =
+            std.sync.Shared.new(std.sync.Mutex.new(Option<http.ServerHandle>.None))
+
+        scope {
+        let task = fork {
+            run_mock_acme_bg(port_ch, handle_slot.share(), state.share())
+        }
+
+        let port = match (try port_ch.recv()) {
+            .Ok(p) => p
+            .Err(_) => 0u16
+        }
+        assert port > 0u16
+
+        let cf = CloudflareDnsClient.new(
+            vaelway.core.SecretString.new("cf-test-token"),
+            .None,
+            .Some("http://127.0.0.1:${port}/cf"),
+        )
+        let rec_res = try issue_acme_dns01_cert_live(
+            "http://127.0.0.1:${port}/acme/directory",
+            "ops@example.test",
+            ["app.example.test"],
+            cf,
+            60u32,
+            0u64,
+            10u64,
+            5u32,
+        )
+        let .Ok(rec) = move rec_res else {
+            release_acme_server_handle(handle_slot)
+            let _ = task.join()
+        port_ch.release()
+            drop_acme_handle_slot(move handle_slot)
+            std.sync.Shared.release_mutex(move state)
+            assert false
+            return
+        }
+
+        let (created, deleted, fqdn) = state.with_mutex(|mut st: MockAcmeState| -> (u32, u32, str) {
+            (st.txt_created, st.txt_deleted, st.last_txt_fqdn.clone())
+        })
+        assert created == 1u32
+        assert deleted == 1u32
+        assert fqdn == "_acme-challenge.app.example.test"
+        assert rec.cert_pem.contains("BEGIN CERTIFICATE")
+        assert rec.key_pem.expose().contains("BEGIN PRIVATE KEY")
+
+        // Downloaded PEM cert + generated P-256 leaf key MUST load cleanly into tls.ServerIdentity.from_pem
+        let cert_b = std.bytes.of_str(rec.cert_pem)
+        let key_b = std.bytes.of_str(rec.key_pem.expose())
+        let id_res = try tls.ServerIdentity.from_pem(cert_b.view_of(), key_b.view_of(), ["app.example.test"])
+        match move id_res {
+            .Ok(id) => id.wipe()
+            .Err(_) => assert false
+        }
+
+        release_acme_server_handle(handle_slot)
+        let _ = task.join()
+        port_ch.release()
+        drop_acme_handle_slot(move handle_slot)
+        std.sync.Shared.release_mutex(move state)
+        }
+    }
+}
+
+test "live_acme_dns01_cloudflare_cleans_up_txt_on_invalid_challenge" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        http.DnsLookup,
+    } {
+        let ca = DevCa.generate("Mock ACME Invalid CA") catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let state = std.sync.Shared.new(std.sync.Mutex.new(MockAcmeState {
+            force_invalid: true,
+            ca_cert_pem: ca.ca_cert_pem.clone(),
+            ca_key_pem: "${ca.ca_key_pem.expose()}",
+        }))
+        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new(1u64)
+        let handle_slot: std.sync.Shared<std.sync.Mutex<Option<http.ServerHandle>>> =
+            std.sync.Shared.new(std.sync.Mutex.new(Option<http.ServerHandle>.None))
+
+        scope {
+        let task = fork {
+            run_mock_acme_bg(port_ch, handle_slot.share(), state.share())
+        }
+
+        let port = match (try port_ch.recv()) {
+            .Ok(p) => p
+            .Err(_) => 0u16
+        }
+        assert port > 0u16
+
+        let cf = CloudflareDnsClient.new(
+            vaelway.core.SecretString.new("cf-test-token"),
+            .None,
+            .Some("http://127.0.0.1:${port}/cf"),
+        )
+        let rec_res = try issue_acme_dns01_cert_live(
+            "http://127.0.0.1:${port}/acme/directory",
+            "ops@example.test",
+            ["app.example.test"],
+            cf,
+            60u32,
+            0u64,
+            10u64,
+            5u32,
+        )
+        assert rec_res is .Err(_)
+
+        // Guaranteed cleanup invariant: Cloudflare TXT DELETE was STILL called!
+        let (created, deleted) = state.with_mutex(|mut st: MockAcmeState| -> (u32, u32) {
+            (st.txt_created, st.txt_deleted)
+        })
+        assert created == 1u32
+        assert deleted == 1u32
+
+        release_acme_server_handle(handle_slot)
+        let _ = task.join()
+        port_ch.release()
+        drop_acme_handle_slot(move handle_slot)
+        std.sync.Shared.release_mutex(move state)
+        }
+    }
+}

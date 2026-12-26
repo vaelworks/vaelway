@@ -3,6 +3,7 @@ namespace vaelway.runtime
 /// Mutable control-plane state guarded by `SharedRuntime.state`.
 pub struct RuntimeState {
     pub runtime: VaelwayRuntime
+    pub base_config: Option<vaelway.core.VaelwayConfig> = .None
     pub audit_log_path: Option<str> = .None
     pub access_log_path: Option<str> = .None
     pub docker_patch: Option<vaelway.core.ConfigPatch> = .None
@@ -106,8 +107,13 @@ pub fn SharedRuntime.apply_config(
     move cfg: vaelway.core.VaelwayConfig,
     move extra_patches: Vec<vaelway.core.ConfigPatch>,
 ) -> u64 fails { vaelway.core.VaelwayError } {
+    let base_snap = cfg.clone()
     let res: Result<u64, vaelway.core.VaelwayError> = s.state.with_mutex(|mut st: RuntimeState| -> Result<u64, vaelway.core.VaelwayError> {
-        try st.runtime.apply_config(source.clone(), move cfg, move extra_patches)
+        let out = try st.runtime.apply_config(source.clone(), move cfg, move extra_patches)
+        if out is .Ok(_) && source != "docker-sync" {
+            st.base_config = .Some(move base_snap)
+        }
+        out
     })
     match res {
         .Ok(gen) => gen

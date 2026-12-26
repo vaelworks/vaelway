@@ -1,0 +1,225 @@
+namespace vaelway.runtime
+
+priv layer MockDockerExchange(payload: std.sync.Shared<std.sync.Mutex<str>>): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/", 1u32)?
+        b.add(http.Method.Get, "/*rest", 2u32)?
+    }
+
+    fn handle(
+        _meta: http.RequestMeta,
+        mut req: http.Request,
+        _body: http.CompletedBody,
+    ) -> http.Outcome {
+        let wire = req.wire()
+        let taken = std.mem.replace(mut req, http.Request.from_wire(wire, std.bytes.Bytes.new()))
+        let rx = taken.into_rx()
+        let live_req = live_request_from_wire(wire, rx.view_of(), "127.0.0.1", false)
+        if live_req.target.starts_with("/containers/json") {
+            let body = payload.with_mutex(|mut p: str| -> str { p.clone() })
+            let resp = http.Response.bytes(200u16, std.bytes.of_str(body))
+                .with_content_type("application/json")
+            return http.Outcome.Reply(move resp)
+        }
+        let resp = http.Response.bytes(404u16, std.bytes.of_str("not found"))
+        http.Outcome.Reply(move resp)
+    }
+}
+
+priv fn drop_handle_slot(
+    move handle_slot: std.sync.Shared<std.sync.Mutex<Option<http.ServerHandle>>>,
+) {
+    std.sync.Shared.release_mutex_with(move handle_slot, |move opt: Option<http.ServerHandle>| {
+        if move opt is .Some(h) {
+            h.release()
+        }
+    })
+}
+
+priv fn run_mock_docker_bg(
+    port_ch: std.sync.Channel<u16>,
+    move handle_slot: std.sync.Shared<std.sync.Mutex<Option<http.ServerHandle>>>,
+    move payload: std.sync.Shared<std.sync.Mutex<str>>,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.WorkerLane,
+    http.PipeLane,
+} {
+    let bound_res = try bind_http_listener("127.0.0.1:0", 200u64)
+    let .Ok((srv, handle)) = move bound_res else {
+        let _ = port_ch.send(0u16)
+        drop_handle_slot(move handle_slot)
+        std.sync.Shared.release_mutex(move payload)
+        return
+    }
+    let port = srv.port()
+    let h_share = handle.share()
+    handle_slot.with_mutex(|mut slot: Option<http.ServerHandle>| {
+        let prev = std.mem.replace(mut slot, Option<http.ServerHandle>.Some(move h_share))
+        if move prev is .Some(old) {
+            old.release()
+        }
+    })
+    let _ = port_ch.send(port)
+    provide { http.SseHub.None, http.Ticker.None, MockDockerExchange(payload) } {
+        let _: Option<()> = try srv.run()
+    }
+    handle.release()
+    drop_handle_slot(move handle_slot)
+    std.sync.Shared.release_mutex(move payload)
+}
+
+priv fn release_docker_server_handle(
+    handle_slot: std.sync.Shared<std.sync.Mutex<Option<http.ServerHandle>>>,
+) {
+    handle_slot.with_mutex(|mut slot: Option<http.ServerHandle>| {
+        let cur = std.mem.replace(mut slot, Option<http.ServerHandle>.None)
+        if move cur is .Some(h) {
+            h.shutdown()
+            h.release()
+        }
+    })
+}
+
+test "live_docker_sync_multi_network_authoritative_weights_and_slot_retention" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let initial_json = "[{\"Id\":\"aaa111222333\",\"Names\":[\"/whoami\"],\"Labels\":{\"vaelway.enable\":\"true\",\"vaelway.host\":\"whoami.test\",\"vaelway.port\":\"8080\",\"vaelway.network\":\"edge\"},\"NetworkSettings\":{\"Networks\":{\"internal\":{\"IPAddress\":\"10.0.0.99\"},\"edge\":{\"IPAddress\":\"172.20.0.10\"}}}},{\"Id\":\"bbb111222333\",\"Names\":[\"/demo-blue\"],\"Labels\":{\"vaelway.enable\":\"true\",\"vaelway.service\":\"demo\",\"vaelway.slot\":\"blue\",\"vaelway.weight\":\"100\",\"vaelway.host\":\"demo.test\",\"vaelway.port\":\"8001\"},\"NetworkSettings\":{\"Networks\":{\"edge\":{\"IPAddress\":\"172.20.0.21\"}}}},{\"Id\":\"ccc111222333\",\"Names\":[\"/demo-green\"],\"Labels\":{\"vaelway.enable\":\"true\",\"vaelway.service\":\"demo\",\"vaelway.slot\":\"green\",\"vaelway.weight\":\"0\",\"vaelway.host\":\"demo.test\",\"vaelway.port\":\"8002\"},\"NetworkSettings\":{\"Networks\":{\"edge\":{\"IPAddress\":\"172.20.0.22\"}}}},{\"Id\":\"ddd111222333\",\"Names\":[\"/redis\"],\"Labels\":{\"vaelway.enable\":\"true\",\"vaelway.tcp.listener\":\"redis\",\"vaelway.tcp.mode\":\"redis\",\"vaelway.tcp.port\":\"6379\"},\"NetworkSettings\":{\"Networks\":{\"edge\":{\"IPAddress\":\"172.20.0.30\"}}}},{\"Id\":\"eee111222333\",\"Names\":[\"/postgres\"],\"Labels\":{\"vaelway.enable\":\"true\",\"vaelway.tcp.listener\":\"pg\",\"vaelway.tcp.mode\":\"postgres\",\"vaelway.tcp.port\":\"5432\",\"vaelway.tcp.upstream_tls\":\"true\",\"vaelway.tcp.upstream_tls.server_name\":\"pg.internal\"},\"NetworkSettings\":{\"Networks\":{\"edge\":{\"IPAddress\":\"172.20.0.40\"}}}}]"
+
+        let payload = std.sync.Shared.new(std.sync.Mutex.new(initial_json))
+        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new(1u64)
+        let handle_slot: std.sync.Shared<std.sync.Mutex<Option<http.ServerHandle>>> =
+            std.sync.Shared.new(std.sync.Mutex.new(Option<http.ServerHandle>.None))
+
+        scope {
+        let task = fork {
+            run_mock_docker_bg(port_ch, handle_slot.share(), payload.share())
+        }
+
+        let port = match (try port_ch.recv()) {
+            .Ok(p) => p
+            .Err(_) => 0u16
+        }
+        assert port > 0u16
+
+        let rt = SharedRuntime.new(VaelwayRuntime.new())
+        let base_cfg = vaelway.core.VaelwayConfig {}
+        base_cfg.listeners.insert("redis", vaelway.core.ListenerConfig { bind: "127.0.0.1:6379", protocol: .Tcp, tls: false })
+        base_cfg.listeners.insert("pg", vaelway.core.ListenerConfig { bind: "127.0.0.1:5432", protocol: .Tcp, tls: false })
+        let _ = try rt.apply_config("boot", move base_cfg, [])
+
+        let dcfg = vaelway.core.DockerProviderConfig {
+            enabled: true,
+            endpoint: "http://127.0.0.1:${port}",
+            label_prefix: "vaelway",
+            exposed_by_default: false,
+        }
+
+        // 1. Initial sync registers whoami (edge IP), demo (blue=100, green=0), redis, and postgres
+        let g1 = if (try sync_docker_once(rt, dcfg)) is .Ok(g) { g } else { 0u64 }
+        assert g1 >= 2u64
+
+        let whoami_addr = ""
+        let blue_w: u8 = 0u8
+        let green_w: u8 = 0u8
+        let redis_ok = false
+        let pg_tls_ok = false
+        let pg_sni = ""
+        rt.state.with_mutex(|mut st: RuntimeState| {
+            if st.runtime.engine.active is .Some(ag) {
+                if ag.snapshot.services.get_view("whoami") is .Some(svc) {
+                    if svc.slots.get_view("default") is .Some(slot) {
+                        if !slot.upstreams.is_empty() {
+                            whoami_addr = slot.upstreams[0].address.clone()
+                        }
+                    }
+                }
+                if ag.snapshot.services.get_view("demo") is .Some(dsvc) {
+                    if dsvc.slots.get_view("blue") is .Some(bs) { blue_w = bs.weight }
+                    if dsvc.slots.get_view("green") is .Some(gs) { green_w = gs.weight }
+                }
+                if ag.snapshot.tcp_services.get_view("redis") is .Some(rsvc) {
+                    redis_ok = rsvc.mode == .Redis && !rsvc.upstreams.is_empty() && rsvc.upstreams[0].address == "172.20.0.30:6379"
+                }
+                if ag.snapshot.tcp_services.get_view("postgres") is .Some(psvc) {
+                    pg_tls_ok = psvc.mode == .Postgres && psvc.upstream_tls.enabled
+                    if psvc.upstream_tls.server_name is .Some(sn) {
+                        pg_sni = sn.clone()
+                    }
+                }
+            }
+        })
+        assert whoami_addr == "172.20.0.10:8080"
+        assert blue_w == 100u8
+        assert green_w == 0u8
+        assert redis_ok
+        assert pg_tls_ok
+        assert pg_sni == "pg.internal"
+
+        // 2. Manual promotion of demo-green (green=100, blue=0)
+        rt.state.with_mutex(|mut st: RuntimeState| {
+            let _ = try st.runtime.deploy.promote("demo", "green", true, "promote green")
+        })
+
+        // 3. Next Docker sync must NOT undo the manual promotion (authoritative weights!)
+        let g2 = if (try sync_docker_once(rt, dcfg)) is .Ok(g) { g } else { 0u64 }
+        assert g2 > g1
+
+        let blue_w2: u8 = 255u8
+        let green_w2: u8 = 255u8
+        rt.state.with_mutex(|mut st: RuntimeState| {
+            if st.runtime.engine.active is .Some(ag) {
+                if ag.snapshot.services.get_view("demo") is .Some(dsvc) {
+                    if dsvc.slots.get_view("blue") is .Some(bs) { blue_w2 = bs.weight }
+                    if dsvc.slots.get_view("green") is .Some(gs) { green_w2 = gs.weight }
+                }
+            }
+        })
+        assert green_w2 == 100u8
+        assert blue_w2 == 0u8
+
+        // 4. Remove whoami and demo-green from Docker:
+        //    - whoami route is dropped
+        //    - active managed slot demo-green retains its last endpoint (172.20.0.22:8002)
+        let reduced_json = "[{\"Id\":\"bbb111222333\",\"Names\":[\"/demo-blue\"],\"Labels\":{\"vaelway.enable\":\"true\",\"vaelway.service\":\"demo\",\"vaelway.slot\":\"blue\",\"vaelway.weight\":\"100\",\"vaelway.host\":\"demo.test\",\"vaelway.port\":\"8001\"},\"NetworkSettings\":{\"Networks\":{\"edge\":{\"IPAddress\":\"172.20.0.21\"}}}}]"
+        payload.with_mutex(|mut p: str| {
+            p = reduced_json.clone()
+        })
+
+        let g3 = if (try sync_docker_once(rt, dcfg)) is .Ok(g) { g } else { 0u64 }
+        assert g3 > g2
+
+        let has_whoami_route = true
+        let retained_green_addr = ""
+        rt.state.with_mutex(|mut st: RuntimeState| {
+            if st.runtime.engine.active is .Some(ag) {
+                has_whoami_route = ag.snapshot.config.routes.contains("whoami")
+                if ag.snapshot.services.get_view("demo") is .Some(dsvc) {
+                    if dsvc.slots.get_view("green") is .Some(gs) {
+                        if !gs.upstreams.is_empty() {
+                            retained_green_addr = gs.upstreams[0].address.clone()
+                        }
+                    }
+                }
+            }
+        })
+        assert !has_whoami_route
+        assert retained_green_addr == "172.20.0.22:8002"
+
+        release_docker_server_handle(handle_slot)
+        let _ = task.join()
+        port_ch.release()
+        drop_handle_slot(move handle_slot)
+        std.sync.Shared.release_mutex(move payload)
+        rt.release()
+        }
+    }
+}

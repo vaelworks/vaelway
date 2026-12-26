@@ -1,16 +1,50 @@
 namespace vaelway.docker
 
+/// Selects the container IP from `networks` (`NetworkSettings.Networks` map), preferring
+/// the network named by `<prefix>.network` when labeled, else the first non-empty IP.
+pub fn select_container_network_ip(
+    prefix: str,
+    labels: Map<str, str>,
+    networks: Map<str, str>,
+) -> Option<str> {
+    if labels.lookup("${prefix}.network") is .Some(net_name) {
+        let trimmed = net_name.trim()
+        if !trimmed.is_empty() {
+            if networks.lookup(trimmed) is .Some(ip) {
+                if !ip.trim().is_empty() {
+                    return .Some(ip.trim())
+                }
+            }
+            return .None
+        }
+    }
+    let keys = networks.keys_view()
+    for i in 0..keys.len() {
+        if networks.lookup(keys[i]) is .Some(ip) {
+            if !ip.trim().is_empty() {
+                return .Some(ip.trim())
+            }
+        }
+    }
+    .None
+}
+
 /// Parses `vaelway.*` Docker container labels into a `ConfigPatch` (priority `PRIORITY_DOCKER = 200`).
 ///
 /// Supported label keys (with configurable `prefix`, default `"vaelway"`):
 /// - `<prefix>.enable = "true"|"false"`
+/// - `<prefix>.network = "<docker_network>"`
 /// - `<prefix>.service = "<name>"`
 /// - `<prefix>.slot = "<slot>"` (defaults to `"default"`)
+/// - `<prefix>.weight = "<0..100>"` (defaults to `100`)
 /// - `<prefix>.port = "<port>"`
 /// - `<prefix>.host = "<host>"` (comma-separated)
 /// - `<prefix>.path = "<path>"` (comma-separated, defaults to `"/{*rest}"`)
 /// - `<prefix>.priority = "<int>"`
 /// - `<prefix>.route = "<route_name>"`
+/// - `<prefix>.tcp.listener`, `<prefix>.tcp.service`, `<prefix>.tcp.port`, `<prefix>.tcp.mode`,
+///   `<prefix>.tcp.require_tls`, `<prefix>.tcp.sni`, `<prefix>.tcp.upstream_tls`,
+///   `<prefix>.tcp.upstream_tls.server_name`, `<prefix>.tcp.upstream_tls.ca_pem`
 pub fn parse_container_labels(
     prefix: str,
     container_name: str,
@@ -39,6 +73,15 @@ pub fn parse_container_labels(
     } else {
         "default"
     }
+    let slot_weight: u8 = if labels.get_view("${prefix}.weight") is .Some(w_raw) {
+        let parsed: Option<u64> = try std.num.parse_u64(w_raw.trim())
+        match parsed {
+            .Some(n) => if n <= 100u64 { n.to_u8() } else { 100u8 }
+            .None => 100u8
+        }
+    } else {
+        100u8
+    }
     let port = if labels.get_view("${prefix}.port") is .Some(v) {
         v.to_owned()
     } else {
@@ -51,7 +94,7 @@ pub fn parse_container_labels(
     slots.insert(
         slot_name,
         vaelway.core.SlotConfig {
-            weight: 100,
+            weight: slot_weight,
             upstreams: [
                 vaelway.core.UpstreamConfig {
                     address: "${container_ip}:${port}",
@@ -136,6 +179,18 @@ pub fn parse_container_labels(
         } else {
             []
         }
+        let up_tls_enabled = if labels.lookup("${prefix}.tcp.upstream_tls") is .Some(v) {
+            vaelway.core.ascii_lower(v.trim()) == "true"
+        } else {
+            false
+        }
+        let up_tls_sni = labels.lookup("${prefix}.tcp.upstream_tls.server_name")
+        let up_tls_ca = labels.lookup("${prefix}.tcp.upstream_tls.ca_pem")
+        let upstream_tls = vaelway.core.UpstreamTlsConfig {
+            enabled: up_tls_enabled,
+            server_name: up_tls_sni,
+            ca_pem: up_tls_ca,
+        }
         patch.tcp_services.insert(
             tcp_name,
             vaelway.core.TcpServiceConfig {
@@ -149,6 +204,7 @@ pub fn parse_container_labels(
                         weight: 1,
                     }
                 ],
+                upstream_tls,
             },
         )
     }
@@ -163,7 +219,8 @@ pub struct DiscoveredContainer {
     pub labels: Map<str, str>
 }
 
-/// Reconciles a batch of discovered Docker containers into a single priority-200 `ConfigPatch`.
+/// Reconciles a batch of discovered Docker containers into a single priority-200 `ConfigPatch`,
+/// merging slots/upstreams for containers that share the same `vaelway.service` name.
 pub fn reconcile_containers(
     prefix: str,
     exposed_by_default: bool,
@@ -175,7 +232,24 @@ pub fn reconcile_containers(
             let skeys = clone_str_keys(p.services.keys_view())
             for k in skeys {
                 if p.services.remove(k) is .Some(svc) {
-                    combined.services.insert(k.clone(), move svc)
+                    if combined.services.remove(k) is .Some(existing_svc) {
+                        let sl_keys = clone_str_keys(svc.slots.keys_view())
+                        for sl in sl_keys {
+                            if svc.slots.remove(sl) is .Some(new_slot) {
+                                if existing_svc.slots.remove(sl) is .Some(old_slot) {
+                                    for u in new_slot.upstreams {
+                                        old_slot.upstreams.push(u.clone())
+                                    }
+                                    existing_svc.slots.insert(sl.clone(), move old_slot)
+                                } else {
+                                    existing_svc.slots.insert(sl.clone(), move new_slot)
+                                }
+                            }
+                        }
+                        combined.services.insert(k.clone(), move existing_svc)
+                    } else {
+                        combined.services.insert(k.clone(), move svc)
+                    }
                 }
             }
             let rkeys = clone_str_keys(p.routes.keys_view())

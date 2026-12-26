@@ -1,0 +1,277 @@
+namespace vaelway.runtime
+
+priv fn parse_dec_i64(s: str) -> Option<i64> {
+    if s.is_empty() {
+        return .None
+    }
+    let raw = std.bytes.of_str(s)
+    let acc: i64 = 0
+    for i in 0..raw.len() {
+        let b = raw[i]
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        acc = acc * 10i64 + (b - 48u8).to_i64()
+    }
+    .Some(acc)
+}
+
+/// Parses an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SSZ`) into Unix epoch seconds.
+pub fn parse_utc_rfc3339_secs(ts: str) -> Option<i64> {
+    if ts.len() < 19u64 {
+        return .None
+    }
+    let .Some(year) = parse_dec_i64(ts[0u64..4u64].clone()) else { return .None }
+    let .Some(month) = parse_dec_i64(ts[5u64..7u64].clone()) else { return .None }
+    let .Some(day) = parse_dec_i64(ts[8u64..10u64].clone()) else { return .None }
+    let .Some(hour) = parse_dec_i64(ts[11u64..13u64].clone()) else { return .None }
+    let .Some(minute) = parse_dec_i64(ts[14u64..16u64].clone()) else { return .None }
+    let .Some(second) = parse_dec_i64(ts[17u64..19u64].clone()) else { return .None }
+    if month < 1i64 || month > 12i64 || day < 1i64 || day > 31i64 {
+        return .None
+    }
+    // Howard Hinnant's civil-from-days inverse (proleptic Gregorian)
+    let y = if month <= 2i64 { year - 1i64 } else { year }
+    let era = if y >= 0i64 { y / 400i64 } else { (y - 399i64) / 400i64 }
+    let yoe = y - era * 400i64
+    let mp = if month > 2i64 { month - 3i64 } else { month + 9i64 }
+    let doy = (153i64 * mp + 2i64) / 5i64 + day - 1i64
+    let doe = yoe * 365i64 + yoe / 4i64 - yoe / 100i64 + doy
+    let days = era * 146_097i64 + doe - 719_468i64
+    .Some(days * 86_400i64 + hour * 3_600i64 + minute * 60i64 + second)
+}
+
+/// Returns `true` when `rec` is missing or expires within `renew_before_days` of `now_unix_secs`.
+pub fn cert_needs_renewal(
+    rec: Option<vaelway.tls.CertificateRecord>,
+    renew_before_days: u32,
+    now_unix_secs: i64,
+) -> bool {
+    let .Some(cert) = rec else {
+        return true
+    }
+    let .Some(na_str) = cert.not_after else {
+        return false
+    }
+    let .Some(na_secs) = parse_utc_rfc3339_secs(na_str) else {
+        return false
+    }
+    let threshold = renew_before_days.to_i64() * 86_400i64
+    (na_secs - now_unix_secs) <= threshold
+}
+
+priv fn build_alpn_list(cfg: vaelway.core.VaelwayConfig) -> Vec<str> {
+    let alpn: Vec<str> = ["h2", "http/1.1"]
+    let tkeys = cfg.tcp_services.keys_view()
+    for i in 0..tkeys.len() {
+        if cfg.tcp_services.get_view(tkeys[i]) is .Some(tsvc) {
+            if tsvc.mode == .Postgres {
+                alpn.push("postgresql")
+                break
+            }
+        }
+    }
+    alpn
+}
+
+priv fn clone_cert_record(rec: vaelway.tls.CertificateRecord) -> vaelway.tls.CertificateRecord {
+    let sans_copy: Vec<str> = []
+    for s in rec.sans {
+        sans_copy.push(s.clone())
+    }
+    vaelway.tls.CertificateRecord {
+        domain: rec.domain.clone(),
+        cert_pem: rec.cert_pem.clone(),
+        key_pem: rec.key_pem.clone_secret(),
+        issuer: rec.issuer.clone(),
+        sans: sans_copy,
+        not_after: rec.not_after.clone(),
+    }
+}
+
+/// Rebuilds `tls.TlsServer` from all certificates currently registered in `SharedRuntime`
+/// (plus its fallback certificate if present) and atomically swaps it into `SharedRuntime`.
+pub fn rebuild_and_swap_tls_server(
+    rt: SharedRuntime,
+    cfg: vaelway.core.VaelwayConfig,
+) fails { vaelway.core.VaelwayError } {
+    let certs: Vec<vaelway.tls.CertificateRecord> = []
+    let fallback: Option<vaelway.tls.CertificateRecord> = .None
+    rt.state.with_mutex(|mut st: RuntimeState| {
+        let keys = st.runtime.tls.certs.keys_view()
+        for i in 0..keys.len() {
+            if st.runtime.tls.certs.get_view(keys[i]) is .Some(rec) {
+                certs.push(clone_cert_record(rec))
+            }
+        }
+        if st.runtime.tls.fallback is .Some(fb) {
+            fallback = .Some(clone_cert_record(fb))
+        }
+    })
+    if certs.is_empty() && fallback is .None {
+        return
+    }
+    let alpn = build_alpn_list(cfg)
+    let srv = vaelway.tls.build_live_tls_server(certs, fallback, alpn)?
+    rt.swap_tls_server(move srv)
+}
+
+/// Loads all existing certificates from `cfg.tls.store.dir` (including Rust's
+/// `bundles/<name>/{cert.pem, key.pem}` + `<id>.current` layout and flat `.crt`/`.key` files),
+/// generates a `DevCa` self-signed fallback cert when `cfg.tls.fallback_self_signed` is true,
+/// builds a live `tls.TlsServer`, and installs it into `SharedRuntime`.
+pub fn bootstrap_tls_certs(
+    rt: SharedRuntime,
+    cfg: vaelway.core.VaelwayConfig,
+) -> u64 needs { std.sys.Fs, std.sys.Random } fails { vaelway.core.VaelwayError } {
+    let store = vaelway.tls.FileCertStore.new(cfg.tls.store.dir.clone())
+    let loaded = store.load_all()?
+    let loaded_count = loaded.len()
+
+    let fb_opt: Option<vaelway.tls.CertificateRecord> = if cfg.tls.fallback_self_signed {
+        let dev_ca = vaelway.tls.DevCa.generate("Vaelway Fallback CA")?
+        let leaf = dev_ca.issue_leaf("localhost")?
+        .Some(leaf)
+    } else {
+        .None
+    }
+
+    rt.state.with_mutex(|mut st: RuntimeState| {
+        for rec in move loaded {
+            st.runtime.tls.insert(move rec)
+        }
+        if fb_opt is .Some(fb) {
+            st.runtime.tls.set_fallback(move fb)
+        }
+    })
+
+    rebuild_and_swap_tls_server(rt, cfg)?
+    loaded_count
+}
+
+priv fn find_cert_for_domain(
+    rt: SharedRuntime,
+    domain: str,
+) -> Option<vaelway.tls.CertificateRecord> {
+    let norm = vaelway.core.ascii_lower(domain.trim())
+    rt.state.with_mutex(|mut st: RuntimeState| -> Option<vaelway.tls.CertificateRecord> {
+        if st.runtime.tls.certs.get_view(norm) is .Some(rec) {
+            return .Some(clone_cert_record(rec))
+        }
+        let keys = st.runtime.tls.certs.keys_view()
+        for i in 0..keys.len() {
+            if st.runtime.tls.certs.get_view(keys[i]) is .Some(rec) {
+                for s in rec.sans {
+                    if vaelway.core.ascii_lower(s.trim()) == norm {
+                        return .Some(clone_cert_record(rec))
+                    }
+                }
+            }
+        }
+        .None
+    })
+}
+
+/// Performs one ACME DNS-01 (Cloudflare) issuance/renewal pass for all configured `acme.domains`
+/// whose certificates are missing or expiring within `acme.renew_before_days`.
+/// Persists issued certs to `FileCertStore` and atomically swaps `TlsServer` in `SharedRuntime`.
+pub fn sync_acme_once(
+    rt: SharedRuntime,
+    cfg: vaelway.core.VaelwayConfig,
+) -> u64 needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+} fails { vaelway.core.VaelwayError } {
+    if !cfg.acme.enabled || cfg.acme.domains.is_empty() {
+        return 0u64
+    }
+    if cfg.acme.challenge != .Dns01 {
+        return 0u64
+    }
+    let .Some(dns_cfg) = cfg.acme.dns else {
+        fail vaelway.core.VaelwayError.Tls("ACME dns-01 enabled without acme.dns configuration")
+    }
+    let cf_client = match dns_cfg.provider {
+        .Cloudflare { api_token, zone_id, api_base_url } => {
+            vaelway.tls.CloudflareDnsClient.new(api_token.clone_secret(), zone_id.clone(), api_base_url.clone())
+        }
+        other => {
+            fail vaelway.core.VaelwayError.Tls("ACME live DNS-01 provider '${other.provider_name()}' is not yet wired in cert_manager")
+        }
+    }
+
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let due_domains: Vec<str> = []
+    for d in cfg.acme.domains {
+        let existing = find_cert_for_domain(rt, d)
+        if cert_needs_renewal(existing, cfg.acme.renew_before_days, now_secs) {
+            due_domains.push(d.clone())
+        }
+    }
+    if due_domains.is_empty() {
+        return 0u64
+    }
+
+    let rec = vaelway.tls.issue_acme_dns01_cert_live(
+        cfg.acme.directory_url,
+        cfg.acme.email,
+        due_domains,
+        cf_client,
+        dns_cfg.ttl,
+        dns_cfg.propagation_delay.millis,
+    )?
+
+    let store = vaelway.tls.FileCertStore.new(cfg.tls.store.dir.clone())
+    store.save(rec)?
+
+    rt.state.with_mutex(|mut st: RuntimeState| {
+        st.runtime.tls.insert(move rec)
+    })
+    rebuild_and_swap_tls_server(rt, cfg)?
+    1u64
+}
+
+priv fn acme_should_stop(
+    rt: SharedRuntime,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) -> bool {
+    rt.is_shutting_down()
+        || stop.with(|a: std.sync.Atomic<bool>| -> bool { a.load(std.sync.Ordering.Acquire) })
+}
+
+/// Runs the background ACME DNS-01 certificate renewal loop, sleeping `cfg.acme.check_interval`
+/// between checks and exiting promptly when `stop` or `rt.is_shutting_down()` is set.
+pub fn run_acme_renewal_loop(
+    rt: SharedRuntime,
+    cfg: vaelway.core.VaelwayConfig,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+} {
+    let interval_ms = if cfg.acme.check_interval.millis > 0u64 {
+        cfg.acme.check_interval.millis
+    } else {
+        21_600_000u64
+    }
+
+    while !acme_should_stop(rt, stop) {
+        let _ = try sync_acme_once(rt, cfg)
+        let slept: u64 = 0u64
+        while slept < interval_ms && !acme_should_stop(rt, stop) {
+            let step = if interval_ms - slept < 500u64 { interval_ms - slept } else { 500u64 }
+            wait_briefly(step * 1_000_000u64)
+            slept += step
+        }
+    }
+}
