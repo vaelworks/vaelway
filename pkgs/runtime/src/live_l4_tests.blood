@@ -1,0 +1,754 @@
+namespace vaelway.runtime
+
+/// Runs a one-shot loopback TCP backend that accepts up to `max_conns` connections,
+/// reads up to `read_len` bytes, and either echoes them (when `fixed_reply` is empty)
+/// or writes `fixed_reply`.
+priv fn run_mock_tcp_backend(
+    port_ch: std.sync.Channel<u16>,
+    max_conns: u64,
+    fixed_reply: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fd_res = try std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0u16),
+        std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 },
+    )
+    let .Ok(listen_fd) = move fd_res else {
+        let _ = port_ch.send(0u16)
+        return
+    }
+    defer std.sys.Net.close_quiet(move listen_fd)
+    let port = if (try std.sys.Net.local_port(listen_fd)) is .Ok(p) { p } else { 0u16 }
+    let _ = port_ch.send(port)
+    if port == 0u16 {
+        return
+    }
+
+    let served: u64 = 0u64
+    while served < max_conns {
+        let acc = try std.sys.Net.accept(listen_fd)
+        let .Ok(conn) = move acc else {
+            break
+        }
+        let _ = try std.sys.Net.set_nonblocking(conn, true)
+        let dl = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+        let ep = L4Endpoint.Clear(move conn)
+        let buf = std.bytes.Bytes.new()
+        let (ep2, ok) = l4_read_at_least(move ep, mut buf, 1u64, 4_096u64, dl)
+        if ok {
+            let reply_bytes = if fixed_reply.is_empty() {
+                buf.view_of().to_vec()
+            } else {
+                std.bytes.of_str(fixed_reply)
+            }
+            let (ep3, _wrote) = l4_write_all(move ep2, reply_bytes.view_of(), dl)
+            l4_close_ep(move ep3)
+        } else {
+            l4_close_ep(move ep2)
+        }
+        served += 1u64
+    }
+}
+
+/// Runs a mock SNI passthrough backend that accepts 1 connection, reads the raw TLS ClientHello,
+/// verifies `extract_tls_sni` matches `expected_sni`, and replies with `tag`.
+priv fn run_mock_sni_backend(
+    port_ch: std.sync.Channel<u16>,
+    expected_sni: str,
+    tag: str,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let fd_res = try std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0u16),
+        std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 },
+    )
+    let .Ok(listen_fd) = move fd_res else {
+        let _ = port_ch.send(0u16)
+        return
+    }
+    defer std.sys.Net.close_quiet(move listen_fd)
+    let port = if (try std.sys.Net.local_port(listen_fd)) is .Ok(p) { p } else { 0u16 }
+    let _ = port_ch.send(port)
+    if port == 0u16 {
+        return
+    }
+
+    let acc = try std.sys.Net.accept(listen_fd)
+    let .Ok(conn) = move acc else {
+        return
+    }
+    let _ = try std.sys.Net.set_nonblocking(conn, true)
+    let dl = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+    let ep = L4Endpoint.Clear(move conn)
+    let buf = std.bytes.Bytes.new()
+    let (ep2, ok) = l4_read_at_least(move ep, mut buf, 44u64, 8_192u64, dl)
+    if ok {
+        let got_sni = vaelway.proxy.extract_tls_sni(buf.view_of()) ?? ""
+        let out_str = if got_sni == expected_sni { tag } else { "WRONG_SNI:${got_sni}" }
+        let out_bytes = std.bytes.of_str(out_str)
+        let (ep3, _w) = l4_write_all(move ep2, out_bytes.view_of(), dl)
+        l4_close_ep(move ep3)
+    } else {
+        l4_close_ep(move ep2)
+    }
+}
+
+priv fn run_l4_listener_bg(
+    port_ch: std.sync.Channel<u16>,
+    state: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    tls_server: std.sync.Shared<std.sync.Mutex<TlsServerSlot>>,
+    ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    shutting_down: std.sync.Shared<std.sync.Atomic<bool>>,
+    rr_counter: std.sync.Shared<std.sync.Atomic<u64>>,
+    listener_name: str,
+    listener: vaelway.core.ListenerConfig,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} {
+    let rt = SharedRuntime.from_shared_parts(state, tls_server, ready, shutting_down, rr_counter)
+    defer rt.release()
+    let bound_res = try bind_l4_listener("127.0.0.1:0")
+    let .Ok((fd, port)) = move bound_res else {
+        let _ = port_ch.send(0u16)
+        return
+    }
+    let _ = port_ch.send(port)
+    let _ = try run_l4_listener(move fd, rt, listener_name, listener, stop)
+}
+
+priv fn make_tls_client_hello_bytes(sni: str, trust: tls.TrustStore) -> Vec<u8> fails { vaelway.core.VaelwayError } {
+    let sname = tls.ServerName.parse(sni) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("bad test SNI")
+    }
+    let cfg = tls.ClientConfig {
+        server_name: sname,
+        roots: trust.clone(),
+    }
+    let seed: [u8; 32] = [21u8; 32]
+    let now_ts = std.time.Timestamp { ns: 1_767_225_600i64 * 1_000_000_000i64 }
+    let hs = tls.TlsHandshake.client(cfg, seed, now_ts)
+    let rx = std.bytes.Bytes.new()
+    let tx = std.bytes.Bytes.new()
+    let step = try hs.step(mut rx, mut tx)
+    match move step {
+        .Ok(tls.Progress.NeedMore { hs: next }) => { let _ = next.abort() }
+        .Ok(tls.Progress.Established { session, .. }) => session.abort()
+        .Err(_) => ()
+    }
+    tx.into_vec()
+}
+
+test "live_l4_raw_tcp_echo_round_trip" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let up_port_ch = std.sync.Channel.new<u16>(1u64)
+        let l4_port_ch = std.sync.Channel.new<u16>(1u64)
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+
+        let rt = SharedRuntime.new(VaelwayRuntime.new())
+        let rt_state = rt.state.share()
+        let rt_tls = rt.tls_server.share()
+        let rt_ready = rt.ready.share()
+        let rt_shut = rt.shutting_down.share()
+        let rt_rr = rt.rr_counter.share()
+        let listener_cfg = vaelway.core.ListenerConfig {
+            bind: "127.0.0.1:0",
+            protocol: .Tcp,
+            tls: false,
+        }
+
+        scope {
+            let t_up = fork {
+                run_mock_tcp_backend(up_port_ch, 1u64, "")
+            }
+            let up_port = up_port_ch.recv() catch {
+                std.sync.ChannelClosed { .. } => 0u16
+            }
+            assert up_port > 0u16
+
+            let cfg = vaelway.core.VaelwayConfig.default()
+            cfg.listeners.insert("raw_tcp", listener_cfg.clone())
+            cfg.tcp_services.insert(
+                "echo_tcp",
+                vaelway.core.TcpServiceConfig {
+                    listener: "raw_tcp",
+                    mode: .Raw,
+                    upstreams: [vaelway.core.UpstreamConfig { address: "127.0.0.1:${up_port}" }],
+                },
+            )
+            let g1 = rt.apply_config("boot", move cfg, []) catch {
+                _ => {
+                    assert false
+                    0u64
+                }
+            }
+            assert g1 == 1u64
+
+            let t_l4 = fork {
+                run_l4_listener_bg(
+                    l4_port_ch,
+                    rt_state,
+                    rt_tls,
+                    rt_ready,
+                    rt_shut,
+                    rt_rr,
+                    "raw_tcp",
+                    listener_cfg,
+                    stop,
+                )
+            }
+            let l4_port = l4_port_ch.recv() catch {
+                std.sync.ChannelClosed { .. } => 0u16
+            }
+            assert l4_port > 0u16
+
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(l4_port), Option<std.os.Timespec>.None) catch {
+                _ => {
+                    assert false
+                    stop.with(|a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_l4)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_up)
+                    return
+                }
+            }
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let dl = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+            let ep = L4Endpoint.Clear(move fd)
+            let (ep2, wrote) = l4_write_all(move ep, b"hello-raw-l4", dl)
+            assert wrote
+            let rx = std.bytes.Bytes.new()
+            let (ep3, read_ok) = l4_read_at_least(move ep2, mut rx, 12u64, 1_024u64, dl)
+            l4_close_ep(move ep3)
+            assert read_ok
+            let text = if (try std.text.from_utf8(rx.into_vec())) is .Ok(s) { s } else { "" }
+            assert text == "hello-raw-l4"
+
+            stop.with(|a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_l4)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_up)
+        }
+
+        SharedRuntime {
+            state: move rt_state,
+            tls_server: move rt_tls,
+            ready: move rt_ready,
+            shutting_down: move rt_shut,
+            rr_counter: move rt_rr,
+        }.release()
+        rt.release()
+        std.sync.Shared.release_atomic<bool>(move stop)
+        std.sync.Channel.release<u16>(move up_port_ch)
+        std.sync.Channel.release<u16>(move l4_port_ch)
+    }
+}
+
+test "live_l4_redis_tls_termination_ping_pong" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let ca = vaelway.tls.DevCa.generate("Vaelway Redis TLS CA") catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let leaf = ca.issue_leaf("redis.local.test") catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let tls_srv = vaelway.tls.build_live_tls_server([leaf], .None, []) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let trust = tls.TrustStore.from_pem(std.bytes.of_str(ca.ca_cert_pem).view_of()) catch {
+            _ => {
+                tls_srv.close()
+                assert false
+                return
+            }
+        }
+
+        let up_port_ch = std.sync.Channel.new<u16>(1u64)
+        let l4_port_ch = std.sync.Channel.new<u16>(1u64)
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+
+        let rt = SharedRuntime.new(VaelwayRuntime.new())
+        rt.swap_tls_server(move tls_srv)
+        let rt_state = rt.state.share()
+        let rt_tls = rt.tls_server.share()
+        let rt_ready = rt.ready.share()
+        let rt_shut = rt.shutting_down.share()
+        let rt_rr = rt.rr_counter.share()
+        let listener_cfg = vaelway.core.ListenerConfig {
+            bind: "127.0.0.1:0",
+            protocol: .Tcp,
+            tls: true,
+        }
+
+        scope {
+            let t_up = fork {
+                run_mock_tcp_backend(up_port_ch, 1u64, "+PONG\r\n")
+            }
+            let up_port = up_port_ch.recv() catch {
+                std.sync.ChannelClosed { .. } => 0u16
+            }
+            assert up_port > 0u16
+
+            let cfg = vaelway.core.VaelwayConfig.default()
+            cfg.listeners.insert("redis_tls", listener_cfg.clone())
+            cfg.tcp_services.insert(
+                "redis",
+                vaelway.core.TcpServiceConfig {
+                    listener: "redis_tls",
+                    mode: .Redis,
+                    upstreams: [vaelway.core.UpstreamConfig { address: "127.0.0.1:${up_port}" }],
+                },
+            )
+            let _ = rt.apply_config("boot", move cfg, []) catch {
+                _ => {
+                    assert false
+                    0u64
+                }
+            }
+
+            let t_l4 = fork {
+                run_l4_listener_bg(
+                    l4_port_ch,
+                    rt_state,
+                    rt_tls,
+                    rt_ready,
+                    rt_shut,
+                    rt_rr,
+                    "redis_tls",
+                    listener_cfg,
+                    stop,
+                )
+            }
+            let l4_port = l4_port_ch.recv() catch {
+                std.sync.ChannelClosed { .. } => 0u16
+            }
+            assert l4_port > 0u16
+
+            // TLS 1.3 client connects, sends RESP PING, expects +PONG\r\n
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(l4_port), Option<std.os.Timespec>.None) catch {
+                _ => {
+                    assert false
+                    stop.with(|a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_l4)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_up)
+                    return
+                }
+            }
+            let sname = tls.ServerName.parse("redis.local.test") catch {
+                _ => {
+                    std.sys.Net.close_quiet(move fd)
+                    assert false
+                    stop.with(|a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_l4)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_up)
+                    return
+                }
+            }
+            let cli_cfg = tls.ClientConfig { server_name: sname, roots: trust.clone() }
+            let seed: [u8; 32] = [33u8; 32]
+            let now_ts = std.time.Timestamp { ns: 1_767_225_600i64 * 1_000_000_000i64 }
+            let hs = tls.io.Handshake.client_manual(cli_cfg, move fd, seed, now_ts)
+            let dl = http.read_deadline(std.sys.Clock.now(), 10_000u64)
+            let sock = http.Socket.handshake(move hs, dl) catch {
+                _ => {
+                    assert false
+                    stop.with(|a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_l4)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_up)
+                    return
+                }
+            }
+            let ping_ok: Option<()> = try sock.write_all(b"*1\r\n$4\r\nPING\r\n", dl)
+            assert ping_ok is .Some(())
+            let rx = std.bytes.Bytes.new()
+            let _: Option<u64> = try sock.read(mut rx, 64u64, dl)
+            sock.close()
+            let reply = if (try std.text.from_utf8(rx.into_vec())) is .Ok(s) { s } else { "" }
+            assert reply == "+PONG\r\n"
+
+            stop.with(|a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_l4)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_up)
+        }
+
+        SharedRuntime {
+            state: move rt_state,
+            tls_server: move rt_tls,
+            ready: move rt_ready,
+            shutting_down: move rt_shut,
+            rr_counter: move rt_rr,
+        }.release()
+        rt.release()
+        std.sync.Shared.release_atomic<bool>(move stop)
+        std.sync.Channel.release<u16>(move up_port_ch)
+        std.sync.Channel.release<u16>(move l4_port_ch)
+    }
+}
+
+test "live_l4_postgres_starttls_gssenc_and_sslrequest" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let ca = vaelway.tls.DevCa.generate("Vaelway PG TLS CA") catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let leaf = ca.issue_leaf("pg.local.test") catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let tls_srv = vaelway.tls.build_live_tls_server([leaf], .None, ["postgresql"]) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let trust = tls.TrustStore.from_pem(std.bytes.of_str(ca.ca_cert_pem).view_of()) catch {
+            _ => {
+                tls_srv.close()
+                assert false
+                return
+            }
+        }
+
+        let up_port_ch = std.sync.Channel.new<u16>(1u64)
+        let l4_port_ch = std.sync.Channel.new<u16>(1u64)
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+
+        let rt = SharedRuntime.new(VaelwayRuntime.new())
+        rt.swap_tls_server(move tls_srv)
+        let rt_state = rt.state.share()
+        let rt_tls = rt.tls_server.share()
+        let rt_ready = rt.ready.share()
+        let rt_shut = rt.shutting_down.share()
+        let rt_rr = rt.rr_counter.share()
+        let listener_cfg = vaelway.core.ListenerConfig {
+            bind: "127.0.0.1:0",
+            protocol: .Tcp,
+            tls: false,
+        }
+
+        scope {
+            let t_up = fork {
+                run_mock_tcp_backend(up_port_ch, 1u64, "")
+            }
+            let up_port = up_port_ch.recv() catch {
+                std.sync.ChannelClosed { .. } => 0u16
+            }
+            assert up_port > 0u16
+
+            let cfg = vaelway.core.VaelwayConfig.default()
+            cfg.listeners.insert("pg", listener_cfg.clone())
+            cfg.tcp_services.insert(
+                "postgres",
+                vaelway.core.TcpServiceConfig {
+                    listener: "pg",
+                    mode: .Postgres,
+                    require_tls: true,
+                    upstreams: [vaelway.core.UpstreamConfig { address: "127.0.0.1:${up_port}" }],
+                },
+            )
+            let _ = rt.apply_config("boot", move cfg, []) catch {
+                _ => {
+                    assert false
+                    0u64
+                }
+            }
+
+            let t_l4 = fork {
+                run_l4_listener_bg(
+                    l4_port_ch,
+                    rt_state,
+                    rt_tls,
+                    rt_ready,
+                    rt_shut,
+                    rt_rr,
+                    "pg",
+                    listener_cfg,
+                    stop,
+                )
+            }
+            let l4_port = l4_port_ch.recv() catch {
+                std.sync.ChannelClosed { .. } => 0u16
+            }
+            assert l4_port > 0u16
+
+            let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(l4_port), Option<std.os.Timespec>.None) catch {
+                _ => {
+                    assert false
+                    stop.with(|a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_l4)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_up)
+                    return
+                }
+            }
+            let _ = try std.sys.Net.set_nonblocking(fd, true)
+            let dl = http.read_deadline(std.sys.Clock.now(), 10_000u64)
+
+            // 1. Send GSSENCRequest (len=8, code=0x04d21630) -> expect 'N'
+            let gssenc: [u8; 8] = [0x00u8, 0x00u8, 0x00u8, 0x08u8, 0x04u8, 0xd2u8, 0x16u8, 0x30u8]
+            let ep = L4Endpoint.Clear(move fd)
+            let (ep1, w1) = l4_write_all(move ep, gssenc, dl)
+            assert w1
+            let r_gss = std.bytes.Bytes.new()
+            let (ep2, ok_gss) = l4_read_at_least(move ep1, mut r_gss, 1u64, 1u64, dl)
+            assert ok_gss
+            assert r_gss.byte(0u64) == 'N'
+
+            // 2. Send SSLRequest (len=8, code=0x04d2162f) -> expect 'S'
+            let sslreq: [u8; 8] = [0x00u8, 0x00u8, 0x00u8, 0x08u8, 0x04u8, 0xd2u8, 0x16u8, 0x2fu8]
+            let (ep3, w2) = l4_write_all(move ep2, sslreq, dl)
+            assert w2
+            let r_ssl = std.bytes.Bytes.new()
+            let (ep4, ok_ssl) = l4_read_at_least(move ep3, mut r_ssl, 1u64, 1u64, dl)
+            assert ok_ssl
+            assert r_ssl.byte(0u64) == 'S'
+
+            // 3. Upgrade the same TCP socket to TLS 1.3 and round-trip a startup payload
+            let raw_fd = match move ep4 {
+                .Clear(f) => move f
+                .Tls(s) => {
+                    s.close()
+                    assert false
+                    stop.with(|a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_l4)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_up)
+                    return
+                }
+            }
+            let sname = tls.ServerName.parse("pg.local.test") catch {
+                _ => {
+                    std.sys.Net.close_quiet(move raw_fd)
+                    assert false
+                    stop.with(|a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_l4)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_up)
+                    return
+                }
+            }
+            let cli_cfg = tls.ClientConfig { server_name: sname, roots: trust.clone() }
+            let seed: [u8; 32] = [44u8; 32]
+            let now_ts = std.time.Timestamp { ns: 1_767_225_600i64 * 1_000_000_000i64 }
+            let hs = tls.io.Handshake.client_manual(cli_cfg, move raw_fd, seed, now_ts)
+            let sock = http.Socket.handshake(move hs, dl) catch {
+                _ => {
+                    assert false
+                    stop.with(|a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_l4)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_up)
+                    return
+                }
+            }
+            let send_ok: Option<()> = try sock.write_all(b"PG_STARTUP_OK", dl)
+            assert send_ok is .Some(())
+            let rx = std.bytes.Bytes.new()
+            let _: Option<u64> = try sock.read(mut rx, 64u64, dl)
+            sock.close()
+            let echoed = if (try std.text.from_utf8(rx.into_vec())) is .Ok(s) { s } else { "" }
+            assert echoed == "PG_STARTUP_OK"
+
+            stop.with(|a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_l4)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_up)
+        }
+
+        SharedRuntime {
+            state: move rt_state,
+            tls_server: move rt_tls,
+            ready: move rt_ready,
+            shutting_down: move rt_shut,
+            rr_counter: move rt_rr,
+        }.release()
+        rt.release()
+        std.sync.Shared.release_atomic<bool>(move stop)
+        std.sync.Channel.release<u16>(move up_port_ch)
+        std.sync.Channel.release<u16>(move l4_port_ch)
+    }
+}
+
+test "live_l4_sni_passthrough_routes_two_backends_untouched" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let ca = vaelway.tls.DevCa.generate("Vaelway SNI Test CA") catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let trust = tls.TrustStore.from_pem(std.bytes.of_str(ca.ca_cert_pem).view_of()) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let ch_a = make_tls_client_hello_bytes("a.example.test", trust) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let ch_b = make_tls_client_hello_bytes("b.example.test", trust) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+
+        let port_a_ch = std.sync.Channel.new<u16>(1u64)
+        let port_b_ch = std.sync.Channel.new<u16>(1u64)
+        let l4_port_ch = std.sync.Channel.new<u16>(1u64)
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+
+        let rt = SharedRuntime.new(VaelwayRuntime.new())
+        let rt_state = rt.state.share()
+        let rt_tls = rt.tls_server.share()
+        let rt_ready = rt.ready.share()
+        let rt_shut = rt.shutting_down.share()
+        let rt_rr = rt.rr_counter.share()
+        let listener_cfg = vaelway.core.ListenerConfig {
+            bind: "127.0.0.1:0",
+            protocol: .Tcp,
+            tls: false,
+        }
+
+        scope {
+            let t_a = fork {
+                run_mock_sni_backend(port_a_ch, "a.example.test", "BACKEND_A")
+            }
+            let t_b = fork {
+                run_mock_sni_backend(port_b_ch, "b.example.test", "BACKEND_B")
+            }
+            let port_a = port_a_ch.recv() catch { std.sync.ChannelClosed { .. } => 0u16 }
+            let port_b = port_b_ch.recv() catch { std.sync.ChannelClosed { .. } => 0u16 }
+            assert port_a > 0u16 && port_b > 0u16
+
+            let cfg = vaelway.core.VaelwayConfig.default()
+            cfg.listeners.insert("sni_edge", listener_cfg.clone())
+            cfg.tcp_services.insert(
+                "svc_a",
+                vaelway.core.TcpServiceConfig {
+                    listener: "sni_edge",
+                    mode: .SniPassthrough,
+                    sni: ["a.example.test"],
+                    upstreams: [vaelway.core.UpstreamConfig { address: "127.0.0.1:${port_a}" }],
+                },
+            )
+            cfg.tcp_services.insert(
+                "svc_b",
+                vaelway.core.TcpServiceConfig {
+                    listener: "sni_edge",
+                    mode: .SniPassthrough,
+                    sni: ["b.example.test"],
+                    upstreams: [vaelway.core.UpstreamConfig { address: "127.0.0.1:${port_b}" }],
+                },
+            )
+            let _ = rt.apply_config("boot", move cfg, []) catch {
+                _ => {
+                    assert false
+                    0u64
+                }
+            }
+
+            let t_l4 = fork {
+                run_l4_listener_bg(
+                    l4_port_ch,
+                    rt_state,
+                    rt_tls,
+                    rt_ready,
+                    rt_shut,
+                    rt_rr,
+                    "sni_edge",
+                    listener_cfg,
+                    stop,
+                )
+            }
+            let l4_port = l4_port_ch.recv() catch { std.sync.ChannelClosed { .. } => 0u16 }
+            assert l4_port > 0u16
+
+            let dl = http.read_deadline(std.sys.Clock.now(), 5_000u64)
+
+            // Route ClientHello for a.example.test -> BACKEND_A
+            let fd_a = std.sys.Net.connect(std.sys.SocketAddr.localhost(l4_port), Option<std.os.Timespec>.None) catch {
+                _ => {
+                    assert false
+                    stop.with(|a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_l4)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_a)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_b)
+                    return
+                }
+            }
+            let _ = try std.sys.Net.set_nonblocking(fd_a, true)
+            let (ep_a2, wa) = l4_write_all(L4Endpoint.Clear(move fd_a), ch_a.view_of(), dl)
+            assert wa
+            let rx_a = std.bytes.Bytes.new()
+            let (ep_a3, ok_a) = l4_read_at_least(move ep_a2, mut rx_a, 9u64, 64u64, dl)
+            l4_close_ep(move ep_a3)
+            assert ok_a
+            let tag_a = if (try std.text.from_utf8(rx_a.into_vec())) is .Ok(s) { s } else { "" }
+            assert tag_a == "BACKEND_A"
+
+            // Route ClientHello for b.example.test -> BACKEND_B
+            let fd_b = std.sys.Net.connect(std.sys.SocketAddr.localhost(l4_port), Option<std.os.Timespec>.None) catch {
+                _ => {
+                    assert false
+                    stop.with(|a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_l4)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_a)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_b)
+                    return
+                }
+            }
+            let _ = try std.sys.Net.set_nonblocking(fd_b, true)
+            let (ep_b2, wb) = l4_write_all(L4Endpoint.Clear(move fd_b), ch_b.view_of(), dl)
+            assert wb
+            let rx_b = std.bytes.Bytes.new()
+            let (ep_b3, ok_b) = l4_read_at_least(move ep_b2, mut rx_b, 9u64, 64u64, dl)
+            l4_close_ep(move ep_b3)
+            assert ok_b
+            let tag_b = if (try std.text.from_utf8(rx_b.into_vec())) is .Ok(s) { s } else { "" }
+            assert tag_b == "BACKEND_B"
+
+            stop.with(|a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_l4)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_a)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_b)
+        }
+
+        SharedRuntime {
+            state: move rt_state,
+            tls_server: move rt_tls,
+            ready: move rt_ready,
+            shutting_down: move rt_shut,
+            rr_counter: move rt_rr,
+        }.release()
+        rt.release()
+        std.sync.Shared.release_atomic<bool>(move stop)
+        std.sync.Channel.release<u16>(move port_a_ch)
+        std.sync.Channel.release<u16>(move port_b_ch)
+        std.sync.Channel.release<u16>(move l4_port_ch)
+    }
+}

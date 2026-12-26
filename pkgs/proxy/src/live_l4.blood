@@ -1,0 +1,203 @@
+namespace vaelway.proxy
+
+/// Extracts the lowercase TLS SNI hostname from a TLS `ClientHello` record (RFC 6066),
+/// returning `.None` if `buf` is not a ClientHello, is truncated, or carries no SNI extension.
+pub fn extract_tls_sni(buf: [u8]) -> Option<str> {
+    if buf.len() < 44 {
+        return .None
+    }
+    // TLS record header: content_type=22 (Handshake), legacy_version=0x03xx, length
+    if buf[0] != 0x16u8 || buf[1] != 0x03u8 {
+        return .None
+    }
+    let rec_len: u64 = (buf[3].to_u64() << 8) | buf[4].to_u64()
+    let rec_end: u64 = 5u64 + rec_len
+    let limit: u64 = if rec_end < buf.len() { rec_end } else { buf.len() }
+
+    // Handshake header: msg_type=1 (ClientHello), 3-byte length
+    if limit < 9 || buf[5] != 0x01u8 {
+        return .None
+    }
+    // Skip client_version (2) + random (32) -> offset 43
+    let pos: u64 = 43u64
+    if pos >= limit {
+        return .None
+    }
+    // session_id
+    let sid_len: u64 = buf[pos].to_u64()
+    pos += 1u64 + sid_len
+    if pos + 2u64 > limit {
+        return .None
+    }
+    // cipher_suites
+    let cs_len: u64 = (buf[pos].to_u64() << 8) | buf[pos + 1u64].to_u64()
+    pos += 2u64 + cs_len
+    if pos + 1u64 > limit {
+        return .None
+    }
+    // compression_methods
+    let comp_len: u64 = buf[pos].to_u64()
+    pos += 1u64 + comp_len
+    if pos + 2u64 > limit {
+        return .None
+    }
+    // extensions
+    let ext_total: u64 = (buf[pos].to_u64() << 8) | buf[pos + 1u64].to_u64()
+    pos += 2u64
+    let ext_end: u64 = if pos + ext_total < limit { pos + ext_total } else { limit }
+
+    while pos + 4u64 <= ext_end {
+        let ext_type: u16 = (buf[pos].to_u16() << 8) | buf[pos + 1u64].to_u16()
+        let ext_len: u64 = (buf[pos + 2u64].to_u64() << 8) | buf[pos + 3u64].to_u64()
+        pos += 4u64
+        if pos + ext_len > ext_end {
+            break
+        }
+        if ext_type == 0x0000u16 && ext_len >= 2u64 {
+            let list_len: u64 = (buf[pos].to_u64() << 8) | buf[pos + 1u64].to_u64()
+            let p: u64 = pos + 2u64
+            let list_end: u64 = if p + list_len <= pos + ext_len { p + list_len } else { pos + ext_len }
+            while p + 3u64 <= list_end {
+                let name_type: u8 = buf[p]
+                let name_len: u64 = (buf[p + 1u64].to_u64() << 8) | buf[p + 2u64].to_u64()
+                p += 3u64
+                if p + name_len > list_end {
+                    break
+                }
+                if name_type == 0x00u8 && name_len > 0u64 {
+                    if (try std.text.from_utf8(buf[p..(p + name_len)].to_vec())) is .Ok(host) {
+                        return .Some(vaelway.core.ascii_lower(host.trim()))
+                    }
+                }
+                p += name_len
+            }
+        }
+        pos += ext_len
+    }
+    .None
+}
+
+/// Sets the MySQL `CLIENT_SSL` (`0x0800`) capability bit in a `HandshakeV10` greeting packet
+/// in place. Returns `true` if the packet was a valid `HandshakeV10` greeting and was updated.
+pub fn set_mysql_handshake_v10_client_ssl(mut packet: Vec<u8>) -> bool {
+    if !is_mysql_handshake_v10(packet.view_of()) {
+        return false
+    }
+    // Scan past NUL-terminated server_version starting at byte 5
+    let nul_idx: u64 = 5u64
+    let found = false
+    while nul_idx < packet.len() {
+        if packet[nul_idx] == 0u8 {
+            found = true
+            break
+        }
+        nul_idx += 1u64
+    }
+    if !found {
+        return false
+    }
+    // After NUL: connection_id (4) + auth_plugin_data_part_1 (8) + filler (1) = 13 bytes
+    let cap_off: u64 = nul_idx + 1u64 + 13u64
+    if cap_off + 2u64 > packet.len() {
+        return false
+    }
+    // Lower 16-bit capability flags are little-endian: 0x0800 sets bit 3 of byte cap_off + 1
+    packet[cap_off + 1u64] = packet[cap_off + 1u64] | 0x08u8
+    true
+}
+
+/// Checks whether a TCP service's SNI pattern list matches `sni` (exact or single-label wildcard).
+pub fn tcp_sni_matches(patterns: [str], sni: str) -> bool {
+    let norm = vaelway.core.ascii_lower(sni.trim())
+    if norm.is_empty() {
+        return false
+    }
+    for pat in patterns {
+        let p = vaelway.core.ascii_lower(pat.trim())
+        if p == norm {
+            return true
+        }
+        if p.starts_with("*.") {
+            let suffix = p[1..p.len()]
+            if norm.len() > suffix.len() && norm.ends_with(suffix) {
+                let label = norm[0..(norm.len() - suffix.len())]
+                if !label.is_empty() && !label.contains(".") {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Selects the matching `CompiledTcpService` for `listener_name` and optional `sni`.
+///
+/// - When `sni` is `.Some(host)`, prefers an `SniPassthrough` service whose `sni` list matches
+///   `host` (exact or single-label wildcard), falling back to a non-SNI service on the listener.
+/// - When `sni` is `.None`, returns the first service bound to `listener_name` (or `.None`).
+pub fn select_tcp_service(
+    snapshot: vaelway.core.RuntimeSnapshot,
+    listener_name: str,
+    sni: Option<str>,
+) -> Option<vaelway.core.CompiledTcpService> {
+    let names = snapshot.tcp_services.keys_view()
+    if sni is .Some(host) {
+        for i in 0..names.len() {
+            if snapshot.tcp_services.lookup(names[i]) is .Some(svc) {
+                if svc.listener == listener_name && !svc.sni.is_empty() && tcp_sni_matches(svc.sni.view_of(), host) {
+                    return .Some(move svc)
+                }
+            }
+        }
+    }
+    for i in 0..names.len() {
+        if snapshot.tcp_services.lookup(names[i]) is .Some(svc) {
+            if svc.listener == listener_name && svc.sni.is_empty() {
+                return .Some(move svc)
+            }
+        }
+    }
+    for i in 0..names.len() {
+        if snapshot.tcp_services.lookup(names[i]) is .Some(svc) {
+            if svc.listener == listener_name {
+                return .Some(move svc)
+            }
+        }
+    }
+    .None
+}
+
+/// Returns `true` if `listener_name` has any `SniPassthrough` TCP service registered in `snapshot`.
+pub fn listener_uses_sni_passthrough(
+    snapshot: vaelway.core.RuntimeSnapshot,
+    listener_name: str,
+) -> bool {
+    let names = snapshot.tcp_services.keys_view()
+    for i in 0..names.len() {
+        if snapshot.tcp_services.get_view(names[i]) is .Some(svc) {
+            if svc.listener == listener_name && svc.mode is .SniPassthrough {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Picks a healthy upstream address from `svc.upstreams` using round-robin index `rr_index`.
+pub fn select_tcp_upstream(
+    svc: vaelway.core.CompiledTcpService,
+    health: HealthRegistry,
+    rr_index: u64,
+) -> Option<str> {
+    let healthy: Vec<str> = []
+    for u in svc.upstreams {
+        if health.is_healthy(u.address) {
+            healthy.push(u.address.clone())
+        }
+    }
+    if healthy.is_empty() {
+        return .None
+    }
+    let idx = rr_index % healthy.len()
+    .Some(healthy[idx].clone())
+}

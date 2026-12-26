@@ -1,0 +1,1129 @@
+namespace vaelway.runtime
+
+/// Default maximum concurrent L4 TCP/TLS connections per listener.
+pub const DEFAULT_L4_MAX_CONNS: u64 = 64u64
+
+/// Unified non-blocking L4 transport endpoint (either cleartext TCP `Fd` or `tls.io.Stream`).
+priv linear enum L4Endpoint {
+    Clear(std.os.Fd)
+    Tls(tls.io.Stream)
+}
+
+priv fn l4_register_ep(
+    mut poller: std.sys.Poller,
+    ep: L4Endpoint,
+    token: std.sys.Token,
+    interest: std.sys.Interest,
+) -> bool needs { std.sys.Poll } {
+    let res = match ep {
+        .Clear(fd) => try std.sys.Poll.register_fd(mut poller, fd.borrow(), token, interest)
+        .Tls(stream) => try std.sys.Poll.register_fd(mut poller, stream.borrow_fd(), token, interest)
+    }
+    res is .Ok(())
+}
+
+priv fn l4_modify_ep(
+    mut poller: std.sys.Poller,
+    ep: L4Endpoint,
+    token: std.sys.Token,
+    interest: std.sys.Interest,
+) needs { std.sys.Poll } {
+    let _ = match ep {
+        .Clear(fd) => try std.sys.Poll.modify_fd(mut poller, fd.borrow(), token, interest)
+        .Tls(stream) => try std.sys.Poll.modify_fd(mut poller, stream.borrow_fd(), token, interest)
+    }
+}
+
+priv fn l4_wait_ep(
+    ep: L4Endpoint,
+    interest: std.sys.Interest,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    match ep {
+        .Clear(fd) => l4_wait_fd(fd.borrow(), interest, deadline_ns)
+        .Tls(stream) => l4_wait_fd(stream.borrow_fd(), interest, deadline_ns)
+    }
+}
+
+priv fn L4Endpoint.wants_write(ep: L4Endpoint) -> bool {
+    match ep {
+        .Clear(_) => false
+        .Tls(stream) => stream.wants_write()
+    }
+}
+
+priv fn L4Endpoint.close(move ep: L4Endpoint) needs { std.sys.Net } {
+    match move ep {
+        .Clear(fd) => std.sys.Net.close_quiet(move fd)
+        .Tls(stream) => stream.close()
+    }
+}
+
+priv fn l4_close_ep(move ep: L4Endpoint) needs { std.sys.Net } {
+    match move ep {
+        .Clear(fd) => std.sys.Net.close_quiet(move fd)
+        .Tls(stream) => stream.close()
+    }
+}
+
+/// Non-blocking single-step read result from an `L4Endpoint`.
+@derive(Copy, Eq)
+priv enum L4IoStep {
+    Moved
+    Blocked
+    Eof
+    Failed
+}
+
+priv fn l4_is_would_block(err: std.sys.IoError) -> bool {
+    err.kind is std.sys.IoKind.WouldBlock
+}
+
+priv fn l4_read_step(
+    move ep: L4Endpoint,
+    mut dst: std.bytes.Bytes,
+    max_bytes: u64,
+) -> (L4Endpoint, L4IoStep) needs { std.sys.Net } {
+    match move ep {
+        .Clear(fd) => {
+            match (try std.sys.Net.recv_upto(fd, mut dst, max_bytes)) {
+                .Ok(0u64) => (.Clear(move fd), .Eof)
+                .Ok(_) => (.Clear(move fd), .Moved)
+                .Err(err) => {
+                    let st: L4IoStep = if l4_is_would_block(err) { .Blocked } else { .Failed }
+                    (.Clear(move fd), st)
+                }
+            }
+        }
+        .Tls(stream) => {
+            let (s2, flow) = stream.read(mut dst)
+            let st: L4IoStep = match flow {
+                .Moved { .. } => .Moved
+                .Blocked => .Blocked
+                .Ended => .Eof
+                .Failed(_) => .Failed
+            }
+            (.Tls(move s2), st)
+        }
+    }
+}
+
+priv fn l4_write_step(
+    move ep: L4Endpoint,
+    mut buf: std.bytes.Bytes,
+) -> (L4Endpoint, L4IoStep) needs { std.sys.Net } {
+    match move ep {
+        .Clear(fd) => {
+            if buf.is_empty() {
+                return (.Clear(move fd), .Blocked)
+            }
+            match (try std.sys.Net.send_from(fd, buf, 0u64)) {
+                .Ok(0u64) => (.Clear(move fd), .Failed)
+                .Ok(n) => {
+                    let rem = buf.view_range(n, buf.len()).to_vec()
+                    buf.clear()
+                    buf.push_bytes(rem.view_of())
+                    (.Clear(move fd), .Moved)
+                }
+                .Err(err) => {
+                    let st: L4IoStep = if l4_is_would_block(err) { .Blocked } else { .Failed }
+                    (.Clear(move fd), st)
+                }
+            }
+        }
+        .Tls(stream) => {
+            if !buf.is_empty() {
+                let (s2, flow) = stream.write(buf.view_of())
+                match flow {
+                    .Moved { n } => {
+                        let rem = buf.view_range(n, buf.len()).to_vec()
+                        buf.clear()
+                        buf.push_bytes(rem.view_of())
+                        (.Tls(move s2), .Moved)
+                    }
+                    .Blocked => (.Tls(move s2), .Blocked)
+                    .Ended => (.Tls(move s2), .Eof)
+                    .Failed(_) => (.Tls(move s2), .Failed)
+                }
+            } else if stream.wants_write() {
+                let s = move stream
+                let st: L4IoStep = match s.flush() {
+                    .Done => .Moved
+                    .Pending => .Blocked
+                    .Failed { .. } => .Failed
+                }
+                (.Tls(move s), st)
+            } else {
+                (.Tls(move stream), .Blocked)
+            }
+        }
+    }
+}
+
+/// Polls a single descriptor for `interest` up to `deadline_ns`. Returns `true` if ready before deadline.
+priv fn l4_wait_fd(
+    fd: std.os.BorrowedFd,
+    interest: std.sys.Interest,
+    deadline_ns: u64,
+) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline_ns {
+        return false
+    }
+    let rem_ns = deadline_ns - now
+    let wait_ns = if rem_ns > 100_000_000u64 { 100_000_000u64 } else { rem_ns }
+    let poller_res = try std.sys.Poll.open()
+    let .Ok(poller) = move poller_res else {
+        return false
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    if (try std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: 1u64 }, interest)) is .Err(_) {
+        return false
+    }
+    let evs: Vec<std.sys.PollEvent> = []
+    let n_res = try std.sys.Poll.wait(mut poller, mut evs, Option<u64>.Some(wait_ns))
+    match n_res {
+        .Ok(n) => n > 0u64
+        .Err(_) => false
+    }
+}
+
+/// Reads at least `min_bytes` (up to `max_bytes`) from a non-blocking `L4Endpoint` before `deadline_ns`.
+priv fn l4_read_at_least(
+    move ep: L4Endpoint,
+    mut buf: std.bytes.Bytes,
+    min_bytes: u64,
+    max_bytes: u64,
+    deadline_ns: u64,
+) -> (L4Endpoint, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cur = move ep
+    loop {
+        if buf.len() >= min_bytes {
+            return (move cur, true)
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            return (move cur, false)
+        }
+        let room = if max_bytes > buf.len() { max_bytes - buf.len() } else { 0u64 }
+        if room == 0u64 {
+            return (move cur, buf.len() >= min_bytes)
+        }
+        let (next_ep, step) = l4_read_step(move cur, mut buf, room)
+        cur = move next_ep
+        match step {
+            .Moved => continue
+            .Blocked => {
+                let want = if cur.wants_write() {
+                    std.sys.Interest.of(std.sys.InterestFlag.Readable).with(std.sys.InterestFlag.Writable)
+                } else {
+                    std.sys.Interest.of(std.sys.InterestFlag.Readable)
+                }
+                let _ = l4_wait_ep(cur, want, deadline_ns)
+            }
+            .Eof | .Failed => return (move cur, buf.len() >= min_bytes)
+        }
+    }
+}
+
+/// Writes all of `data` to a non-blocking `L4Endpoint` before `deadline_ns`.
+priv fn l4_write_all(
+    move ep: L4Endpoint,
+    data: [u8],
+    deadline_ns: u64,
+) -> (L4Endpoint, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cur = move ep
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(data)
+    loop {
+        if out.is_empty() && !cur.wants_write() {
+            return (move cur, true)
+        }
+        if std.sys.Clock.now() >= deadline_ns {
+            return (move cur, false)
+        }
+        let (next_ep, step) = l4_write_step(move cur, mut out)
+        cur = move next_ep
+        match step {
+            .Moved => continue
+            .Blocked => {
+                let _ = l4_wait_ep(cur, std.sys.Interest.of(std.sys.InterestFlag.Writable), deadline_ns)
+            }
+            .Eof | .Failed => return (move cur, false)
+        }
+    }
+}
+
+/// Drives a server-side TLS 1.3 handshake on `fd` with optional `pre_read` bytes (used by
+/// PG17 direct TLS), without holding any runtime mutex during network I/O.
+priv fn drive_server_tls_handshake(
+    move fd: std.os.Fd,
+    pre_read: [u8],
+    rt: SharedRuntime,
+    deadline_ns: u64,
+) -> Option<tls.io.Stream> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    let .Ok(seed_vec) = (try std.sys.Random.bytes(32u64)) else {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        if i < seed_vec.len() {
+            seed[i] = seed_vec[i]
+        }
+    }
+    let hs_opt = rt.start_tls_handshake(seed)
+    let .Some(hs_init) = move hs_opt else {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(pre_read)
+    let tx = std.bytes.Bytes.new()
+    let hs = move hs_init
+
+    loop {
+        if std.sys.Clock.now() >= deadline_ns {
+            let _ = hs.abort()
+            std.sys.Net.close_quiet(move fd)
+            return .None
+        }
+        let step_res = try hs.step(mut rx, mut tx)
+        match move step_res {
+            .Ok(tls.ServerProgress.Established { session, peer }) => {
+                let wire = tls.io.Wire.new(move fd)
+                if !rx.is_empty() {
+                    wire.queue_read(rx.view_of())
+                }
+                if !tx.is_empty() {
+                    wire.queue_write(tx.view_of())
+                }
+                let stream = tls.io.Stream.from_session(move wire, move session, peer.alpn)
+                // Flush server Finished / handshake flight
+                loop {
+                    if !stream.wants_write() {
+                        break
+                    }
+                    if std.sys.Clock.now() >= deadline_ns {
+                        stream.close()
+                        return .None
+                    }
+                    match stream.flush() {
+                        .Done => break
+                        .Pending => {
+                            let _ = l4_wait_fd(
+                                stream.borrow_fd(),
+                                std.sys.Interest.of(std.sys.InterestFlag.Writable),
+                                deadline_ns,
+                            )
+                        }
+                        .Failed { .. } => {
+                            stream.close()
+                            return .None
+                        }
+                    }
+                }
+                return .Some(move stream)
+            }
+            .Ok(tls.ServerProgress.NeedMore { hs: next_hs }) => {
+                hs = move next_hs
+                // Flush any queued server handshake flight first
+                while !tx.is_empty() {
+                    if std.sys.Clock.now() >= deadline_ns {
+                        let _ = hs.abort()
+                        std.sys.Net.close_quiet(move fd)
+                        return .None
+                    }
+                    match (try std.sys.Net.send_from(fd, tx, 0u64)) {
+                        .Ok(0u64) => {
+                            let _ = hs.abort()
+                            std.sys.Net.close_quiet(move fd)
+                            return .None
+                        }
+                        .Ok(n) => {
+                            let rem = tx.view_range(n, tx.len()).to_vec()
+                            tx.clear()
+                            tx.push_bytes(rem.view_of())
+                        }
+                        .Err(err) => {
+                            if l4_is_would_block(err) {
+                                let _ = l4_wait_fd(
+                                    fd.borrow(),
+                                    std.sys.Interest.of(std.sys.InterestFlag.Writable),
+                                    deadline_ns,
+                                )
+                            } else {
+                                let _ = hs.abort()
+                                std.sys.Net.close_quiet(move fd)
+                                return .None
+                            }
+                        }
+                    }
+                }
+                // Read more client handshake bytes
+                match (try std.sys.Net.recv_upto(fd, mut rx, 16_384u64)) {
+                    .Ok(0u64) => {
+                        let _ = hs.abort()
+                        std.sys.Net.close_quiet(move fd)
+                        return .None
+                    }
+                    .Ok(_) => continue
+                    .Err(err) => {
+                        if l4_is_would_block(err) {
+                            let _ = l4_wait_fd(
+                                fd.borrow(),
+                                std.sys.Interest.of(std.sys.InterestFlag.Readable),
+                                deadline_ns,
+                            )
+                        } else {
+                            let _ = hs.abort()
+                            std.sys.Net.close_quiet(move fd)
+                            return .None
+                        }
+                    }
+                }
+            }
+            .Err(_) => {
+                // Flush any alert bytes best-effort before closing
+                if !tx.is_empty() {
+                    let _ = try std.sys.Net.send_from(fd, tx, 0u64)
+                }
+                std.sys.Net.close_quiet(move fd)
+                return .None
+            }
+        }
+    }
+}
+
+priv fn host_from_upstream_addr(addr: str) -> str {
+    let trimmed = addr.trim()
+    if trimmed.starts_with("[") {
+        if (try trimmed.find("]")) is .Ok(idx) {
+            return trimmed[1..idx].clone()
+        }
+    }
+    if (try trimmed.find(":")) is .Ok(idx) {
+        return trimmed[0..idx].clone()
+    }
+    trimmed.clone()
+}
+
+/// Connects to an L4 upstream backend (plaintext TCP or optional client TLS via `upstream_tls`).
+priv fn connect_l4_upstream(
+    upstream_addr: str,
+    upstream_tls: vaelway.core.UpstreamTlsConfig,
+    connect_timeout_ms: u64,
+) -> Option<L4Endpoint> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let sock_addr = std.sys.SocketAddr.parse(upstream_addr) catch {
+        std.Malformed { .. } => return .None
+    }
+    let timeout_ms = if connect_timeout_ms == 0u64 { 5_000u64 } else { connect_timeout_ms }
+    let deadline_ns = http.read_deadline(std.sys.Clock.now(), timeout_ms)
+    let ts = std.os.Timespec {
+        sec: (timeout_ms / 1_000u64).to_i64(),
+        nsec: ((timeout_ms % 1_000u64) * 1_000_000u64).to_i64(),
+    }
+    let fd_res = try std.sys.Net.connect(sock_addr, Option<std.os.Timespec>.Some(ts))
+    let .Ok(fd) = move fd_res else {
+        return .None
+    }
+    let _ = try std.sys.Net.set_nonblocking(fd, true)
+
+    if !upstream_tls.enabled {
+        return .Some(.Clear(move fd))
+    }
+
+    let trust_res: Result<tls.TrustStore, tls.Error> = match upstream_tls.ca_pem {
+        .Some(pem) => try tls.TrustStore.from_pem(std.bytes.of_str(pem).view_of())
+        .None => try tls.TrustStore.system()
+    }
+    let .Ok(trust) = trust_res else {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let sni_str = match upstream_tls.server_name {
+        .Some(s) => s.clone()
+        .None => host_from_upstream_addr(upstream_addr)
+    }
+    let sname_res = try tls.ServerName.parse(sni_str)
+    let .Ok(sname) = sname_res else {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let .Ok(seed_vec) = (try std.sys.Random.bytes(32u64)) else {
+        std.sys.Net.close_quiet(move fd)
+        return .None
+    }
+    let seed: [u8; 32] = [0u8; 32]
+    for i in 0u64..32u64 {
+        if i < seed_vec.len() {
+            seed[i] = seed_vec[i]
+        }
+    }
+    let cfg = tls.ClientConfig {
+        server_name: sname,
+        roots: trust,
+    }
+    let now_ts = std.time.Timestamp { ns: 1_767_225_600i64 * 1_000_000_000i64 }
+    let hs = tls.io.Handshake.client_manual(cfg, move fd, seed, now_ts)
+    loop {
+        if std.sys.Clock.now() >= deadline_ns {
+            hs.close()
+            return .None
+        }
+        match (try hs.advance()) {
+            .Ok(tls.io.Drive.Open { stream }) => return .Some(.Tls(move stream))
+            .Ok(tls.io.Drive.Waiting { hs: next_hs }) => {
+                hs = move next_hs
+                let interest = if hs.wants_write() {
+                    std.sys.Interest.of(std.sys.InterestFlag.Readable).with(std.sys.InterestFlag.Writable)
+                } else {
+                    std.sys.Interest.of(std.sys.InterestFlag.Readable)
+                }
+                let _ = l4_wait_fd(hs.borrow_fd(), interest, deadline_ns)
+            }
+            .Err(_) => return .None
+        }
+    }
+}
+
+/// Non-blocking bidirectional byte relay between `client` and `upstream` using a single
+/// `std.sys.Poller`, enforcing `idle_timeout_ms` and `rt.is_shutting_down()`.
+priv fn relay_bidirectional(
+    move client: L4Endpoint,
+    move upstream: L4Endpoint,
+    rt: SharedRuntime,
+    idle_timeout_ms: u64,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let cli = move client
+    let up = move upstream
+    let poller_res = try std.sys.Poll.open()
+    let .Ok(poller) = move poller_res else {
+        cli.close()
+        up.close()
+        return
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+
+    let r_int = std.sys.Interest.of(std.sys.InterestFlag.Readable)
+    if !l4_register_ep(mut poller, cli, std.sys.Token { raw: 1u64 }, r_int) {
+        cli.close()
+        up.close()
+        return
+    }
+    if !l4_register_ep(mut poller, up, std.sys.Token { raw: 2u64 }, r_int) {
+        cli.close()
+        up.close()
+        return
+    }
+
+    let c2u = std.bytes.Bytes.new()
+    let u2c = std.bytes.Bytes.new()
+    let cli_eof = false
+    let up_eof = false
+    let idle_ns: u64 = (if idle_timeout_ms == 0u64 { 60_000u64 } else { idle_timeout_ms }) * 1_000_000u64
+    let last_activity = std.sys.Clock.now()
+    let events: Vec<std.sys.PollEvent> = []
+
+    loop {
+        if rt.is_shutting_down() {
+            break
+        }
+        let made_progress = false
+
+        // 1. Drain c2u -> upstream
+        if !c2u.is_empty() || up.wants_write() {
+            let (u_next, st) = l4_write_step(move up, mut c2u)
+            up = move u_next
+            if st is .Moved {
+                made_progress = true
+            } else if st is .Failed || st is .Eof {
+                break
+            }
+        }
+
+        // 2. Drain u2c -> client
+        if !u2c.is_empty() || cli.wants_write() {
+            let (c_next, st) = l4_write_step(move cli, mut u2c)
+            cli = move c_next
+            if st is .Moved {
+                made_progress = true
+            } else if st is .Failed || st is .Eof {
+                break
+            }
+        }
+
+        // 3. Read client -> c2u
+        if !cli_eof && c2u.len() < 65_536u64 {
+            let (c_next, st) = l4_read_step(move cli, mut c2u, 65_536u64 - c2u.len())
+            cli = move c_next
+            match st {
+                .Moved => made_progress = true
+                .Eof => cli_eof = true
+                .Failed => break
+                .Blocked => ()
+            }
+        }
+
+        // 4. Read upstream -> u2c
+        if !up_eof && u2c.len() < 65_536u64 {
+            let (u_next, st) = l4_read_step(move up, mut u2c, 65_536u64 - u2c.len())
+            up = move u_next
+            match st {
+                .Moved => made_progress = true
+                .Eof => up_eof = true
+                .Failed => break
+                .Blocked => ()
+            }
+        }
+
+        if made_progress {
+            last_activity = std.sys.Clock.now()
+            continue
+        }
+
+        if (cli_eof && c2u.is_empty()) || (up_eof && u2c.is_empty()) {
+            break
+        }
+
+        let now = std.sys.Clock.now()
+        if now >= last_activity + idle_ns {
+            break
+        }
+
+        let cli_int = if !u2c.is_empty() || cli.wants_write() {
+            std.sys.Interest.of(std.sys.InterestFlag.Readable).with(std.sys.InterestFlag.Writable)
+        } else {
+            std.sys.Interest.of(std.sys.InterestFlag.Readable)
+        }
+        let up_int = if !c2u.is_empty() || up.wants_write() {
+            std.sys.Interest.of(std.sys.InterestFlag.Readable).with(std.sys.InterestFlag.Writable)
+        } else {
+            std.sys.Interest.of(std.sys.InterestFlag.Readable)
+        }
+        l4_modify_ep(mut poller, cli, std.sys.Token { raw: 1u64 }, cli_int)
+        l4_modify_ep(mut poller, up, std.sys.Token { raw: 2u64 }, up_int)
+        let _ = try std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(50_000_000u64))
+    }
+
+    cli.close()
+    up.close()
+}
+
+/// Snapshot lookup result for an incoming L4 connection (released before any I/O).
+priv struct L4ResolvedTarget {
+    pub service: vaelway.core.CompiledTcpService
+    pub upstream_addr: str
+}
+
+priv fn resolve_l4_target(
+    rt: SharedRuntime,
+    listener_name: str,
+    sni: Option<str>,
+) -> Option<L4ResolvedTarget> {
+    let seq = rt.next_request_seq()
+    rt.state.with_mutex(|mut st: RuntimeState| -> Option<L4ResolvedTarget> {
+        let .Some(ag) = st.runtime.engine.active else {
+            return .None
+        }
+        let .Some(svc) = vaelway.proxy.select_tcp_service(ag.snapshot, listener_name, sni) else {
+            return .None
+        }
+        let .Some(addr) = vaelway.proxy.select_tcp_upstream(svc, ag.health, seq) else {
+            return .None
+        }
+        .Some(L4ResolvedTarget { service: svc, upstream_addr: addr })
+    })
+}
+
+priv fn listener_is_sni_passthrough(rt: SharedRuntime, listener_name: str) -> bool {
+    rt.state.with_mutex(|mut st: RuntimeState| -> bool {
+        let .Some(ag) = st.runtime.engine.active else {
+            return false
+        }
+        vaelway.proxy.listener_uses_sni_passthrough(ag.snapshot, listener_name)
+    })
+}
+
+/// Reads a single MySQL packet (4-byte header + payload <= 64 KiB) from `ep`.
+priv fn read_mysql_packet(
+    move ep: L4Endpoint,
+    mut scratch: std.bytes.Bytes,
+    deadline_ns: u64,
+) -> (L4Endpoint, Option<Vec<u8>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let (ep1, ok_hdr) = l4_read_at_least(move ep, mut scratch, 4u64, 65_540u64, deadline_ns)
+    if !ok_hdr {
+        return (move ep1, .None)
+    }
+    let .Some(payload_len) = vaelway.proxy.mysql_pre_auth_packet_len(scratch.view_range(0u64, 4u64)) else {
+        return (move ep1, .None)
+    }
+    let total = 4u64 + payload_len.to_u64()
+    let (ep2, ok_body) = l4_read_at_least(move ep1, mut scratch, total, total, deadline_ns)
+    if !ok_body {
+        return (move ep2, .None)
+    }
+    let pkt = scratch.view_range(0u64, total).to_vec()
+    let rem = scratch.view_range(total, scratch.len()).to_vec()
+    scratch.clear()
+    scratch.push_bytes(rem.view_of())
+    (move ep2, .Some(move pkt))
+}
+
+/// Handles a single L4 MySQL connection (greeting `CLIENT_SSL`, optional 36-byte `SSLRequest`,
+/// auth-phase sequence ID translation capped at 16 rounds, then raw relay).
+priv fn handle_l4_mysql(
+    move client_fd: std.os.Fd,
+    rt: SharedRuntime,
+    target: L4ResolvedTarget,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let up_opt = connect_l4_upstream(
+        target.upstream_addr,
+        target.service.upstream_tls,
+        target.service.connect_timeout_ms,
+    )
+    let .Some(up_ep) = move up_opt else {
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+    let hs_deadline = http.read_deadline(std.sys.Clock.now(), 10_000u64)
+    let up_buf = std.bytes.Bytes.new()
+    let (up_ep2, greet_opt) = read_mysql_packet(move up_ep, mut up_buf, hs_deadline)
+    let .Some(greeting) = move greet_opt else {
+        up_ep2.close()
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+    if !vaelway.proxy.set_mysql_handshake_v10_client_ssl(mut greeting) {
+        up_ep2.close()
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+
+    let cli_ep = L4Endpoint.Clear(move client_fd)
+    let (cli_ep2, sent_greet) = l4_write_all(move cli_ep, greeting.view_of(), hs_deadline)
+    if !sent_greet {
+        cli_ep2.close()
+        up_ep2.close()
+        return
+    }
+
+    let cli_buf = std.bytes.Bytes.new()
+    let (cli_ep3, first_opt) = read_mysql_packet(move cli_ep2, mut cli_buf, hs_deadline)
+    let .Some(first_pkt) = move first_opt else {
+        cli_ep3.close()
+        up_ep2.close()
+        return
+    }
+
+    if vaelway.proxy.is_mysql_ssl_request(first_pkt.view_of()) {
+        // Upgrade client connection to TLS
+        let raw_cli_fd = match move cli_ep3 {
+            .Clear(fd) => move fd
+            .Tls(s) => {
+                s.close()
+                up_ep2.close()
+                return
+            }
+        }
+        let tls_opt = drive_server_tls_handshake(move raw_cli_fd, cli_buf.view_of(), rt, hs_deadline)
+        let .Some(tls_stream) = move tls_opt else {
+            up_ep2.close()
+            return
+        }
+        let cli_tls = L4Endpoint.Tls(move tls_stream)
+        let up_cur = move up_ep2
+        let c_scratch = std.bytes.Bytes.new()
+        let u_scratch = move up_buf
+        let seq_state = vaelway.proxy.MysqlStarttlsSeqState.new()
+
+        // Auth-phase packet relay with sequence ID adjustment (cap 16 rounds)
+        while seq_state.in_auth && seq_state.rounds < vaelway.proxy.MYSQL_MAX_AUTH_ROUNDS {
+            let auth_dl = http.read_deadline(std.sys.Clock.now(), 10_000u64)
+            let (c_next, cpkt_opt) = read_mysql_packet(move cli_tls, mut c_scratch, auth_dl)
+            cli_tls = move c_next
+            let .Some(cpkt) = move cpkt_opt else {
+                cli_tls.close()
+                up_cur.close()
+                return
+            }
+            cpkt[3] = seq_state.client_to_backend(cpkt[3])
+            let (u_next, u_ok) = l4_write_all(move up_cur, cpkt.view_of(), auth_dl)
+            up_cur = move u_next
+            if !u_ok {
+                cli_tls.close()
+                up_cur.close()
+                return
+            }
+
+            let (u_next2, upkt_opt) = read_mysql_packet(move up_cur, mut u_scratch, auth_dl)
+            up_cur = move u_next2
+            let .Some(upkt) = move upkt_opt else {
+                cli_tls.close()
+                up_cur.close()
+                return
+            }
+            let is_terminal = upkt.len() >= 5u64 && (upkt[4] == 0x00u8 || upkt[4] == 0xFFu8)
+            upkt[3] = seq_state.backend_to_client(upkt[3])
+            if is_terminal {
+                seq_state.complete_auth()
+            }
+            let (c_next2, c_ok) = l4_write_all(move cli_tls, upkt.view_of(), auth_dl)
+            cli_tls = move c_next2
+            if !c_ok {
+                cli_tls.close()
+                up_cur.close()
+                return
+            }
+        }
+        relay_bidirectional(move cli_tls, move up_cur, rt, target.service.idle_timeout_ms)
+    } else {
+        if target.service.require_tls {
+            cli_ep3.close()
+            up_ep2.close()
+            return
+        }
+        let (up_ep3, ok_fwd) = l4_write_all(move up_ep2, first_pkt.view_of(), hs_deadline)
+        if !ok_fwd {
+            cli_ep3.close()
+            up_ep3.close()
+            return
+        }
+        relay_bidirectional(move cli_ep3, move up_ep3, rt, target.service.idle_timeout_ms)
+    }
+}
+
+/// Handles a single L4 Postgres connection (`GSSENCRequest` -> `'N'` max 2, `SSLRequest` -> `'S'`
+/// + TLS, PG17 direct TLS `0x16` requiring ALPN `"postgresql"`, or cleartext startup).
+priv fn handle_l4_postgres(
+    move client_fd: std.os.Fd,
+    rt: SharedRuntime,
+    target: L4ResolvedTarget,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let hs_deadline = http.read_deadline(std.sys.Clock.now(), 10_000u64)
+    let pg_state = vaelway.proxy.PostgresHandshakeState.new()
+    let cli_ep = L4Endpoint.Clear(move client_fd)
+    let pre_buf = std.bytes.Bytes.new()
+    let upgraded_tls = false
+    let direct_tls = false
+
+    loop {
+        let (ep1, ok1) = l4_read_at_least(move cli_ep, mut pre_buf, 1u64, 8_192u64, hs_deadline)
+        cli_ep = move ep1
+        if !ok1 {
+            cli_ep.close()
+            return
+        }
+        if pre_buf.byte(0u64) == 0x16u8 {
+            direct_tls = true
+            break
+        }
+        let (ep2, ok8) = l4_read_at_least(move cli_ep, mut pre_buf, 8u64, 8_192u64, hs_deadline)
+        cli_ep = move ep2
+        if !ok8 {
+            cli_ep.close()
+            return
+        }
+        let kind = vaelway.proxy.classify_postgres_prefix(pre_buf.view_of())
+        match kind {
+            .GssEncRequest => {
+                if !pg_state.allow_gssenc() {
+                    cli_ep.close()
+                    return
+                }
+                let rem = pre_buf.view_range(8u64, pre_buf.len()).to_vec()
+                pre_buf.clear()
+                pre_buf.push_bytes(rem.view_of())
+                let (ep3, wrote_n) = l4_write_all(move cli_ep, b"N", hs_deadline)
+                cli_ep = move ep3
+                if !wrote_n {
+                    cli_ep.close()
+                    return
+                }
+            }
+            .SslRequest => {
+                let rem = pre_buf.view_range(8u64, pre_buf.len()).to_vec()
+                pre_buf.clear()
+                pre_buf.push_bytes(rem.view_of())
+                let (ep3, wrote_s) = l4_write_all(move cli_ep, b"S", hs_deadline)
+                cli_ep = move ep3
+                if !wrote_s {
+                    cli_ep.close()
+                    return
+                }
+                upgraded_tls = true
+                break
+            }
+            .DirectTls => {
+                direct_tls = true
+                break
+            }
+            .Cleartext => break
+        }
+    }
+
+    let final_cli: L4Endpoint = if upgraded_tls || direct_tls {
+        let raw_fd = match move cli_ep {
+            .Clear(fd) => move fd
+            .Tls(s) => {
+                s.close()
+                return
+            }
+        }
+        let stream_opt = drive_server_tls_handshake(move raw_fd, pre_buf.view_of(), rt, hs_deadline)
+        let .Some(stream) = move stream_opt else {
+            return
+        }
+        if direct_tls && stream.alpn() != .Some("postgresql") {
+            stream.close()
+            return
+        }
+        pre_buf.clear()
+        L4Endpoint.Tls(move stream)
+    } else {
+        if target.service.require_tls {
+            cli_ep.close()
+            return
+        }
+        move cli_ep
+    }
+
+    let up_opt = connect_l4_upstream(
+        target.upstream_addr,
+        target.service.upstream_tls,
+        target.service.connect_timeout_ms,
+    )
+    let .Some(up_ep) = move up_opt else {
+        final_cli.close()
+        return
+    }
+    let up_ready = if !pre_buf.is_empty() {
+        let (u2, ok_pre) = l4_write_all(move up_ep, pre_buf.view_of(), hs_deadline)
+        if !ok_pre {
+            final_cli.close()
+            u2.close()
+            return
+        }
+        move u2
+    } else {
+        move up_ep
+    }
+    relay_bidirectional(move final_cli, move up_ready, rt, target.service.idle_timeout_ms)
+}
+
+/// Handles one accepted L4 connection across all 5 modes (`Raw`, `SniPassthrough`, `Redis`,
+/// `Postgres`, `Mysql`).
+priv fn handle_l4_connection(
+    move client_fd: std.os.Fd,
+    move rt: SharedRuntime,
+    listener_name: str,
+    listener: vaelway.core.ListenerConfig,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    defer rt.release()
+    let _ = try std.sys.Net.set_nonblocking(client_fd, true)
+
+    // SNI passthrough mode peeks ClientHello first so we can route by SNI and replay verbatim.
+    if listener_is_sni_passthrough(rt, listener_name) {
+        let dl = http.read_deadline(std.sys.Clock.now(), 10_000u64)
+        let cli_ep = L4Endpoint.Clear(move client_fd)
+        let peek_buf = std.bytes.Bytes.new()
+        let (cli_ep2, ok_hdr) = l4_read_at_least(move cli_ep, mut peek_buf, 5u64, 16_384u64, dl)
+        if !ok_hdr || peek_buf.byte(0u64) != 0x16u8 {
+            cli_ep2.close()
+            return
+        }
+        let rec_len: u64 = (peek_buf.byte(3u64).to_u64() << 8) | peek_buf.byte(4u64).to_u64()
+        let want_len: u64 = if 5u64 + rec_len > 16_384u64 { 16_384u64 } else { 5u64 + rec_len }
+        let (cli_ep3, ok_rec) = l4_read_at_least(move cli_ep2, mut peek_buf, want_len, 16_384u64, dl)
+        if !ok_rec {
+            cli_ep3.close()
+            return
+        }
+        let sni = vaelway.proxy.extract_tls_sni(peek_buf.view_of())
+        let .Some(target) = resolve_l4_target(rt, listener_name, sni) else {
+            cli_ep3.close()
+            return
+        }
+        let up_opt = connect_l4_upstream(
+            target.upstream_addr,
+            target.service.upstream_tls,
+            target.service.connect_timeout_ms,
+        )
+        let .Some(up_ep) = move up_opt else {
+            cli_ep3.close()
+            return
+        }
+        let (up_ep2, ok_replay) = l4_write_all(move up_ep, peek_buf.view_of(), dl)
+        if !ok_replay {
+            cli_ep3.close()
+            up_ep2.close()
+            return
+        }
+        relay_bidirectional(move cli_ep3, move up_ep2, rt, target.service.idle_timeout_ms)
+        return
+    }
+
+    let .Some(target) = resolve_l4_target(rt, listener_name, .None) else {
+        std.sys.Net.close_quiet(move client_fd)
+        return
+    }
+
+    match target.service.mode {
+        .Postgres => handle_l4_postgres(move client_fd, rt, target)
+        .Mysql => handle_l4_mysql(move client_fd, rt, target)
+        .Raw | .Redis | .SniPassthrough => {
+            let hs_dl = http.read_deadline(std.sys.Clock.now(), 10_000u64)
+            let cli_ep: L4Endpoint = if listener.tls {
+                let stream_opt = drive_server_tls_handshake(move client_fd, b"", rt, hs_dl)
+                let .Some(stream) = move stream_opt else {
+                    return
+                }
+                L4Endpoint.Tls(move stream)
+            } else {
+                L4Endpoint.Clear(move client_fd)
+            }
+            let up_opt = connect_l4_upstream(
+                target.upstream_addr,
+                target.service.upstream_tls,
+                target.service.connect_timeout_ms,
+            )
+            let .Some(up_ep) = move up_opt else {
+                cli_ep.close()
+                return
+            }
+            relay_bidirectional(move cli_ep, move up_ep, rt, target.service.idle_timeout_ms)
+        }
+    }
+}
+
+priv fn l4_worker_loop(
+    conn_ch: std.sync.Channel<std.os.Fd>,
+    state: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    tls_server: std.sync.Shared<std.sync.Mutex<TlsServerSlot>>,
+    ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    shutting_down: std.sync.Shared<std.sync.Atomic<bool>>,
+    rr_counter: std.sync.Shared<std.sync.Atomic<u64>>,
+    listener_name: str,
+    listener: vaelway.core.ListenerConfig,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+    let rt = SharedRuntime.from_shared_parts(state, tls_server, ready, shutting_down, rr_counter)
+    defer rt.release()
+    loop {
+        let fd_res = try conn_ch.recv()
+        let .Ok(conn_fd) = move fd_res else {
+            break
+        }
+        handle_l4_connection(move conn_fd, rt.share(), listener_name, listener)
+    }
+}
+
+/// Binds a non-blocking TCP listener socket for an L4 listener (`:5432`, `:6379`, `:0`, etc.),
+/// returning `(listener_fd, bound_port)`.
+pub fn bind_l4_listener(
+    bind_str: str,
+) -> (std.os.Fd, u16) needs { std.sys.Net } fails { vaelway.core.VaelwayError } {
+    bind_tls_listener(bind_str)?
+}
+
+/// Runs a live L4 TCP/TLS listener accept loop with bounded concurrency (`<= 64`) and clean
+/// shutdown polling via `stop` or `rt.is_shutting_down()`.
+pub fn run_l4_listener(
+    move listener_fd: std.os.Fd,
+    rt: SharedRuntime,
+    listener_name: str,
+    listener: vaelway.core.ListenerConfig,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} fails { vaelway.core.VaelwayError } {
+    defer std.sys.Net.close_quiet(move listener_fd)
+    let max_conns: u64 = match listener.max_connections {
+        .Some(c) => if c > 0u64 && c < DEFAULT_L4_MAX_CONNS { c } else { DEFAULT_L4_MAX_CONNS }
+        .None => DEFAULT_L4_MAX_CONNS
+    }
+    let worker_count: u64 = if max_conns < 8u64 { max_conns } else { 8u64 }
+    let poller = std.sys.Poll.open() catch {
+        std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("failed to open poller for L4 listener")
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    std.sys.Poll.register_fd(
+        mut poller,
+        listener_fd.borrow(),
+        std.sys.Token { raw: 1u64 },
+        std.sys.Interest.of(std.sys.InterestFlag.Readable),
+    ) catch {
+        std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("failed to register L4 listener on poller")
+    }
+
+    let conn_ch = std.sync.Channel.new<std.os.Fd>(max_conns)
+    let events: Vec<std.sys.PollEvent> = []
+    let rt_state = rt.state.share()
+    let rt_tls = rt.tls_server.share()
+    let rt_ready = rt.ready.share()
+    let rt_shut = rt.shutting_down.share()
+    let rt_rr = rt.rr_counter.share()
+
+    scope {
+        let workers: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+        let i: u64 = 0u64
+        while i < worker_count {
+            workers.push(fork {
+                l4_worker_loop(
+                    conn_ch,
+                    rt_state,
+                    rt_tls,
+                    rt_ready,
+                    rt_shut,
+                    rt_rr,
+                    listener_name,
+                    listener,
+                )
+            })
+            i += 1u64
+        }
+
+        loop {
+            let should_stop = rt.is_shutting_down()
+                || stop.with(|a: std.sync.Atomic<bool>| -> bool { a.load(std.sync.Ordering.Acquire) })
+            if should_stop {
+                break
+            }
+            let _ = try std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(50_000_000u64))
+            if events.is_empty() {
+                continue
+            }
+            loop {
+                let acc_res = try std.sys.Net.accept_nonblocking(listener_fd)
+                let .Ok(conn_fd) = move acc_res else {
+                    break
+                }
+                match conn_ch.try_send(move conn_fd) {
+                    .Ok(()) => ()
+                    .Err(std.sync.SendError.Full { item }) => std.sys.Net.close_quiet(move item)
+                    .Err(std.sync.SendError.Closed { item }) => std.sys.Net.close_quiet(move item)
+                }
+            }
+        }
+        conn_ch.close()
+        Vec.drain_with(move workers, |move t: std.tasks.Task<(), std.tasks.NoError>| {
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t)
+        })
+    }
+
+    SharedRuntime {
+        state: move rt_state,
+        tls_server: move rt_tls,
+        ready: move rt_ready,
+        shutting_down: move rt_shut,
+        rr_counter: move rt_rr,
+    }.release()
+    std.sync.Channel.close_drain<std.os.Fd>(move conn_ch, |move fd: std.os.Fd| {
+        std.sys.Net.close_quiet(move fd)
+    })
+}
