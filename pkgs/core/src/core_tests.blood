@@ -196,3 +196,170 @@ test "ip_list_store_ttl_prune_and_filter_precedence" {
     assert pruned == 1
     assert evaluate_ip_filter(filter, store, banned_ip)
 }
+
+test "validation_rejects_split_half_catch_all_cidrs" {
+    // Split-half catch-all on ip_lists rejected when allow_catch_all = false
+    let cfg = VaelwayConfig.default()
+    cfg.ip_lists.insert(
+        "all_v4",
+        .Inline {
+            cidrs: ["0.0.0.0/1", "128.0.0.0/1"],
+            allow_catch_all: false,
+        },
+    )
+    let issues = cfg.validate()
+    assert !issues.is_empty()
+
+    // Allowed when allow_catch_all = true
+    let cfg_ok = VaelwayConfig.default()
+    cfg_ok.ip_lists.insert(
+        "all_v4",
+        .Inline {
+            cidrs: ["0.0.0.0/1", "128.0.0.0/1"],
+            allow_catch_all: true,
+        },
+    )
+    assert cfg_ok.validate().is_empty()
+
+    // Split-half catch-all on listener proxy_protocol.trusted_cidrs rejected
+    let cfg_pp = VaelwayConfig.default()
+    cfg_pp.listeners.insert(
+        "http",
+        ListenerConfig {
+            bind: "0.0.0.0:80",
+            protocol: .Http,
+            proxy_protocol: ProxyProtocolInboundConfig {
+                enabled: true,
+                trusted_cidrs: ["0.0.0.0/1", "128.0.0.0/1"],
+            },
+        },
+    )
+    assert !cfg_pp.validate().is_empty()
+}
+
+test "validation_rejects_ambiguous_non_sni_tcp_listeners" {
+    let cfg = VaelwayConfig.default()
+    cfg.listeners.insert("tcp5432", ListenerConfig { bind: "0.0.0.0:5432", protocol: .Tcp })
+    cfg.tcp_services.insert(
+        "svc_raw",
+        TcpServiceConfig {
+            listener: "tcp5432",
+            mode: .Raw,
+            upstreams: [UpstreamConfig { address: "a:5432" }],
+        },
+    )
+    cfg.tcp_services.insert(
+        "svc_pg",
+        TcpServiceConfig {
+            listener: "tcp5432",
+            mode: .Postgres,
+            upstreams: [UpstreamConfig { address: "b:5432" }],
+        },
+    )
+    let issues = cfg.validate()
+    assert !issues.is_empty()
+}
+
+test "validation_rejects_redacted_sentinel_on_admin_secrets" {
+    let cfg1 = VaelwayConfig.default()
+    cfg1.admin.enabled = true
+    cfg1.admin.bind = "127.0.0.1:9090"
+    cfg1.admin.session_secret = .Some(SecretString.new(REDACTED_SENTINEL.clone()))
+    assert !cfg1.validate().is_empty()
+
+    let cfg2 = VaelwayConfig.default()
+    cfg2.admin.enabled = true
+    cfg2.admin.bind = "127.0.0.1:9090"
+    cfg2.admin.trusted_proxy = .Some(TrustedProxyAuthConfig {
+        enabled: true,
+        trusted_cidrs: ["10.0.0.0/8"],
+        shared_secret: .Some(SecretString.new(REDACTED_SENTINEL.clone())),
+    })
+    assert !cfg2.validate().is_empty()
+}
+
+test "json_escape_handles_quotes_backslashes_whitespace_and_control_chars" {
+    assert json_escape("plain") == "plain"
+    assert json_escape("a\"b\\c\nd\re\tf") == "a\\\"b\\\\c\\nd\\re\\tf"
+
+    let ctrl_bytes = std.bytes.Bytes.new()
+    ctrl_bytes.push_byte(0x01)
+    ctrl_bytes.push_byte(0x1f)
+    let ctrl_str = ctrl_bytes.to_str() catch {
+        std.Malformed { .. } => {
+            assert false
+            return
+        }
+    }
+    assert json_escape(ctrl_str) == "\\u0001\\u001f"
+}
+
+test "preserve_redacted_secrets_restores_trusted_proxy_shared_secret" {
+    let prev = VaelwayConfig.default()
+    prev.admin.trusted_proxy = .Some(TrustedProxyAuthConfig {
+        enabled: true,
+        trusted_cidrs: ["10.0.0.0/8"],
+        shared_secret: .Some(SecretString.new("real-proxy-secret")),
+    })
+
+    let next = VaelwayConfig.default()
+    next.admin.trusted_proxy = .Some(TrustedProxyAuthConfig {
+        enabled: true,
+        trusted_cidrs: ["10.0.0.0/8"],
+        shared_secret: .Some(SecretString.new(REDACTED_SENTINEL.clone())),
+    })
+
+    next.preserve_redacted_secrets_from(prev)
+    if next.admin.trusted_proxy is .Some(tp) {
+        if tp.shared_secret is .Some(s) {
+            assert s.expose() == "real-proxy-secret"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}
+
+test "ip_list_store_and_trusted_proxies_reject_split_half_catch_all" {
+    let store = IpListStore.new()
+    let inline_res: Option<()> = try store.register_config(
+        "split",
+        .Inline { cidrs: ["0.0.0.0/1", "128.0.0.0/1"], allow_catch_all: false },
+    )
+    assert inline_res is .None
+    assert !store.lists.contains("split")
+
+    store.register_config("dyn", .Api { max_entries: 10, allow_catch_all: false }) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    store.upsert_entry("dyn", "0.0.0.0/1", .None, "first half") catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    let second_half: Option<()> = try store.upsert_entry("dyn", "128.0.0.0/1", .None, "second half")
+    assert second_half is .None
+    // Store remains uncorrupted with only the first half
+    let ip_hi = parse_ip_addr("200.0.0.1") catch { IpParseError { .. } => return }
+    assert !store.contains("dyn", ip_hi)
+
+    // security.trusted_proxies rejects catch-all and split-half
+    let cfg_sec = VaelwayConfig.default()
+    cfg_sec.security.trusted_proxies = ["0.0.0.0/1", "128.0.0.0/1"]
+    assert !cfg_sec.validate().is_empty()
+
+    // admin.trusted_proxy.trusted_cidrs rejects split-half catch-all
+    let cfg_tp = VaelwayConfig.default()
+    cfg_tp.admin.enabled = true
+    cfg_tp.admin.bind = "127.0.0.1:9090"
+    cfg_tp.admin.trusted_proxy = .Some(TrustedProxyAuthConfig {
+        enabled: true,
+        trusted_cidrs: ["0.0.0.0/1", "128.0.0.0/1"],
+    })
+    assert !cfg_tp.validate().is_empty()
+}

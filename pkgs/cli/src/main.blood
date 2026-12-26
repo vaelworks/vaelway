@@ -4,13 +4,13 @@ namespace vaelway.cli
 pub const VERSION: str = "0.0.0-alpha.1 (blood)"
 
 /// Entry point for the `vaelway` CLI binary.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     let args = std.os.args()
     run_cli(args)
 }
 
 /// Dispatches CLI arguments and returns a process exit code.
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
         write_line(usage_text())
         return 0
@@ -71,7 +71,7 @@ priv fn cmd_validate(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.
     let cfg = vaelway.config.load_ucl_config(raw) catch {
         err => {
             if json_mode {
-                write_line("{\"ok\":false,\"error\":\"${err.message()}\"}")
+                write_line("{\"ok\":false,\"error\":\"${vaelway.core.json_escape(err.message())}\"}")
             } else {
                 std.sys.Stdio.eprintln(err.message())
             }
@@ -83,7 +83,7 @@ priv fn cmd_validate(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.
     if !issues.is_empty() {
         let joined = vaelway.core.format_validation_issues(issues.view_of())
         if json_mode {
-            write_line("{\"ok\":false,\"issues\":${issues.len()},\"message\":\"${joined}\"}")
+            write_line("{\"ok\":false,\"issues\":${issues.len()},\"message\":\"${vaelway.core.json_escape(joined)}\"}")
         } else {
             std.sys.Stdio.eprintln("validation failed: ${joined}")
         }
@@ -92,7 +92,7 @@ priv fn cmd_validate(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.
 
     if json_mode {
         write_line(
-            "{\"ok\":true,\"path\":\"${path}\",\"listeners\":${cfg.listeners.len()},\"services\":${cfg.services.len()},\"routes\":${cfg.routes.len()},\"tcp_services\":${cfg.tcp_services.len()}}",
+            "{\"ok\":true,\"path\":\"${vaelway.core.json_escape(path)}\",\"listeners\":${cfg.listeners.len()},\"services\":${cfg.services.len()},\"routes\":${cfg.routes.len()},\"tcp_services\":${cfg.tcp_services.len()}}",
         )
     } else {
         write_line(
@@ -148,7 +148,7 @@ priv fn cmd_explain(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.s
     1
 }
 
-priv fn cmd_auth(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_auth(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
     if args.len() < 2 {
         std.sys.Stdio.eprintln("usage: vaelway auth <set-user|remove-user> <username> [--config <path>]")
         return 2
@@ -258,7 +258,13 @@ priv fn cmd_auth(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
             std.sys.Stdio.eprintln("set VAELWAY_PASSWORD or pipe password on stdin (never pass raw passwords on CLI)")
             return 2
         }
-        let hashed = vaelway.admin.hash_password(pw, "vaelway-salt", vaelway.admin.DEFAULT_PBKDF2_ITERS) catch {
+        let salt = generate_random_salt_hex() catch {
+            err => {
+                std.sys.Stdio.eprintln(err.message())
+                return 1
+            }
+        }
+        let hashed = vaelway.admin.hash_password(pw, salt, vaelway.admin.DEFAULT_PBKDF2_ITERS) catch {
             err => {
                 std.sys.Stdio.eprintln(err.message())
                 return 1
@@ -270,6 +276,21 @@ priv fn cmd_auth(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.
 
     std.sys.Stdio.eprintln("unknown auth subcommand '${sub}'")
     2
+}
+
+priv fn generate_random_salt_hex() -> str needs { std.sys.Random } fails { vaelway.core.VaelwayError } {
+    let buf = std.sys.Random.bytes(16u64) catch {
+        std.os.Errno { .. } => fail vaelway.core.VaelwayError.Internal("failed to read OS randomness for password salt")
+    }
+    let hex = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(32)
+    for b in buf {
+        out.push_byte(hex.byte((b >> 4).to_u64()))
+        out.push_byte(hex.byte((b & 0x0f).to_u64()))
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => fail vaelway.core.VaelwayError.Internal("failed to encode password salt")
+    }
 }
 
 priv fn cmd_doctor(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -300,14 +321,14 @@ priv fn cmd_doctor(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
     if !issues.is_empty() {
         let msg = vaelway.core.format_validation_issues(issues.view_of())
         if json_mode {
-            write_line("{\"healthy\":false,\"config\":\"${path}\",\"issues\":\"${msg}\"}")
+            write_line("{\"healthy\":false,\"config\":\"${vaelway.core.json_escape(path)}\",\"issues\":\"${vaelway.core.json_escape(msg)}\"}")
         } else {
             std.sys.Stdio.eprintln("doctor: config issues: ${msg}")
         }
         return 1
     }
     if json_mode {
-        write_line("{\"healthy\":true,\"config\":\"${path}\",\"state_dir\":\"${cfg.state_dir}\",\"admin_enabled\":${cfg.admin.enabled},\"listeners\":${cfg.listeners.len()}}")
+        write_line("{\"healthy\":true,\"config\":\"${vaelway.core.json_escape(path)}\",\"state_dir\":\"${vaelway.core.json_escape(cfg.state_dir)}\",\"admin_enabled\":${cfg.admin.enabled},\"listeners\":${cfg.listeners.len()}}")
     } else {
         write_line("doctor: OK (${path}, state_dir=${cfg.state_dir}, listeners=${cfg.listeners.len()}, services=${cfg.services.len()}, routes=${cfg.routes.len()})")
     }
@@ -343,7 +364,7 @@ priv fn cmd_config(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
                 return 1
             }
         }
-        write_line("{\"version\":${cfg.version},\"state_dir\":\"${cfg.state_dir}\",\"listeners\":${cfg.listeners.len()},\"services\":${cfg.services.len()},\"routes\":${cfg.routes.len()},\"tcp_services\":${cfg.tcp_services.len()},\"admin_tokens\":\"${vaelway.core.REDACTED_SENTINEL}\"}")
+        write_line("{\"version\":${cfg.version},\"state_dir\":\"${vaelway.core.json_escape(cfg.state_dir)}\",\"listeners\":${cfg.listeners.len()},\"services\":${cfg.services.len()},\"routes\":${cfg.routes.len()},\"tcp_services\":${cfg.tcp_services.len()},\"admin_tokens\":\"${vaelway.core.REDACTED_SENTINEL}\"}")
         return 0
     }
     std.sys.Stdio.eprintln("unknown config subcommand '${sub}'")

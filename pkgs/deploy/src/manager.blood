@@ -209,6 +209,24 @@ pub fn DeploymentManager.rollback(
     )
 }
 
+/// Rolls `service` back to a specific `revision_id` recorded in the ledger.
+pub fn DeploymentManager.rollback_to(
+    mut mgr: DeploymentManager,
+    service: str,
+    revision_id: str,
+    move reason: str,
+) -> str fails { vaelway.core.VaelwayError } {
+    if mgr.ledger.weights_at(service, revision_id) is .Some(target_w) {
+        let next_gen = (mgr.generations.lookup(service) ?? 0) + 1
+        mgr.generations.insert(service.clone(), next_gen)
+        mgr.weights.insert(service.clone(), clone_weight_map(target_w))
+        return mgr.ledger.record(service.clone(), "rollback", target_w, next_gen, move reason)
+    }
+    fail vaelway.core.VaelwayError.NotFound(
+        "revision '${revision_id}' not found for service '${service}'",
+    )
+}
+
 /// Evaluates whether an auto-rollback should trigger given error/request counts.
 pub fn should_auto_rollback(
     cfg: vaelway.core.AutoRollbackConfig,

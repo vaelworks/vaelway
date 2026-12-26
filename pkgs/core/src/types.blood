@@ -296,6 +296,33 @@ pub fn ascii_lower(s: str) -> str {
     out.to_str() catch { std.Malformed { .. } => s.clone() }
 }
 
+/// Escapes a string for safe inclusion inside a JSON string literal.
+pub fn json_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8)
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '"' {
+            out.push_str("\\\"")
+        } else if b == '\\' {
+            out.push_str("\\\\")
+        } else if b == '\n' {
+            out.push_str("\\n")
+        } else if b == '\r' {
+            out.push_str("\\r")
+        } else if b == '\t' {
+            out.push_str("\\t")
+        } else if b < 0x20 {
+            out.push_str("\\u00")
+            let hex = "0123456789abcdef"
+            out.push_byte(hex.byte((b >> 4).to_u64()))
+            out.push_byte(hex.byte((b & 0x0f).to_u64()))
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() catch { std.Malformed { .. } => "<invalid-utf8>" }
+}
+
 /// Converts ASCII lowercase letters to uppercase.
 pub fn ascii_upper(s: str) -> str {
     let out = std.bytes.Bytes.with_capacity(s.len())

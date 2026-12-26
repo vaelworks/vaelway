@@ -9,7 +9,51 @@ pub struct Http1Request {
     pub body: str
 }
 
-/// Parses a raw HTTP/1.1 request buffer into `Http1Request`.
+/// Validates an HTTP request target, rejecting control characters and `%00` anywhere,
+/// and rejecting backslashes, `%2f`, `%5c`, `..` traversal segments, and percent-encoded
+/// dot-dot sequences in the path component (before `?` or `#`).
+pub fn validate_http_path(target: str) -> bool {
+    if target.is_empty() || !target.starts_with("/") {
+        return false
+    }
+    for i in 0..target.len() {
+        let b = target.byte(i)
+        if b < 0x20 || b == 0x7f {
+            return false
+        }
+    }
+    let lower_full = vaelway.core.ascii_lower(target)
+    if lower_full.contains("%00") {
+        return false
+    }
+
+    let path_end = target.len()
+    if (try target.find("?")) is .Ok(q) {
+        if q < path_end {
+            path_end = q
+        }
+    }
+    if (try target.find("#")) is .Ok(h) {
+        if h < path_end {
+            path_end = h
+        }
+    }
+    let path_lower = vaelway.core.ascii_lower(target[0..path_end].clone())
+    if path_lower.contains("\\") || path_lower.contains("%2f") || path_lower.contains("%5c") {
+        return false
+    }
+    if path_lower == ".." || path_lower.contains("/../") || path_lower.ends_with("/..") {
+        return false
+    }
+    if path_lower.contains("%2e%2e") || path_lower.contains(".%2e") || path_lower.contains("%2e.") {
+        return false
+    }
+    true
+}
+
+/// Parses a raw HTTP/1.1 request buffer into `Http1Request`, rejecting malformed request lines,
+/// ambiguous paths, obs-whitespace in header names, duplicate `Content-Length`/`Transfer-Encoding`,
+/// and `Transfer-Encoding` + `Content-Length` request-smuggling combinations.
 pub fn parse_http1_request(raw: str) -> Option<Http1Request> {
     let sep = if (try raw.find("\r\n\r\n")) is .Ok(idx) {
         idx
@@ -23,28 +67,44 @@ pub fn parse_http1_request(raw: str) -> Option<Http1Request> {
         return .None
     }
     let req_line = lines[0].split(" ")
-    if req_line.len() < 3 {
+    if req_line.len() != 3 {
         return .None
     }
     let method = vaelway.core.ascii_upper(req_line[0].trim())
     let path = req_line[1].trim()
     let version = req_line[2].trim()
+    if !validate_http_path(path) {
+        return .None
+    }
 
     let headers: Map<str, str> = Map.new()
     let i: u64 = 1
     while i < lines.len() {
         let line = lines[i]
         if (try line.find(":")) is .Ok(colon) {
-            let k = vaelway.core.ascii_lower(line[0..colon].trim())
+            let raw_name = line[0..colon].clone()
+            if raw_name.is_empty() || contains_ascii_whitespace(raw_name) {
+                return .None
+            }
+            let k = vaelway.core.ascii_lower(raw_name)
+            if (k == "content-length" || k == "transfer-encoding") && headers.contains(k) {
+                return .None
+            }
             let v = line[(colon + 1)..line.len()].trim()
             headers.insert(move k, move v)
         }
         i += 1
     }
+    // Reject HTTP/1.1 TE+CL request smuggling ambiguity
+    if headers.contains("transfer-encoding") && headers.contains("content-length") {
+        return .None
+    }
     .Some(Http1Request { method, path, version, headers, body })
 }
 
-/// Encodes an HTTP/1.1 response with `Content-Length` and `Connection: close`.
+/// Encodes an HTTP/1.1 response with `Content-Length` and `Connection: close`,
+/// validating extra header names as HTTP tokens, skipping reserved framing headers,
+/// and stripping CR/LF/NUL characters from header values to prevent response splitting.
 pub fn encode_http1_response(
     status: u16,
     content_type: str,
@@ -52,21 +112,81 @@ pub fn encode_http1_response(
     body: str,
 ) -> str {
     let reason = http_reason_phrase(status)
-    let out = std.bytes.Bytes.new()
+    let out = std.bytes.Bytes.with_capacity(128 + body.len())
+    let safe_ct = sanitize_header_val(content_type) ?? "application/octet-stream"
     out.push_str("HTTP/1.1 ${status} ${reason}\r\n")
-    out.push_str("Content-Type: ${content_type}\r\n")
+    out.push_str("Content-Type: ${safe_ct}\r\n")
     out.push_str("Content-Length: ${body.len()}\r\n")
     out.push_str("Connection: close\r\n")
     let keys = extra_headers.keys_view()
     for i in 0..keys.len() {
         let k = keys[i]
+        if !is_valid_http_header_name(k) {
+            continue
+        }
+        if is_reserved_framing_header(vaelway.core.ascii_lower(k)) {
+            continue
+        }
         if extra_headers.get_view(k) is .Some(v) {
-            out.push_str("${k}: ${v}\r\n")
+            if sanitize_header_val(v) is .Some(sv) {
+                out.push_str("${k}: ${sv}\r\n")
+            }
         }
     }
     out.push_str("\r\n")
     out.push_str(body)
     out.to_str() catch { std.Malformed { .. } => "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n" }
+}
+
+priv fn contains_ascii_whitespace(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_valid_http_header_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if b < 0x21 || b > 0x7e {
+            return false
+        }
+        if b == '(' || b == ')' || b == '<' || b == '>' || b == '@'
+            || b == ',' || b == ';' || b == ':' || b == '\\' || b == '"'
+            || b == '/' || b == '[' || b == ']' || b == '?' || b == '='
+            || b == '{' || b == '}'
+        {
+            return false
+        }
+    }
+    true
+}
+
+priv fn is_reserved_framing_header(lower_name: str) -> bool {
+    lower_name == "content-length"
+        || lower_name == "content-type"
+        || lower_name == "connection"
+        || lower_name == "transfer-encoding"
+}
+
+priv fn sanitize_header_val(raw: str) -> Option<str> {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if b != '\r' && b != '\n' && b != 0 {
+            out.push_byte(b)
+        }
+    }
+    let s = out.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(s)
 }
 
 priv fn http_reason_phrase(status: u16) -> str {

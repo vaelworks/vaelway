@@ -17,7 +17,17 @@ pub struct AccessLogEntry {
 /// Formats an `AccessLogEntry` according to `format` (`Json` or `Text`).
 pub fn AccessLogEntry.format(e: AccessLogEntry, format: vaelway.core.LogFormat) -> str {
     match format {
-        .Json => "{\"ts\":\"${e.timestamp}\",\"req_id\":\"${e.request_id}\",\"method\":\"${e.method}\",\"host\":\"${e.host}\",\"path\":\"${e.path}\",\"status\":${e.status},\"duration_ms\":${e.duration_ms},\"client_ip\":\"${e.client_ip}\",\"route\":\"${e.route}\",\"service\":\"${e.service}\"}"
+        .Json => {
+            let ts = vaelway.core.json_escape(e.timestamp)
+            let req_id = vaelway.core.json_escape(e.request_id)
+            let method = vaelway.core.json_escape(e.method)
+            let host = vaelway.core.json_escape(e.host)
+            let path = vaelway.core.json_escape(e.path)
+            let client_ip = vaelway.core.json_escape(e.client_ip)
+            let route = vaelway.core.json_escape(e.route)
+            let service = vaelway.core.json_escape(e.service)
+            "{\"ts\":\"${ts}\",\"req_id\":\"${req_id}\",\"method\":\"${method}\",\"host\":\"${host}\",\"path\":\"${path}\",\"status\":${e.status},\"duration_ms\":${e.duration_ms},\"client_ip\":\"${client_ip}\",\"route\":\"${route}\",\"service\":\"${service}\"}"
+        }
         .Text => "${e.timestamp} ${e.client_ip} \"${e.method} ${e.host}${e.path}\" ${e.status} ${e.duration_ms}ms route=${e.route} svc=${e.service} id=${e.request_id}"
     }
 }
@@ -54,13 +64,17 @@ pub fn OtelBatcher.push(mut b: OtelBatcher, move span: OtelSpan) -> bool {
 pub fn OtelBatcher.flush_otlp_json(mut b: OtelBatcher) -> str {
     let items: Vec<str> = []
     for s in b.pending {
+        let tid = vaelway.core.json_escape(s.trace_id)
+        let sid = vaelway.core.json_escape(s.span_id)
+        let sname = vaelway.core.json_escape(s.name)
         items.push(
-            "{\"traceId\":\"${s.trace_id}\",\"spanId\":\"${s.span_id}\",\"name\":\"${s.name}\",\"startTimeUnixNano\":\"${s.start_time_ns}\",\"endTimeUnixNano\":\"${s.end_time_ns}\",\"status\":{\"code\":${s.status_code}}}",
+            "{\"traceId\":\"${tid}\",\"spanId\":\"${sid}\",\"name\":\"${sname}\",\"startTimeUnixNano\":\"${s.start_time_ns}\",\"endTimeUnixNano\":\"${s.end_time_ns}\",\"status\":{\"code\":${s.status_code}}}",
         )
     }
     b.pending.clear()
     let joined = std.text.join(items, ",")
-    "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"${b.service_name}\"}}]},\"scopeSpans\":[{\"spans\":[${joined}]}]}]}"
+    let svc = vaelway.core.json_escape(b.service_name)
+    "{\"resourceSpans\":[{\"resource\":{\"attributes\":[{\"key\":\"service.name\",\"value\":{\"stringValue\":\"${svc}\"}}]},\"scopeSpans\":[{\"spans\":[${joined}]}]}]}"
 }
 
 /// Renders the entire `AuditChain` as newline-delimited JSON (`audit.jsonl`).

@@ -100,6 +100,9 @@ pub fn FileCertStore.save(
         let _ = try std.sys.Fs.make_dir_all(store.dir)
     }
     let safe_name = sanitize_domain_filename(rec.domain)
+    if !is_valid_sanitized_domain(safe_name) {
+        fail vaelway.core.VaelwayError.Tls("invalid certificate domain '${rec.domain}'")
+    }
     let cert_path = std.path.join(store.dir, "${safe_name}.crt")
     std.sys.write_text(cert_path, rec.cert_pem) catch {
         std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("failed to write '${cert_path}'")
@@ -124,6 +127,9 @@ pub fn FileCertStore.load(
     domain: str,
 ) -> CertificateRecord needs { std.sys.Fs } fails { vaelway.core.VaelwayError } {
     let safe_name = sanitize_domain_filename(domain)
+    if !is_valid_sanitized_domain(safe_name) {
+        fail vaelway.core.VaelwayError.Tls("invalid certificate domain '${domain}'")
+    }
     let cert_path = std.path.join(store.dir, "${safe_name}.crt")
     let cert_pem = std.sys.Fs.read_text(cert_path) catch {
         std.sys.IoError { .. } => fail vaelway.core.VaelwayError.NotFound("certificate not found for '${domain}'")
@@ -152,5 +158,36 @@ pub fn FileCertStore.load(
 
 priv fn sanitize_domain_filename(domain: str) -> str {
     let lower = vaelway.core.ascii_lower(domain.trim())
-    lower.replace("*", "_wildcard_")
+    let no_wild = lower.replace("*", "_wildcard_")
+    let out = std.bytes.Bytes.with_capacity(no_wild.len())
+    for i in 0..no_wild.len() {
+        let b = no_wild.byte(i)
+        let allowed = (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '.'
+            || b == '-'
+            || b == '_'
+        if allowed {
+            out.push_byte(b)
+        } else {
+            out.push_byte('_')
+        }
+    }
+    let s = out.to_str() catch { std.Malformed { .. } => "_" }
+    while s.contains("..") {
+        s = s.replace("..", "_")
+    }
+    s
+}
+
+priv fn is_valid_sanitized_domain(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    for i in 0..name.len() {
+        if name.byte(i) != '.' {
+            return true
+        }
+    }
+    false
 }

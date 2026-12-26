@@ -1,6 +1,7 @@
 namespace vaelway.deploy
 
 /// Per-service, per-slot-generation request/error window for automatic rollback decisions.
+@derive(Copy, Eq)
 pub struct SlotWindowCounters {
     pub generation: u64
     pub total_requests: u64 = 0
@@ -53,7 +54,21 @@ pub fn AutoRollbackRecorder.record(
     should_auto_rollback(cfg, total, errs, consec)
 }
 
-/// Serializes the revision ledger as newline-delimited JSON (`ledger.jsonl`).
+/// Looks up the recorded slot weights for `(service, revision_id)` in the ledger.
+pub fn RevisionLedger.weights_at(
+    ledger: RevisionLedger,
+    service: str,
+    revision_id: str,
+) -> Option<Map<str, u8>> {
+    for e in ledger.entries {
+        if e.service == service && e.revision_id == revision_id {
+            return .Some(clone_weight_map(e.weights))
+        }
+    }
+    .None
+}
+
+/// Serializes the revision ledger as newline-delimited JSON (`ledger.jsonl`) with JSON-escaped fields.
 pub fn RevisionLedger.to_jsonl(ledger: RevisionLedger) -> str {
     let lines: Vec<str> = []
     for e in ledger.entries {
@@ -62,12 +77,17 @@ pub fn RevisionLedger.to_jsonl(ledger: RevisionLedger) -> str {
         for i in 0..keys.len() {
             let k = keys[i]
             if e.weights.lookup(k) is .Some(v) {
-                w_parts.push("\"${k}\":${v}")
+                let ek = vaelway.core.json_escape(k)
+                w_parts.push("\"${ek}\":${v}")
             }
         }
         let w_json = std.text.join(w_parts, ",")
+        let rev = vaelway.core.json_escape(e.revision_id)
+        let svc = vaelway.core.json_escape(e.service)
+        let act = vaelway.core.json_escape(e.action)
+        let rsn = vaelway.core.json_escape(e.reason)
         lines.push(
-            "{\"revision_id\":\"${e.revision_id}\",\"service\":\"${e.service}\",\"action\":\"${e.action}\",\"generation\":${e.generation},\"reason\":\"${e.reason}\",\"weights\":{${w_json}}}",
+            "{\"revision_id\":\"${rev}\",\"service\":\"${svc}\",\"action\":\"${act}\",\"generation\":${e.generation},\"reason\":\"${rsn}\",\"weights\":{${w_json}}}",
         )
     }
     std.text.join(lines, "\n")

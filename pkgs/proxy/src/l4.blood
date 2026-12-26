@@ -9,6 +9,12 @@ pub const PG_SSL_REQUEST_CODE: u32 = 0x04d2_162f
 /// MySQL `CLIENT_SSL` capability flag (`0x0800`).
 pub const MYSQL_CLIENT_SSL: u32 = 0x0000_0800
 
+/// Maximum `GSSENCRequest` probes answered with `'N'` per Postgres connection.
+pub const PG_MAX_GSSENC_REQUESTS: u32 = 2
+
+/// Maximum MySQL pre-auth packet payload length (64 KiB).
+pub const MYSQL_MAX_PRE_AUTH_PACKET_BYTES: u32 = 65_536
+
 /// Maximum auth-phase rounds for MySQL STARTTLS sequence ID adjustment.
 pub const MYSQL_MAX_AUTH_ROUNDS: u32 = 16
 
@@ -46,11 +52,47 @@ pub fn classify_postgres_prefix(buf: [u8]) -> PostgresClientHello {
     .Cleartext
 }
 
+/// Tracks Postgres pre-TLS handshake state, capping `GSSENCRequest` to `PG_MAX_GSSENC_REQUESTS` (2).
+@derive(Copy, Eq)
+pub struct PostgresHandshakeState {
+    pub gssenc_count: u32 = 0
+}
+
+/// Creates a new `PostgresHandshakeState` with `gssenc_count = 0`.
+pub fn PostgresHandshakeState.new() -> PostgresHandshakeState {
+    PostgresHandshakeState {}
+}
+
+/// Records one `GSSENCRequest` and returns `true` if `'N'` should be sent, or `false` if cap exceeded.
+pub fn PostgresHandshakeState.allow_gssenc(mut st: PostgresHandshakeState) -> bool {
+    if st.gssenc_count >= PG_MAX_GSSENC_REQUESTS {
+        return false
+    }
+    st.gssenc_count += 1
+    true
+}
+
+/// Parses a 4-byte MySQL packet header and returns the 24-bit little-endian payload length
+/// only if it does not exceed `MYSQL_MAX_PRE_AUTH_PACKET_BYTES` (64 KiB).
+pub fn mysql_pre_auth_packet_len(header: [u8]) -> Option<u32> {
+    if header.len() < 4 {
+        return .None
+    }
+    let len = header[0].to_u32()
+        | (header[1].to_u32() << 8)
+        | (header[2].to_u32() << 16)
+    if len > MYSQL_MAX_PRE_AUTH_PACKET_BYTES {
+        return .None
+    }
+    .Some(len)
+}
+
 /// MySQL STARTTLS authentication-phase sequence ID translator.
 ///
 /// During authentication only (capped at `MYSQL_MAX_AUTH_ROUNDS = 16`), packets toward
 /// the backend have their sequence ID decremented by 1 and packets toward the client
 /// incremented by 1. After auth completes, sequence IDs pass through untouched.
+@derive(Copy, Eq)
 pub struct MysqlStarttlsSeqState {
     pub in_auth: bool = true
     pub rounds: u32 = 0

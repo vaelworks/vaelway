@@ -1,6 +1,7 @@
 namespace vaelway.proxy
 
 /// Parsed HAProxy PROXY protocol v2 binary header.
+@derive(Copy, Eq)
 pub struct ProxyProtocolV2 {
     pub is_local: bool
     pub family: u8

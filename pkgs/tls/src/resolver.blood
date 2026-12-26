@@ -41,11 +41,13 @@ pub fn SniResolver.resolve_domain(r: SniResolver, sni: str) -> Option<str> {
         return .Some(norm)
     }
     if (try norm.find(".")) is .Ok(dot) {
-        let rest = norm[(dot + 1)..norm.len()]
-        if !rest.is_empty() {
-            let wild = "*.${rest}"
-            if r.certs.contains(wild) {
-                return .Some(wild)
+        if dot > 0 {
+            let rest = norm[(dot + 1)..norm.len()]
+            if !rest.is_empty() {
+                let wild = "*.${rest}"
+                if r.certs.contains(wild) {
+                    return .Some(wild)
+                }
             }
         }
     }

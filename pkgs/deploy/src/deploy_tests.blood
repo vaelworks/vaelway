@@ -104,3 +104,60 @@ test "auto_rollback_recorder_isolates_generations_and_serializes_ledger" {
     assert jsonl.contains("\"revision_id\":\"rev-1\"")
     assert jsonl.contains("\"blue\":100")
 }
+
+test "deployment_manager_rollback_to_specific_revision" {
+    let mgr = DeploymentManager.new()
+    let init_w: Map<str, u8> = Map.new()
+    init_w.insert("blue", 100)
+    init_w.insert("green", 0)
+    mgr.sync_service("api", init_w)
+
+    let w1: Map<str, u8> = Map.new()
+    w1.insert("blue", 70)
+    w1.insert("green", 30)
+    let rev1 = mgr.shift("api", w1, "canary 30%") catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    let _ = mgr.promote("api", "green", true, "promote green") catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+
+    // Roll back directly to rev-1 (70/30) and record a new revision
+    let rb_rev = mgr.rollback_to("api", rev1, "revert to canary") catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+    assert rb_rev == "rev-3"
+    assert mgr.ledger.entries.len() == 3
+    if mgr.weights.get_view("api") is .Some(w) {
+        assert (w.lookup("blue") ?? 99) == 70
+        assert (w.lookup("green") ?? 99) == 30
+    } else {
+        assert false
+    }
+
+    // Unknown revision_id fails
+    let missing: Option<str> = try mgr.rollback_to("api", "rev-999", "missing")
+    assert missing is .None
+
+    // RevisionLedger.weights_at lookup & to_jsonl escaping
+    assert mgr.ledger.weights_at("api", rev1) is .Some(_)
+    assert mgr.ledger.weights_at("api", "rev-999") is .None
+
+    let esc_ledger = RevisionLedger.new()
+    let ew: Map<str, u8> = Map.new()
+    ew.insert("slot\"1", 100)
+    let _ = esc_ledger.record("svc\"a", "shift", ew, 1, "bad\\reason\nline2")
+    let line = esc_ledger.to_jsonl()
+    assert line.contains("\"slot\\\"1\":100")
+    assert line.contains("\"service\":\"svc\\\"a\"")
+    assert line.contains("\"reason\":\"bad\\\\reason\\nline2\"")
+}

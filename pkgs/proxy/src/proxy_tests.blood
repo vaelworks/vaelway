@@ -176,3 +176,130 @@ test "bulkhead_and_traffic_mirror" {
     assert should_mirror(m, 5.0)
     assert !should_mirror(m, 15.0)
 }
+
+test "l7_wildcard_host_matches_single_label_only" {
+    let cfg = vaelway.core.VaelwayConfig.default()
+    let slots: Map<str, vaelway.core.SlotConfig> = Map.new()
+    slots.insert(
+        "blue",
+        vaelway.core.SlotConfig {
+            weight: 100,
+            upstreams: [vaelway.core.UpstreamConfig { address: "app:8080" }],
+        },
+    )
+    cfg.services.insert("app", vaelway.core.ServiceConfig { slots })
+    cfg.routes.insert(
+        "wild",
+        vaelway.core.HttpRouteConfig {
+            priority: 10,
+            hosts: ["*.example.com"],
+            paths: ["/{*rest}"],
+            service: "app",
+        },
+    )
+
+    let engine = ProxyEngine.new()
+    let _ = engine.publish("rev-1", 1, move cfg, Map.new()) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+
+    assert engine.route_http("a.example.com", "GET", "/", Map.new()) is .Some(_)
+    assert engine.route_http("a.b.example.com", "GET", "/", Map.new()) is .None
+}
+
+test "gcra_limiter_bounds_keys_and_prunes_stale_entries" {
+    let lim = GcraLimiter.new(10, 0) // 100ms interval, burst 0
+    lim.max_keys = 2
+
+    assert lim.check("k1", 1_000)
+    assert lim.check("k2", 1_000)
+    // Both k1 and k2 are active (tat = 1_100 > 1_000), so k3 is rejected at capacity
+    assert !lim.check("k3", 1_000)
+    assert lim.tat_by_key.len() == 2
+
+    // Once k1 and k2 expire (now_ms >= 1_100), prune_stale_gcra evicts them so k3 is accepted
+    assert lim.check("k3", 1_200)
+    assert lim.tat_by_key.len() == 1
+    assert lim.tat_by_key.contains("k3")
+    assert lim.last_prune_ms == 1_200
+}
+
+test "postgres_gssenc_cap_and_mysql_pre_auth_packet_len" {
+    let pg = PostgresHandshakeState.new()
+    assert pg.allow_gssenc()
+    assert pg.allow_gssenc()
+    assert !pg.allow_gssenc()
+    assert pg.gssenc_count == PG_MAX_GSSENC_REQUESTS
+
+    // Valid MySQL pre-auth packet lengths (0, 32, 65_536)
+    let hdr_zero: [u8; 4] = [0x00, 0x00, 0x00, 0x00]
+    assert (mysql_pre_auth_packet_len(hdr_zero) ?? 99) == 0
+
+    let hdr_ok: [u8; 4] = [0x20, 0x00, 0x00, 0x00]
+    assert (mysql_pre_auth_packet_len(hdr_ok) ?? 0) == 32
+
+    let hdr_max: [u8; 4] = [0x00, 0x00, 0x01, 0x00] // 65_536 == MYSQL_MAX_PRE_AUTH_PACKET_BYTES
+    assert (mysql_pre_auth_packet_len(hdr_max) ?? 0) == MYSQL_MAX_PRE_AUTH_PACKET_BYTES
+
+    // Payload > 65_536 rejected
+    let hdr_over: [u8; 4] = [0x01, 0x00, 0x01, 0x00] // 65_537
+    assert mysql_pre_auth_packet_len(hdr_over) is .None
+
+    // Truncated header rejected
+    let hdr_short: [u8; 3] = [0x01, 0x00, 0x00]
+    assert mysql_pre_auth_packet_len(hdr_short) is .None
+}
+
+test "http1_rejects_path_traversal_smuggling_and_strips_crlf_in_response" {
+    assert parse_http1_request("GET /a%2fb HTTP/1.1\r\nHost: x\r\n\r\n") is .None
+    assert parse_http1_request("GET /a%5cb HTTP/1.1\r\nHost: x\r\n\r\n") is .None
+    assert parse_http1_request("GET /a%00b HTTP/1.1\r\nHost: x\r\n\r\n") is .None
+    assert parse_http1_request("GET /safe?x=%00 HTTP/1.1\r\nHost: x\r\n\r\n") is .None
+    assert parse_http1_request("GET /a\\b HTTP/1.1\r\nHost: x\r\n\r\n") is .None
+    assert parse_http1_request("GET /a/.. HTTP/1.1\r\nHost: x\r\n\r\n") is .None
+    assert parse_http1_request("GET /a/../b HTTP/1.1\r\nHost: x\r\n\r\n") is .None
+    assert parse_http1_request("GET /a/..?foo=1 HTTP/1.1\r\nHost: x\r\n\r\n") is .None
+    assert parse_http1_request("GET /a/%2e%2e/etc/passwd HTTP/1.1\r\nHost: x\r\n\r\n") is .None
+    assert parse_http1_request("GET /a/.%2e/x HTTP/1.1\r\nHost: x\r\n\r\n") is .None
+    assert parse_http1_request("GET /a/%2e./x HTTP/1.1\r\nHost: x\r\n\r\n") is .None
+
+    // Percent-encoded slash in query string is allowed
+    assert parse_http1_request("GET /login?redirect=https%3A%2F%2Fexample.com HTTP/1.1\r\nHost: x\r\n\r\n") is .Some(_)
+
+    // Extra space in request line rejected (req_line.len() != 3)
+    assert parse_http1_request("GET /safe /../evil HTTP/1.1\r\nHost: x\r\n\r\n") is .None
+
+    // Obs-whitespace before colon in header name rejected
+    assert parse_http1_request("POST /api HTTP/1.1\r\nHost: x\r\nTransfer-Encoding : chunked\r\n\r\n") is .None
+
+    // Transfer-Encoding + Content-Length, CL.CL, and TE.TE smuggling rejected
+    let smuggle = "POST /api HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nContent-Length: 4\r\n\r\n0\r\n\r\n"
+    assert parse_http1_request(smuggle) is .None
+    let cl_cl = "POST /api HTTP/1.1\r\nHost: x\r\nContent-Length: 4\r\nContent-Length: 8\r\n\r\n1234"
+    assert parse_http1_request(cl_cl) is .None
+    let te_te = "POST /api HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\nTransfer-Encoding: identity\r\n\r\n"
+    assert parse_http1_request(te_te) is .None
+
+    // Response header CRLF injection stripped; invalid names & reserved framing headers skipped
+    let hdrs: Map<str, str> = Map.new()
+    hdrs.insert("X-Test", "ok\r\nSet-Cookie: evil=1\nX-Injected: yes")
+    hdrs.insert("Bad Name", "ignored")
+    hdrs.insert("Bad(Token)", "ignored")
+    hdrs.insert("Content-Length", "9999")
+    hdrs.insert("Transfer-Encoding", "chunked")
+    hdrs.insert("Connection", "keep-alive")
+    let resp = encode_http1_response(200, "text/plain\r\nX-Bad: 1", hdrs, "hi")
+    assert !resp.contains("\r\nSet-Cookie:")
+    assert !resp.contains("\nX-Injected:")
+    assert !resp.contains("\r\nX-Bad:")
+    assert !resp.contains("Bad Name:")
+    assert !resp.contains("Bad(Token):")
+    assert !resp.contains("Content-Length: 9999")
+    assert !resp.contains("Transfer-Encoding:")
+    assert !resp.contains("Connection: keep-alive")
+    assert resp.contains("Content-Length: 2\r\n")
+    assert resp.contains("X-Test: okSet-Cookie: evil=1X-Injected: yes\r\n")
+}

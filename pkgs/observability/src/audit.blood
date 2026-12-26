@@ -91,12 +91,48 @@ pub fn AuditChain.verify(chain: AuditChain) -> bool {
         }
         expected_prev = e.hash.clone()
     }
-    true
+    chain.last_hash == expected_prev
 }
 
-/// Renders an `AuditEntry` as a single JSONL line.
+/// Tamper-evident chain head anchor used to detect tail deletion or empty truncation.
+@derive(Eq)
+pub struct AuditAnchor {
+    pub seq: u64
+    pub head_hash: str
+}
+
+/// Captures the current `AuditAnchor` of the chain.
+pub fn AuditChain.anchor(chain: AuditChain) -> AuditAnchor {
+    AuditAnchor {
+        seq: chain.entries.len(),
+        head_hash: chain.last_hash.clone(),
+    }
+}
+
+/// Verifies both internal hash-chain integrity AND that the chain has not been
+/// truncated or had tail entries deleted relative to a persisted `AuditAnchor`.
+pub fn AuditChain.verify_against_anchor(chain: AuditChain, expected: AuditAnchor) -> bool {
+    if !chain.verify() {
+        return false
+    }
+    if chain.entries.len() < expected.seq {
+        return false
+    }
+    if expected.seq == 0 {
+        return expected.head_hash == AUDIT_GENESIS_HASH
+    }
+    let anchor_entry = chain.entries[expected.seq - 1]
+    anchor_entry.hash == expected.head_hash
+}
+
+/// Renders an `AuditEntry` as a single JSONL line with JSON-escaped fields.
 pub fn AuditEntry.to_jsonl(e: AuditEntry) -> str {
-    "{\"seq\":${e.seq},\"timestamp\":\"${e.timestamp}\",\"actor\":\"${e.actor}\",\"action\":\"${e.action}\",\"resource\":\"${e.resource}\",\"outcome\":\"${e.outcome}\",\"prev_hash\":\"${e.prev_hash}\",\"hash\":\"${e.hash}\"}"
+    let ts = vaelway.core.json_escape(e.timestamp)
+    let act = vaelway.core.json_escape(e.actor)
+    let action = vaelway.core.json_escape(e.action)
+    let res = vaelway.core.json_escape(e.resource)
+    let out = vaelway.core.json_escape(e.outcome)
+    "{\"seq\":${e.seq},\"timestamp\":\"${ts}\",\"actor\":\"${act}\",\"action\":\"${action}\",\"resource\":\"${res}\",\"outcome\":\"${out}\",\"prev_hash\":\"${e.prev_hash}\",\"hash\":\"${e.hash}\"}"
 }
 
 priv fn hex_encode(bytes: [u8]) -> str {

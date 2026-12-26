@@ -50,14 +50,14 @@ pub fn authenticate_trusted_proxy(
     if !cfg.enabled {
         return .None
     }
-    let trusted = false
-    for cidr in cfg.trusted_cidrs {
-        if (try vaelway.core.parse_ip_entry(cidr, true)) is .Ok(net) {
+    let trusted = for cidr in cfg.trusted_cidrs {
+        if (try vaelway.core.parse_ip_entry(cidr, false)) is .Ok(net) {
             if vaelway.core.ip_matches_net(net, peer_ip) {
-                trusted = true
-                break
+                break true
             }
         }
+    } else {
+        false
     }
     if !trusted {
         return .None

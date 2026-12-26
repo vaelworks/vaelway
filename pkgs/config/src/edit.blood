@@ -4,7 +4,8 @@ namespace vaelway.config
 /// 1. Explicit `--config` argument
 /// 2. `VAELWAY_CONFIG` environment variable
 /// 3. Existing `./vaelway.ucl`
-/// 4. Existing `/etc/vaelway/vaelway.ucl`
+/// 4. Existing `/etc/vaelway/vaelway.ucl` (Unix) or `%ProgramData%\vaelway\etc\vaelway.ucl`
+///    (Windows, with `C:\ProgramData` fallback when `ProgramData` is unset or blank)
 pub fn resolve_config_path(explicit: Option<str>) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
     if explicit is .Some(p) {
         if !p.trim().is_empty() {
@@ -20,11 +21,22 @@ pub fn resolve_config_path(explicit: Option<str>) -> Option<str> needs { std.sys
     if local_exists {
         return .Some("./vaelway.ucl")
     }
-    let etc_exists = std.sys.Fs.exists("/etc/vaelway/vaelway.ucl") catch {
+    let sys_path = if std.os.target() is .Windows {
+        let prog_data = match std.sys.Env.var("ProgramData") {
+            .Some(v) => {
+                if v.trim().is_empty() { "C:\\ProgramData" } else { v }
+            }
+            .None => "C:\\ProgramData"
+        }
+        std.path.join(prog_data, "vaelway\\etc\\vaelway.ucl")
+    } else {
+        "/etc/vaelway/vaelway.ucl"
+    }
+    let etc_exists = std.sys.Fs.exists(sys_path) catch {
         std.sys.IoError { .. } => false
     }
     if etc_exists {
-        return .Some("/etc/vaelway/vaelway.ucl")
+        return .Some(sys_path)
     }
     .None
 }

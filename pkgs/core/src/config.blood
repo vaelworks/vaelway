@@ -106,6 +106,7 @@ pub struct ProxyProtocolInboundConfig {
 }
 
 /// HTTP/3 (QUIC) listener configuration.
+@derive(Copy)
 pub struct Http3Config {
     pub enabled: bool = false
     pub alt_svc_max_age: u64 = 86_400
@@ -148,6 +149,7 @@ pub struct SlotPinningConfig {
 }
 
 /// Automatic rollback trigger configuration.
+@derive(Copy)
 pub struct AutoRollbackConfig {
     pub enabled: bool = false
     pub watch_window: ConfigDuration = ConfigDuration { millis: 60_000 }
@@ -167,18 +169,21 @@ pub struct HealthCheckConfig {
 }
 
 /// Passive health ejection configuration.
+@derive(Copy)
 pub struct PassiveHealthConfig {
     pub consecutive_failures: u32 = 5
     pub eject_duration: ConfigDuration = ConfigDuration { millis: 30_000 }
 }
 
 /// Circuit breaker configuration.
+@derive(Copy)
 pub struct CircuitBreakerConfig {
     pub failure_threshold: u32 = 5
     pub break_duration: ConfigDuration = ConfigDuration { millis: 30_000 }
 }
 
 /// Concurrency bulkhead configuration.
+@derive(Copy)
 pub struct BulkheadConfig {
     pub max_in_flight: u64 = 256
     pub max_queue: u64 = 64
@@ -226,6 +231,7 @@ pub struct RateLimitConfig {
 }
 
 /// Retry policy configuration.
+@derive(Copy)
 pub struct RetryConfig {
     pub max_attempts: u32 = 3
     pub base_delay: ConfigDuration = ConfigDuration { millis: 50 }
@@ -387,6 +393,7 @@ pub struct CertStoreConfig {
 }
 
 /// Local Development CA configuration.
+@derive(Copy)
 pub struct DevCaConfig {
     pub enabled: bool = false
 }
@@ -553,6 +560,21 @@ pub fn VaelwayConfig.preserve_redacted_secrets_from(
         }
     }
 
+    // Admin trusted proxy shared secret
+    let cur_tp_opt = std.mem.replace(mut cfg.admin.trusted_proxy, .None)
+    if cur_tp_opt is .Some(cur_tp) {
+        if cur_tp.shared_secret is .Some(cur_sec) {
+            if cur_sec.is_redacted_sentinel() {
+                if prev.admin.trusted_proxy is .Some(old_tp) {
+                    if old_tp.shared_secret is .Some(old_sec) {
+                        cur_tp.shared_secret = .Some(old_sec.clone_secret())
+                    }
+                }
+            }
+        }
+        cfg.admin.trusted_proxy = .Some(move cur_tp)
+    }
+
     // ACME EAB HMAC key
     if cfg.acme.eab_hmac_key is .Some(cur_k) {
         if cur_k.is_redacted_sentinel() {
@@ -606,14 +628,23 @@ pub fn VaelwayConfig.validate(cfg: VaelwayConfig) -> Vec<ValidationIssue> {
                 ))
             }
             if l.proxy_protocol.enabled {
+                let pp_nets: Vec<IpNet> = []
                 for cidr in l.proxy_protocol.trusted_cidrs {
-                    let ok: Option<IpNet> = try parse_ip_entry(cidr, true)
-                    if ok is .None {
+                    let ok: Option<IpNet> = try parse_ip_entry(cidr, false)
+                    if ok is .Some(net) {
+                        pp_nets.push(net)
+                    } else {
                         issues.push(ValidationIssue.new(
                             "listeners.${name}.proxy_protocol.trusted_cidrs",
-                            "invalid CIDR '${cidr}'",
+                            "invalid or catch-all CIDR '${cidr}'",
                         ))
                     }
+                }
+                if CompiledIpList.new(pp_nets.view_of()).is_catch_all() {
+                    issues.push(ValidationIssue.new(
+                        "listeners.${name}.proxy_protocol.trusted_cidrs",
+                        "split-half CIDRs coalesce to a catch-all network",
+                    ))
                 }
             }
         }
@@ -626,14 +657,23 @@ pub fn VaelwayConfig.validate(cfg: VaelwayConfig) -> Vec<ValidationIssue> {
         if cfg.ip_lists.get_view(name) is .Some(list_cfg) {
             match list_cfg {
                 .Inline { cidrs, allow_catch_all } => {
+                    let parsed_nets: Vec<IpNet> = []
                     for cidr in cidrs {
                         let ok: Option<IpNet> = try parse_ip_entry(cidr, allow_catch_all)
-                        if ok is .None {
+                        if ok is .Some(net) {
+                            parsed_nets.push(net)
+                        } else {
                             issues.push(ValidationIssue.new(
                                 "ip_lists.${name}.cidrs",
                                 "invalid or forbidden CIDR '${cidr}'",
                             ))
                         }
+                    }
+                    if !allow_catch_all && CompiledIpList.new(parsed_nets.view_of()).is_catch_all() {
+                        issues.push(ValidationIssue.new(
+                            "ip_lists.${name}.cidrs",
+                            "split-half CIDRs coalesce to a catch-all network without allow_catch_all = true",
+                        ))
                     }
                 }
                 .File { path, .. } => {
@@ -747,8 +787,10 @@ pub fn VaelwayConfig.validate(cfg: VaelwayConfig) -> Vec<ValidationIssue> {
         }
     }
 
-    // Validate TCP services (reject SNI dispatch for postgres and mysql)
+    // Validate TCP services (reject SNI dispatch for postgres and mysql;
+    // reject ambiguous multiple non-SNI services on the same listener)
     let tcp_names = cfg.tcp_services.keys_view()
+    let listener_non_sni_count: Map<str, u32> = Map.new()
     for i in 0..tcp_names.len() {
         let name = tcp_names[i]
         if cfg.tcp_services.get_view(name) is .Some(tcp) {
@@ -763,6 +805,16 @@ pub fn VaelwayConfig.validate(cfg: VaelwayConfig) -> Vec<ValidationIssue> {
                     "tcp_services.${name}.sni",
                     "SNI dispatch is rejected for postgres and mysql TCP services",
                 ))
+            }
+            if tcp.sni.is_empty() {
+                let prev_n = listener_non_sni_count.lookup(tcp.listener) ?? 0
+                if prev_n >= 1 {
+                    issues.push(ValidationIssue.new(
+                        "tcp_services.${name}.listener",
+                        "multiple non-SNI TCP services cannot share listener '${tcp.listener}'",
+                    ))
+                }
+                listener_non_sni_count.insert(tcp.listener.clone(), prev_n + 1)
             }
             if tcp.upstreams.is_empty() {
                 issues.push(ValidationIssue.new(
@@ -844,17 +896,64 @@ pub fn VaelwayConfig.validate(cfg: VaelwayConfig) -> Vec<ValidationIssue> {
                 ))
             }
         }
+        if cfg.admin.session_secret is .Some(ss) {
+            if ss.is_redacted_sentinel() {
+                issues.push(ValidationIssue.new(
+                    "admin.session_secret",
+                    "redacted sentinel '[REDACTED]' is not a valid credential",
+                ))
+            }
+        }
+        if cfg.admin.trusted_proxy is .Some(tp) {
+            if tp.shared_secret is .Some(sec) {
+                if sec.is_redacted_sentinel() {
+                    issues.push(ValidationIssue.new(
+                        "admin.trusted_proxy.shared_secret",
+                        "redacted sentinel '[REDACTED]' is not a valid credential",
+                    ))
+                }
+            }
+            if tp.enabled {
+                let tp_nets: Vec<IpNet> = []
+                for cidr in tp.trusted_cidrs {
+                    let ok: Option<IpNet> = try parse_ip_entry(cidr, false)
+                    if ok is .Some(net) {
+                        tp_nets.push(net)
+                    } else {
+                        issues.push(ValidationIssue.new(
+                            "admin.trusted_proxy.trusted_cidrs",
+                            "invalid or catch-all CIDR '${cidr}'",
+                        ))
+                    }
+                }
+                if CompiledIpList.new(tp_nets.view_of()).is_catch_all() {
+                    issues.push(ValidationIssue.new(
+                        "admin.trusted_proxy.trusted_cidrs",
+                        "split-half CIDRs coalesce to a catch-all network",
+                    ))
+                }
+            }
+        }
     }
 
-    // Validate global security trusted_proxies
+    // Validate global security trusted_proxies (catch-all forbidden)
+    let sec_tp_nets: Vec<IpNet> = []
     for cidr in cfg.security.trusted_proxies {
-        let ok: Option<IpNet> = try parse_ip_entry(cidr, true)
-        if ok is .None {
+        let ok: Option<IpNet> = try parse_ip_entry(cidr, false)
+        if ok is .Some(net) {
+            sec_tp_nets.push(net)
+        } else {
             issues.push(ValidationIssue.new(
                 "security.trusted_proxies",
-                "invalid CIDR '${cidr}'",
+                "invalid or catch-all CIDR '${cidr}'",
             ))
         }
+    }
+    if CompiledIpList.new(sec_tp_nets.view_of()).is_catch_all() {
+        issues.push(ValidationIssue.new(
+            "security.trusted_proxies",
+            "split-half CIDRs coalesce to a catch-all network",
+        ))
     }
     if cfg.security.ip_filter is .Some(filter) {
         validate_ip_filter("security.ip_filter", filter, cfg.ip_lists, mut issues)

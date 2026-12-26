@@ -54,7 +54,7 @@ priv fn ensure(cond: bool, move msg: str) fails { vaelway.core.VaelwayError } {
     }
 }
 
-priv fn make_work_dir(sub: str) -> str needs { std.sys.Env, std.sys.Fs } fails { vaelway.core.VaelwayError } {
+priv fn make_work_dir(sub: str) -> str needs { std.sys.Env, std.sys.Fs } {
     if std.sys.Env.var("VAELWAY_E2E_WORK_DIR") is .Some(pre) {
         if !pre.trim().is_empty() {
             return pre
@@ -80,7 +80,7 @@ priv fn check_config_fs() needs { std.sys.Env, std.sys.Fs } fails { vaelway.core
         ensure(cfg.validate().is_empty(), "examples/vaelway.ucl failed validation")?
     }
 
-    let work_dir = make_work_dir("vaelway-e2e-cfg")?
+    let work_dir = make_work_dir("vaelway-e2e-cfg")
     let cfg_path = std.path.join(work_dir, "vaelway.ucl")
     let base = "# preserve comment\nversion = 1\nadmin {\n  enabled = true\n  bind = 127.0.0.1:9090\n  bearer_tokens = [\"$${VAELWAY_ADMIN_TOKEN}\"]\n}\n"
     let with_user = vaelway.config.upsert_admin_user_ucl(base, "ops", "hash-val", "admin")
@@ -104,7 +104,7 @@ priv fn check_tls_dev_ca_and_store() needs { std.sys.Env, std.sys.Fs, std.sys.Ra
     let leaf = ca.issue_leaf("e2e.vaelway.local")?
     ensure(!vaelway.tls.inspect_pem_is_ca(leaf.cert_pem)?, "leaf cert should have is_ca=false")?
 
-    let work_dir = make_work_dir("vaelway-e2e-tls")?
+    let work_dir = make_work_dir("vaelway-e2e-tls")
     let store = vaelway.tls.FileCertStore {
         dir: work_dir,
         age_passphrase: .Some(vaelway.core.SecretString.new("e2e-passphrase")),

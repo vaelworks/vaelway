@@ -170,3 +170,38 @@ test "dns01_cleanup_runs_even_on_validation_failure_and_pkce_jwt" {
     )
     assert expired is .None
 }
+
+test "sni_resolver_single_label_wildcard_rejects_multi_label" {
+    let r = SniResolver.new()
+    r.insert(CertificateRecord {
+        domain: "*.example.com",
+        cert_pem: "CERT-WILD",
+        key_pem: vaelway.core.SecretString.new("KEY-WILD"),
+    })
+    assert (r.resolve_domain("a.example.com") ?? "") == "*.example.com"
+    assert r.resolve_domain("a.b.example.com") is .None
+    assert r.resolve_domain(".example.com") is .None
+}
+
+test "sanitize_domain_filename_strips_traversal_characters" {
+    let safe = sanitize_domain_filename("../../etc/passwd\\evil:8080 $$bad")
+    assert !safe.contains("/")
+    assert !safe.contains("\\")
+    assert !safe.contains("..")
+    assert !safe.contains(":")
+    assert !safe.contains(" ")
+    assert !safe.contains("$$")
+
+    provide { std.sys.Host } {
+        let store = FileCertStore.new("./.blood/test-invalid-certs")
+        let bad_rec = CertificateRecord {
+            domain: ".",
+            cert_pem: "CERT",
+            key_pem: vaelway.core.SecretString.new("KEY"),
+        }
+        let save_dot: Option<()> = try store.save(bad_rec)
+        assert save_dot is .None
+        let load_empty: Option<CertificateRecord> = try store.load("")
+        assert load_empty is .None
+    }
+}

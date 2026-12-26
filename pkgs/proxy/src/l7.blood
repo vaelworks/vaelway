@@ -59,7 +59,12 @@ priv fn host_matches_wildcard(host: str, pattern: str) -> bool {
         return host == pattern
     }
     let suffix = pattern[1..pattern.len()] // includes leading '.'
-    host.len() > suffix.len() && host.ends_with(suffix)
+    if host.len() <= suffix.len() || !host.ends_with(suffix) {
+        return false
+    }
+    // Single-label wildcard only: the prefix before `.example.com` must not contain '.'
+    let label = host[0..(host.len() - suffix.len())]
+    !label.is_empty() && !label.contains(".")
 }
 
 priv fn match_bucket(
@@ -171,10 +176,12 @@ pub fn apply_path_rewrite(
     cur
 }
 
-/// Generic Cell Rate Algorithm (GCRA) token-bucket rate limiter state.
+/// Generic Cell Rate Algorithm (GCRA) token-bucket rate limiter state with bounded key memory.
 pub struct GcraLimiter {
     pub emission_interval_ms: u64
     pub delay_tolerance_ms: u64
+    pub max_keys: u64 = 100_000
+    pub last_prune_ms: u64 = 0
     pub tat_by_key: Map<str, u64> = Map.new()
 }
 
@@ -191,8 +198,19 @@ pub fn GcraLimiter.new(per_second: u64, burst: u64) -> GcraLimiter {
 }
 
 /// Checks and records one request for `key` at timestamp `now_ms`. Returns `true` if allowed.
+/// Bounds map growth to `max_keys` by pruning expired entries at most once per emission interval.
 pub fn GcraLimiter.check(mut lim: GcraLimiter, key: str, now_ms: u64) -> bool {
-    let tat = lim.tat_by_key.lookup(key) ?? now_ms
+    let existing = lim.tat_by_key.lookup(key)
+    if existing is .None && lim.tat_by_key.len() >= lim.max_keys {
+        if now_ms >= lim.last_prune_ms + lim.emission_interval_ms {
+            prune_stale_gcra(mut lim.tat_by_key, now_ms)
+            lim.last_prune_ms = now_ms
+        }
+        if lim.tat_by_key.len() >= lim.max_keys {
+            return false
+        }
+    }
+    let tat = existing ?? now_ms
     let allow_at = if tat > lim.delay_tolerance_ms {
         tat - lim.delay_tolerance_ms
     } else {
@@ -204,4 +222,20 @@ pub fn GcraLimiter.check(mut lim: GcraLimiter, key: str, now_ms: u64) -> bool {
     let base = if tat > now_ms { tat } else { now_ms }
     lim.tat_by_key.insert(key.clone(), base + lim.emission_interval_ms)
     true
+}
+
+priv fn prune_stale_gcra(mut m: Map<str, u64>, now_ms: u64) {
+    let keys = m.keys_view()
+    let stale: Vec<str> = []
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if m.lookup(k) is .Some(tat) {
+            if tat <= now_ms {
+                stale.push(k.clone())
+            }
+        }
+    }
+    for k in stale {
+        let _ = m.remove(k)
+    }
 }

@@ -11,3 +11,23 @@ test "cli_version_and_schema_succeed" {
         assert run_cli(["serve", "--config", "examples/vaelway.ucl"]) == 0
     }
 }
+
+test "generate_random_salt_hex_produces_distinct_32_char_hex_salts" {
+    provide { std.sys.Host } {
+        let s1 = generate_random_salt_hex() catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let s2 = generate_random_salt_hex() catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        assert s1.len() == 32
+        assert s2.len() == 32
+        assert s1 != s2
+    }
+}

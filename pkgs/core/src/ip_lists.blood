@@ -30,17 +30,25 @@ pub fn IpListStore.register_config(
 ) fails { VaelwayError } {
     match cfg {
         .Inline { cidrs, allow_catch_all } => {
-            store.max_entries.insert(name.clone(), 100_000)
-            store.allow_catch_all.insert(name.clone(), allow_catch_all)
             let entries: Vec<DynamicIpEntry> = []
+            let nets: Vec<IpNet> = []
             for c in cidrs {
                 let net = parse_ip_entry(c, allow_catch_all) catch {
                     IpParseError { message } => fail VaelwayError.Config(message)
                 }
+                nets.push(net)
                 entries.push(DynamicIpEntry { cidr: c.clone(), net })
             }
+            let compiled = CompiledIpList.new(nets.view_of())
+            if !allow_catch_all && compiled.is_catch_all() {
+                fail VaelwayError.Config(
+                    "IP list '${name}' split-half CIDRs coalesce to a catch-all network without allow_catch_all = true",
+                )
+            }
+            store.max_entries.insert(name.clone(), 100_000)
+            store.allow_catch_all.insert(name.clone(), allow_catch_all)
             store.lists.insert(name.clone(), move entries)
-            store.recompile(name)
+            store.compiled.insert(name.clone(), move compiled)
         }
         .File { max_entries, allow_catch_all, .. } => {
             store.max_entries.insert(name.clone(), max_entries)
@@ -84,6 +92,22 @@ pub fn IpListStore.upsert_entry(
     let max_e = store.max_entries.lookup(list_name) ?? 50_000
     let net = parse_ip_entry(cidr, allow_ca) catch {
         IpParseError { message } => fail VaelwayError.Config(message)
+    }
+
+    // Reject before mutating if adding `net` coalesces into a catch-all network
+    if !allow_ca {
+        let candidate_nets: Vec<IpNet> = []
+        if store.lists.get_view(list_name) is .Some(existing_entries) {
+            for e in existing_entries.view_of() {
+                candidate_nets.push(e.net)
+            }
+        }
+        candidate_nets.push(net)
+        if CompiledIpList.new(candidate_nets.view_of()).is_catch_all() {
+            fail VaelwayError.Config(
+                "IP list '${list_name}' split-half CIDRs coalesce to a catch-all network without allow_catch_all = true",
+            )
+        }
     }
 
     let entries = store.lists.remove(list_name) ?? []
