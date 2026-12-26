@@ -6,25 +6,47 @@ pub struct RuntimeState {
     pub audit_log_path: Option<str> = .None
     pub access_log_path: Option<str> = .None
     pub docker_patch: Option<vaelway.core.ConfigPatch> = .None
+    pub rate_limiters: Map<str, vaelway.proxy.GcraLimiter> = Map.new()
+}
+
+/// Guarded TLS server slot supporting lock-free handshake checkout and atomic cert hot-swap.
+pub linear struct TlsServerSlot {
+    pub server: Option<tls.TlsServer>
+    pub generation: u64
+    pub checked_out: bool
+}
+
+/// Result of attempting to check out the active `tls.TlsServer` for a handshake.
+pub linear enum TlsCheckout {
+    Ready { server: tls.TlsServer, generation: u64 }
+    Busy
+    Unconfigured
 }
 
 /// Thread-safe shared runtime handle suitable for sharing across listener,
 /// admin API, hot-reload, and background tasks.
 pub linear struct SharedRuntime {
     pub state: std.sync.Shared<std.sync.Mutex<RuntimeState>>
-    pub tls_server: std.sync.Shared<std.sync.Mutex<Option<tls.TlsServer>>>
+    pub tls_server: std.sync.Shared<std.sync.Mutex<TlsServerSlot>>
     pub ready: std.sync.Shared<std.sync.Atomic<bool>>
     pub shutting_down: std.sync.Shared<std.sync.Atomic<bool>>
+    pub rr_counter: std.sync.Shared<std.sync.Atomic<u64>>
 }
 
 /// Wraps an owned `VaelwayRuntime` in a thread-safe `SharedRuntime`.
 pub fn SharedRuntime.new(move rt: VaelwayRuntime) -> SharedRuntime {
     let st = RuntimeState { runtime: move rt }
+    let tls_slot = TlsServerSlot {
+        server: Option<tls.TlsServer>.None,
+        generation: 0u64,
+        checked_out: false,
+    }
     SharedRuntime {
         state: std.sync.Shared.new_mutex<RuntimeState>(move st),
-        tls_server: std.sync.Shared.new_mutex<Option<tls.TlsServer>>(Option<tls.TlsServer>.None),
+        tls_server: std.sync.Shared.new_mutex<TlsServerSlot>(move tls_slot),
         ready: std.sync.Shared.new_atomic<bool>(false),
         shutting_down: std.sync.Shared.new_atomic<bool>(false),
+        rr_counter: std.sync.Shared.new_atomic<u64>(0u64),
     }
 }
 
@@ -32,25 +54,48 @@ pub fn SharedRuntime.new(move rt: VaelwayRuntime) -> SharedRuntime {
 pub fn SharedRuntime.share(s: SharedRuntime) -> SharedRuntime {
     SharedRuntime {
         state: std.sync.Shared.share<std.sync.Mutex<RuntimeState>>(s.state),
-        tls_server: std.sync.Shared.share<std.sync.Mutex<Option<tls.TlsServer>>>(s.tls_server),
+        tls_server: std.sync.Shared.share<std.sync.Mutex<TlsServerSlot>>(s.tls_server),
         ready: std.sync.Shared.share<std.sync.Atomic<bool>>(s.ready),
         shutting_down: std.sync.Shared.share<std.sync.Atomic<bool>>(s.shutting_down),
+        rr_counter: std.sync.Shared.share<std.sync.Atomic<u64>>(s.rr_counter),
+    }
+}
+
+/// Reconstructs a `SharedRuntime` inside a `fork` task by cloning each `Shareable` handle.
+pub fn SharedRuntime.from_shared_parts(
+    state: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    tls_server: std.sync.Shared<std.sync.Mutex<TlsServerSlot>>,
+    ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    shutting_down: std.sync.Shared<std.sync.Atomic<bool>>,
+    rr_counter: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> SharedRuntime {
+    SharedRuntime {
+        state: std.sync.Shared.share<std.sync.Mutex<RuntimeState>>(state),
+        tls_server: std.sync.Shared.share<std.sync.Mutex<TlsServerSlot>>(tls_server),
+        ready: std.sync.Shared.share<std.sync.Atomic<bool>>(ready),
+        shutting_down: std.sync.Shared.share<std.sync.Atomic<bool>>(shutting_down),
+        rr_counter: std.sync.Shared.share<std.sync.Atomic<u64>>(rr_counter),
     }
 }
 
 /// Releases this `SharedRuntime` handle, wiping any active `tls.TlsServer` keys when the
 /// last reference drops.
 pub fn SharedRuntime.release(move s: SharedRuntime) {
-    let SharedRuntime { state, tls_server, ready, shutting_down } = s
+    let SharedRuntime { state, tls_server, ready, shutting_down, rr_counter } = s
     std.sync.Shared.release_mutex<RuntimeState>(move state)
-    std.sync.Shared.release_mutex_with<Option<tls.TlsServer>>(move tls_server, |move opt: Option<tls.TlsServer>| {
-        match move opt {
-            .Some(srv) => srv.close()
-            .None => ()
-        }
-    })
+    std.sync.Shared.release_mutex_with<TlsServerSlot>(
+        move tls_server,
+        |move slot: TlsServerSlot| {
+            let TlsServerSlot { server, .. } = move slot
+            match move server {
+                .Some(srv) => srv.close()
+                .None => ()
+            }
+        },
+    )
     std.sync.Shared.release_atomic<bool>(move ready)
     std.sync.Shared.release_atomic<bool>(move shutting_down)
+    std.sync.Shared.release_atomic<u64>(move rr_counter)
 }
 
 /// Atomically merges `cfg` + `extra_patches`, validates, and publishes a new snapshot
@@ -70,22 +115,64 @@ pub fn SharedRuntime.apply_config(
     }
 }
 
-/// Atomically installs a new live `tls.TlsServer`, closing the previous server (if any)
-/// outside the mutex critical section.
+/// Atomically installs a new live `tls.TlsServer`, closing any previous server outside
+/// the mutex critical section.
 pub fn SharedRuntime.swap_tls_server(s: SharedRuntime, move server: tls.TlsServer) {
-    let prev: Option<tls.TlsServer> = s.tls_server.with_mutex(|mut slot: Option<tls.TlsServer>| -> Option<tls.TlsServer> {
-        std.mem.replace(mut slot, Option<tls.TlsServer>.Some(move server))
-    })
+    let prev: Option<tls.TlsServer> = s.tls_server.with_mutex(
+        |mut slot: TlsServerSlot| -> Option<tls.TlsServer> {
+            slot.generation += 1u64
+            slot.checked_out = false
+            std.mem.replace(mut slot.server, Option<tls.TlsServer>.Some(move server))
+        },
+    )
     match move prev {
         .Some(old) => old.close()
         .None => ()
     }
 }
 
-/// Returns `true` if a live `tls.TlsServer` is currently installed.
+/// Temporarily checks out the active `tls.TlsServer` for a handshake without holding any
+/// mutex across network I/O. Always pair with `checkin_tls_server`.
+pub fn SharedRuntime.checkout_tls_server(s: SharedRuntime) -> TlsCheckout {
+    s.tls_server.with_mutex(|mut slot: TlsServerSlot| -> TlsCheckout {
+        let taken = std.mem.replace(mut slot.server, Option<tls.TlsServer>.None)
+        match move taken {
+            .Some(srv) => {
+                slot.checked_out = true
+                TlsCheckout.Ready { server: move srv, generation: slot.generation }
+            }
+            .None => if slot.checked_out {
+                TlsCheckout.Busy
+            } else {
+                TlsCheckout.Unconfigured
+            }
+        }
+    })
+}
+
+/// Returns a checked-out `tls.TlsServer` to the slot if no newer certificate swap occurred
+/// during the handshake; otherwise closes the superseded `tls.TlsServer` outside the lock.
+pub fn SharedRuntime.checkin_tls_server(s: SharedRuntime, move server: tls.TlsServer, generation: u64) {
+    let discarded: Option<tls.TlsServer> = s.tls_server.with_mutex(
+        |mut slot: TlsServerSlot| -> Option<tls.TlsServer> {
+            if slot.generation == generation && slot.server is .None {
+                slot.checked_out = false
+                std.mem.replace(mut slot.server, Option<tls.TlsServer>.Some(move server))
+            } else {
+                Option<tls.TlsServer>.Some(move server)
+            }
+        },
+    )
+    match move discarded {
+        .Some(old) => old.close()
+        .None => ()
+    }
+}
+
+/// Returns `true` if a live `tls.TlsServer` is currently installed (or checked out for a handshake).
 pub fn SharedRuntime.has_tls_server(s: SharedRuntime) -> bool {
-    s.tls_server.with_mutex(|mut slot: Option<tls.TlsServer>| -> bool {
-        slot is .Some(_)
+    s.tls_server.with_mutex(|mut slot: TlsServerSlot| -> bool {
+        slot.server is .Some(_) || slot.checked_out
     })
 }
 
@@ -95,8 +182,8 @@ pub fn SharedRuntime.start_tls_handshake(
     s: SharedRuntime,
     seed: [u8; 32],
 ) -> Option<tls.ServerHandshake> {
-    s.tls_server.with_mutex(|mut slot: Option<tls.TlsServer>| -> Option<tls.ServerHandshake> {
-        if slot is .Some(srv) {
+    s.tls_server.with_mutex(|mut slot: TlsServerSlot| -> Option<tls.ServerHandshake> {
+        if slot.server is .Some(srv) {
             .Some(srv.handshake(seed))
         } else {
             .None
@@ -207,5 +294,116 @@ pub fn SharedRuntime.append_audit_entry(
                 fail vaelway.core.VaelwayError.Io("failed to append to audit log '${path}'")
             }
         }
+    }
+}
+
+/// Atomically increments and returns the next round-robin / request sequence number.
+pub fn SharedRuntime.next_request_seq(s: SharedRuntime) -> u64 {
+    s.rr_counter.with(|a: std.sync.Atomic<u64>| -> u64 {
+        a.fetch_add(1u64, std.sync.Ordering.AcqRel)
+    })
+}
+
+/// Dispatches one L7 HTTP request against the active generation without holding any mutex
+/// across upstream network or static-file I/O, then updates passive health, Prometheus
+/// metrics, and optional JSON access log.
+pub fn SharedRuntime.dispatch_l7(
+    s: SharedRuntime,
+    listener: vaelway.core.ListenerConfig,
+    req: vaelway.proxy.LiveHttpRequest,
+) -> vaelway.proxy.LiveHttpResponse needs { std.sys.Fs, std.sys.Clock, http.Client } {
+    let start_ns = std.sys.Clock.now()
+    let now_ms = start_ns / 1_000_000u64
+    let seq = s.next_request_seq()
+    let req_id = if req.headers.lookup("x-request-id") is .Some(existing) && !existing.trim().is_empty() {
+        existing
+    } else {
+        "vw-${seq}"
+    }
+
+    let req_method = req.method.clone()
+    let req_host = req.host.clone()
+    let req_target = req.target.clone()
+    let req_peer_ip = req.peer_ip.clone()
+
+    // Phase 1: Plan dispatch under brief lock (zero I/O inside lock).
+    let plan: vaelway.proxy.LiveDispatchPlan = s.state.with_mutex(|mut st: RuntimeState| -> vaelway.proxy.LiveDispatchPlan {
+        vaelway.proxy.plan_l7_request(
+            st.runtime.engine,
+            listener,
+            req,
+            seq,
+            req_id,
+            mut st.rate_limiters,
+            now_ms,
+        )
+    })
+
+    // Phase 2: Execute I/O (static file or upstream reverse proxy) completely lock-free.
+    let outcome = vaelway.proxy.execute_l7_plan(move plan)
+    let resp = outcome.response
+    let status = resp.status
+    let route_name = resp.route_name.clone()
+    let service_name = resp.service_name.clone()
+    let duration_ms = (std.sys.Clock.now() - start_ns) / 1_000_000u64
+
+    // Phase 3: Update passive health + Prometheus counters and grab access_log_path.
+    let status_class = status / 100u16
+    let access_path: Option<str> = s.state.with_mutex(|mut st: RuntimeState| -> Option<str> {
+        if outcome.health_update is .Some((addr, ok)) {
+            let cur = std.mem.replace(mut st.runtime.engine.active, .None)
+            if cur is .Some(ag) {
+                if ok {
+                    ag.health.record_success(addr, 1u32)
+                } else {
+                    ag.health.record_failure(addr, 3u32)
+                }
+                st.runtime.engine.active = .Some(move ag)
+            }
+        }
+        st.runtime.metrics.inc_counter("vaelway_http_requests_total", 1u64)
+        st.runtime.metrics.inc_counter("vaelway_http_responses_${status_class}xx_total", 1u64)
+        match st.access_log_path {
+            .Some(p) => .Some(p.clone())
+            .None => .None
+        }
+    })
+
+    // Phase 4: Append JSON access log outside lock if configured.
+    if access_path is .Some(ap) {
+        if !ap.trim().is_empty() {
+            let entry = vaelway.observability.AccessLogEntry {
+                timestamp: "${now_ms}",
+                request_id: req_id,
+                method: req_method,
+                host: req_host,
+                path: req_target,
+                status,
+                duration_ms,
+                client_ip: req_peer_ip,
+                route: route_name,
+                service: service_name,
+            }
+            let line = "${entry.format(.Json)}\n"
+            append_line_best_effort(ap, line)
+        }
+    }
+
+    resp
+}
+
+priv fn append_line_best_effort(path: str, line: str) needs { std.sys.Fs } {
+    if (try std.path.parent(path)) is .Ok(parent) {
+        if !parent.is_empty() {
+            let exists = std.sys.Fs.exists(parent) catch { std.sys.IoError { .. } => false }
+            if !exists {
+                let _ = try std.sys.Fs.make_dir_all(parent)
+            }
+        }
+    }
+    if (try std.sys.Fs.open(path, std.sys.OpenHow.Append)) is .Ok(fd) {
+        let bytes = std.bytes.of_str(line)
+        let _ = try std.sys.Fs.write_all(fd, bytes.view_of())
+        std.sys.Fs.close_quiet(move fd)
     }
 }

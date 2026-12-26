@@ -1,0 +1,526 @@
+namespace vaelway.proxy
+
+/// Transport-agnostic incoming L7 HTTP request (shared across HTTP/1.1, HTTPS/1.1, and HTTP/2).
+pub struct LiveHttpRequest {
+    pub method: str
+    pub host: str
+    pub target: str
+    pub headers: Map<str, str>
+    pub body: Vec<u8>
+    pub peer_ip: str
+    pub is_tls: bool
+}
+
+/// Transport-agnostic outgoing L7 HTTP response.
+pub struct LiveHttpResponse {
+    pub status: u16
+    pub headers: Map<str, str> = Map.new()
+    pub body: Vec<u8> = []
+    pub route_name: str = ""
+    pub service_name: str = ""
+}
+
+/// Lock-free execution plan produced from an in-memory `ProxyEngine` snapshot before
+/// performing any file or upstream network I/O.
+pub enum LiveDispatchPlan {
+    Immediate(LiveHttpResponse)
+    StaticFile {
+        fs_path: str
+        content_type: str
+        route_name: str
+        response_headers: vaelway.core.HeaderMutationConfig
+        cors_headers: Map<str, str>
+        request_id: str
+    }
+    Proxy {
+        upstream_url: str
+        upstream_addr: str
+        method: str
+        headers: Map<str, str>
+        body: Vec<u8>
+        route_name: str
+        service_name: str
+        response_headers: vaelway.core.HeaderMutationConfig
+        cors_headers: Map<str, str>
+        request_id: str
+        connect_timeout_ms: u64
+        request_timeout_ms: u64
+    }
+}
+
+/// Result of executing a `LiveDispatchPlan`, pairing the HTTP response with an optional
+/// `(upstream_addr, succeeded)` passive-health outcome for upstream proxy calls.
+pub struct LiveDispatchOutcome {
+    pub response: LiveHttpResponse
+    pub health_update: Option<(str, bool)> = .None
+}
+
+priv fn str_to_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn merge_headers_into(mut dst: Map<str, str>, src: Map<str, str>) {
+    let keys = src.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if src.get_view(k) is .Some(v) {
+            dst.insert(vaelway.core.ascii_lower(k), v.to_owned())
+        }
+    }
+}
+
+priv fn split_target_path_query(target: str) -> (str, str) {
+    if (try target.find("?")) is .Ok(idx) {
+        (target[0..idx].clone(), target[idx..target.len()].clone())
+    } else {
+        (target.clone(), "")
+    }
+}
+
+priv fn host_without_port(host: str) -> str {
+    let trimmed = host.trim()
+    if trimmed.starts_with("[") {
+        if (try trimmed.find("]")) is .Ok(idx) {
+            return trimmed[0..(idx + 1)].clone()
+        }
+        return trimmed.clone()
+    }
+    if (try trimmed.find(":")) is .Ok(idx) {
+        return trimmed[0..idx].clone()
+    }
+    trimmed.clone()
+}
+
+priv fn is_hop_by_hop_header(lower_name: str) -> bool {
+    lower_name == "connection"
+        || lower_name == "keep-alive"
+        || lower_name == "proxy-authenticate"
+        || lower_name == "proxy-authorization"
+        || lower_name == "te"
+        || lower_name == "trailers"
+        || lower_name == "transfer-encoding"
+        || lower_name == "upgrade"
+        || lower_name == "proxy-connection"
+}
+
+priv fn parse_connection_tokens(headers: Map<str, str>) -> Vec<str> {
+    let out: Vec<str> = []
+    if headers.lookup("connection") is .Some(conn) {
+        for part in conn.split(",") {
+            let tok = vaelway.core.ascii_lower(part.trim())
+            if !tok.is_empty() {
+                out.push(move tok)
+            }
+        }
+    }
+    out
+}
+
+priv fn vec_contains_str(xs: Vec<str>, needle: str) -> bool {
+    for x in xs {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_http_method(method: str) -> http.Method {
+    let m = vaelway.core.ascii_upper(method.trim())
+    if m == "GET" { return http.Method.Get }
+    if m == "HEAD" { return http.Method.Head }
+    if m == "POST" { return http.Method.Post }
+    if m == "PUT" { return http.Method.Put }
+    if m == "DELETE" { return http.Method.Delete }
+    if m == "PATCH" { return http.Method.Patch }
+    if m == "OPTIONS" { return http.Method.Options }
+    if m == "TRACE" { return http.Method.Trace }
+    if m == "QUERY" { return http.Method.Query }
+    http.Method.Get
+}
+
+priv fn split_upstream_scheme_and_authority(addr: str) -> (str, str) {
+    let trimmed = addr.trim()
+    if trimmed.starts_with("https://") {
+        return ("https", trimmed[8..trimmed.len()].clone())
+    }
+    if trimmed.starts_with("http://") {
+        return ("http", trimmed[7..trimmed.len()].clone())
+    }
+    ("http", trimmed.clone())
+}
+
+priv fn make_error_response(status: u16, msg: str, request_id: str, route_name: str, service_name: str) -> LiveHttpResponse {
+    let headers: Map<str, str> = Map.new()
+    headers.insert("content-type", "text/plain; charset=utf-8")
+    if !request_id.is_empty() {
+        headers.insert("x-request-id", request_id.clone())
+    }
+    LiveHttpResponse {
+        status,
+        headers,
+        body: str_to_bytes(msg),
+        route_name: route_name.clone(),
+        service_name: service_name.clone(),
+    }
+}
+
+/// Evaluates an incoming L7 HTTP request against the active generation in `engine`
+/// without performing any disk or network I/O, returning a `LiveDispatchPlan` that can
+/// be executed outside any runtime mutex.
+pub fn plan_l7_request(
+    engine: ProxyEngine,
+    listener: vaelway.core.ListenerConfig,
+    req: LiveHttpRequest,
+    rr_index: u64,
+    request_id: str,
+    mut rate_limiters: Map<str, GcraLimiter>,
+    now_ms: u64,
+) -> LiveDispatchPlan {
+    // 1. Plaintext HTTP -> HTTPS redirect (exempting ACME HTTP-01 challenge path)
+    if !listener.tls {
+        if listener.redirect_https_port is .Some(port) {
+            if !req.target.starts_with("/.well-known/acme-challenge/") {
+                let h = host_without_port(req.host)
+                let host_part = if h.is_empty() { "localhost" } else { h }
+                let loc = if port == 443u16 {
+                    "https://${host_part}${req.target}"
+                } else {
+                    "https://${host_part}:${port}${req.target}"
+                }
+                let hdrs: Map<str, str> = Map.new()
+                hdrs.insert("location", move loc)
+                hdrs.insert("content-type", "text/plain; charset=utf-8")
+                if !request_id.is_empty() {
+                    hdrs.insert("x-request-id", request_id.clone())
+                }
+                return .Immediate(LiveHttpResponse {
+                    status: 308u16,
+                    headers: hdrs,
+                    body: str_to_bytes("Permanent Redirect"),
+                    route_name: "_https_redirect",
+                })
+            }
+        }
+    }
+
+    // 2. Path validation
+    if !validate_http_path(req.target) {
+        return .Immediate(make_error_response(400u16, "Bad Request", request_id, "", ""))
+    }
+
+    let (path, query) = split_target_path_query(req.target)
+
+    // 3. Route matching against active generation
+    let .Some(ag) = engine.active else {
+        return .Immediate(make_error_response(503u16, "Service Unavailable", request_id, "", ""))
+    }
+    let .Some(hit) = match_http_route_compiled(
+        ag.snapshot.http_hosts,
+        req.host,
+        req.method,
+        path,
+        req.headers,
+    ) else {
+        return .Immediate(make_error_response(404u16, "Not Found", request_id, "", ""))
+    }
+
+    let route = hit.route
+    let route_name = hit.matched.route_name.clone()
+
+    // 4. CORS evaluation
+    let cors_headers: Map<str, str> = Map.new()
+    if route.cors is .Some(cors_cfg) {
+        if cors_cfg.enabled {
+            let origin = req.headers.lookup("origin") ?? ""
+            let dec = evaluate_cors(cors_cfg, origin, req.method)
+            if dec.allowed {
+                cors_headers = dec.headers
+                if dec.is_preflight_short_circuit {
+                    let hdrs = cors_headers.clone()
+                    apply_header_mutations(mut hdrs, route.response_headers)
+                    if !request_id.is_empty() {
+                        hdrs.insert("x-request-id", request_id.clone())
+                    }
+                    return .Immediate(LiveHttpResponse {
+                        status: 204u16,
+                        headers: hdrs,
+                        body: [],
+                        route_name,
+                    })
+                }
+            }
+        }
+    }
+
+    // 5. Rate limiting (GCRA)
+    if route.rate_limit is .Some(rl_cfg) {
+        let rl_key = match rl_cfg.key_by {
+            .Ip => req.peer_ip.clone()
+            .Global => "global"
+            .Header => {
+                let hname = match rl_cfg.header_name {
+                    .Some(n) => vaelway.core.ascii_lower(n)
+                    .None => "x-forwarded-for"
+                }
+                req.headers.lookup(hname) ?? req.peer_ip.clone()
+            }
+            .JwtSub => req.headers.lookup("x-jwt-sub") ?? req.peer_ip.clone()
+        }
+        let lim = rate_limiters.remove(route_name) ?? GcraLimiter.new(rl_cfg.per_second, rl_cfg.burst)
+        let allowed = lim.check(rl_key, now_ms)
+        rate_limiters.insert(route_name.clone(), move lim)
+        if !allowed {
+            return .Immediate(make_error_response(429u16, "Too Many Requests", request_id, route_name, ""))
+        }
+    }
+
+    // 6. Edge-local static / inline handlers
+    if route.respond is .Some(resp_cfg) {
+        let hdrs: Map<str, str> = Map.new()
+        hdrs.insert("content-type", resp_cfg.content_type.clone())
+        merge_headers_into(mut hdrs, cors_headers)
+        apply_header_mutations(mut hdrs, route.response_headers)
+        if !request_id.is_empty() {
+            hdrs.insert("x-request-id", request_id.clone())
+        }
+        return .Immediate(LiveHttpResponse {
+            status: resp_cfg.status,
+            headers: hdrs,
+            body: str_to_bytes(resp_cfg.body),
+            route_name,
+        })
+    }
+
+    if route.redirect is .Some(redir_cfg) {
+        let hdrs: Map<str, str> = Map.new()
+        hdrs.insert("location", redir_cfg.location.clone())
+        hdrs.insert("content-type", "text/plain; charset=utf-8")
+        merge_headers_into(mut hdrs, cors_headers)
+        apply_header_mutations(mut hdrs, route.response_headers)
+        if !request_id.is_empty() {
+            hdrs.insert("x-request-id", request_id.clone())
+        }
+        return .Immediate(LiveHttpResponse {
+            status: redir_cfg.status,
+            headers: hdrs,
+            body: str_to_bytes("Redirecting"),
+            route_name,
+        })
+    }
+
+    if route.file_server is .Some(fs_cfg) {
+        let .Some(target_file) = resolve_static_file_path(fs_cfg, hit.matched.rewritten_path) else {
+            return .Immediate(make_error_response(403u16, "Forbidden", request_id, route_name, ""))
+        }
+        return .StaticFile {
+            fs_path: target_file.fs_path,
+            content_type: target_file.content_type,
+            route_name,
+            response_headers: route.response_headers,
+            cors_headers,
+            request_id: request_id.clone(),
+        }
+    }
+
+    // 7. Reverse proxy upstream selection
+    let service_name = hit.matched.service_name.clone()
+    let .Some(svc) = ag.snapshot.services.get_view(service_name) else {
+        return .Immediate(make_error_response(502u16, "Bad Gateway", request_id, route_name, service_name))
+    }
+    let .Some(selected) = select_backend(svc, ag.health, .None, rr_index) else {
+        return .Immediate(make_error_response(503u16, "Service Unavailable", request_id, route_name, service_name))
+    }
+
+    let (scheme, authority) = split_upstream_scheme_and_authority(selected.address)
+    let upstream_url = "${scheme}://${authority}${hit.matched.rewritten_path}${query}"
+
+    // Build forwarded headers (strip hop-by-hop, apply request_headers, add X-Forwarded-*, Host)
+    let conn_tokens = parse_connection_tokens(req.headers)
+    let fwd_headers: Map<str, str> = Map.new()
+    let hkeys = req.headers.keys_view()
+    for i in 0..hkeys.len() {
+        let k = hkeys[i]
+        let lk = vaelway.core.ascii_lower(k)
+        if lk == "host" || lk == "content-length" || is_hop_by_hop_header(lk) || vec_contains_str(conn_tokens, lk) {
+            continue
+        }
+        if req.headers.get_view(k) is .Some(v) {
+            fwd_headers.insert(lk, v.to_owned())
+        }
+    }
+
+    apply_header_mutations(mut fwd_headers, route.request_headers)
+
+    let xff = if req.headers.lookup("x-forwarded-for") is .Some(existing) && !existing.trim().is_empty() {
+        "${existing}, ${req.peer_ip}"
+    } else {
+        req.peer_ip.clone()
+    }
+    fwd_headers.insert("x-forwarded-for", move xff)
+    fwd_headers.insert("x-forwarded-proto", if req.is_tls { "https" } else { "http" })
+    if !req.host.is_empty() {
+        fwd_headers.insert("x-forwarded-host", req.host.clone())
+    }
+    if !request_id.is_empty() {
+        fwd_headers.insert("x-request-id", request_id.clone())
+    }
+
+    let out_host = match svc.upstream_host {
+        .Some(uh) => uh.clone()
+        .None => if svc.preserve_host && !req.host.is_empty() {
+            req.host.clone()
+        } else {
+            authority.clone()
+        }
+    }
+    fwd_headers.insert("host", move out_host)
+
+    .Proxy {
+        upstream_url,
+        upstream_addr: selected.address,
+        method: req.method.clone(),
+        headers: fwd_headers,
+        body: req.body.clone(),
+        route_name,
+        service_name,
+        response_headers: route.response_headers,
+        cors_headers,
+        request_id: request_id.clone(),
+        connect_timeout_ms: svc.connect_timeout_ms,
+        request_timeout_ms: svc.request_timeout_ms,
+    }
+}
+
+/// Executes a `LiveDispatchPlan` outside any runtime mutex, performing static file reads
+/// or upstream HTTP forwarding via `http.Client`.
+pub fn execute_l7_plan(
+    move plan: LiveDispatchPlan,
+) -> LiveDispatchOutcome needs { std.sys.Fs, http.Client } {
+    match move plan {
+        .Immediate(resp) => LiveDispatchOutcome { response: resp }
+        .StaticFile { fs_path, content_type, route_name, response_headers, cors_headers, request_id } => {
+            let bytes_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(fs_path)
+            match bytes_res {
+                .Ok(data) => {
+                    let hdrs: Map<str, str> = Map.new()
+                    hdrs.insert("content-type", content_type)
+                    merge_headers_into(mut hdrs, cors_headers)
+                    apply_header_mutations(mut hdrs, response_headers)
+                    if !request_id.is_empty() {
+                        hdrs.insert("x-request-id", request_id)
+                    }
+                    LiveDispatchOutcome {
+                        response: LiveHttpResponse {
+                            status: 200u16,
+                            headers: hdrs,
+                            body: data,
+                            route_name,
+                        },
+                    }
+                }
+                .Err(_) => LiveDispatchOutcome {
+                    response: make_error_response(404u16, "Not Found", request_id, route_name, ""),
+                }
+            }
+        }
+        .Proxy {
+            upstream_url,
+            upstream_addr,
+            method,
+            headers,
+            body,
+            route_name,
+            service_name,
+            response_headers,
+            cors_headers,
+            request_id,
+            connect_timeout_ms,
+            request_timeout_ms,
+        } => {
+            let client_req = http.ClientRequest.new(parse_http_method(method), upstream_url)
+            client_req.timeout = http.ClientTimeout {
+                connect_ms: connect_timeout_ms,
+                headers_ms: request_timeout_ms,
+                idle_ms: request_timeout_ms,
+                total_ms: request_timeout_ms,
+            }
+            if !body.is_empty() {
+                client_req.body = http.ClientBody.Bytes { data: body }
+            }
+            let hkeys = headers.keys_view()
+            for i in 0..hkeys.len() {
+                let k = hkeys[i]
+                let lk = vaelway.core.ascii_lower(k)
+                if lk == "host" {
+                    continue
+                }
+                if headers.get_view(k) is .Some(v) {
+                    let _ = try client_req.headers.set(k, v)
+                }
+            }
+            let resp_res: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(client_req)
+            match resp_res {
+                .Ok(up_resp) => {
+                    let out_headers: Map<str, str> = Map.new()
+                    let entries = up_resp.headers.entries()
+                    for i in 0..entries.len() {
+                        let ename = vaelway.core.ascii_lower(entries[i].name)
+                        if is_hop_by_hop_header(ename) || ename == "content-length" {
+                            continue
+                        }
+                        if (try std.text.from_utf8(entries[i].value.clone())) is .Ok(val_str) {
+                            out_headers.insert(move ename, move val_str)
+                        }
+                    }
+                    merge_headers_into(mut out_headers, cors_headers)
+                    apply_header_mutations(mut out_headers, response_headers)
+                    if !request_id.is_empty() {
+                        out_headers.insert("x-request-id", request_id)
+                    }
+                    LiveDispatchOutcome {
+                        response: LiveHttpResponse {
+                            status: up_resp.status,
+                            headers: out_headers,
+                            body: up_resp.body,
+                            route_name,
+                            service_name,
+                        },
+                        health_update: .Some((upstream_addr, true)),
+                    }
+                }
+                .Err(_) => LiveDispatchOutcome {
+                    response: make_error_response(502u16, "Bad Gateway", request_id, route_name, service_name),
+                    health_update: .Some((upstream_addr, false)),
+                }
+            }
+        }
+    }
+}
+
+/// Convenience all-in-one L7 dispatcher combining `plan_l7_request`, `execute_l7_plan`,
+/// and passive health updates on `engine`.
+pub fn dispatch_l7_request(
+    mut engine: ProxyEngine,
+    listener: vaelway.core.ListenerConfig,
+    req: LiveHttpRequest,
+    rr_index: u64,
+    request_id: str,
+    mut rate_limiters: Map<str, GcraLimiter>,
+    now_ms: u64,
+) -> LiveHttpResponse needs { std.sys.Fs, http.Client } {
+    let plan = plan_l7_request(engine, listener, req, rr_index, request_id, mut rate_limiters, now_ms)
+    let outcome = execute_l7_plan(move plan)
+    if outcome.health_update is .Some((addr, ok)) {
+        let cur = std.mem.replace(mut engine.active, .None)
+        if cur is .Some(ag) {
+            if ok {
+                ag.health.record_success(addr, 1u32)
+            } else {
+                ag.health.record_failure(addr, 3u32)
+            }
+            engine.active = .Some(move ag)
+        }
+    }
+    outcome.response
+}

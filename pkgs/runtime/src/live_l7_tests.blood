@@ -1,0 +1,694 @@
+namespace vaelway.runtime
+
+/// Loopback `http.HostLookup` resolving any test hostname to `127.0.0.1`.
+priv layer TestLoopbackLookup: http.HostLookup {
+    fn resolve(_host: str) -> Vec<str> fails { http.FetchError } {
+        ["127.0.0.1"]
+    }
+}
+
+/// Echo upstream HTTP server used to verify reverse proxy path rewrites and forwarded headers.
+priv layer EchoUpstreamEx: http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/", 1u32)?
+        b.add(http.Method.Get, "/*rest", 2u32)?
+    }
+
+    fn handle(
+        _meta: http.RequestMeta,
+        mut req: http.Request,
+        _body: http.CompletedBody,
+    ) -> http.Outcome {
+        let wire = req.wire()
+        let taken = std.mem.replace(mut req, http.Request.from_wire(wire, std.bytes.Bytes.new()))
+        let rx = taken.into_rx()
+        let live = live_request_from_wire(wire, rx.view_of(), "127.0.0.1", false)
+        let proto = live.headers.lookup("x-forwarded-proto") ?? ""
+        let xff = live.headers.lookup("x-forwarded-for") ?? ""
+        let payload = "target=${live.target}|proto=${proto}|xff=${xff}"
+        let resp = http.Response.text(200u16, move payload)
+            .with_header("x-upstream", "echo-1")
+        http.Outcome.Reply(move resp)
+    }
+}
+
+priv fn run_echo_upstream(move srv: http.BoundServer) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.WorkerLane,
+    http.PipeLane,
+} {
+    provide { EchoUpstreamEx, http.Ticker.None, http.SseHub.None } {
+        let _: Option<()> = try srv.run()
+    }
+}
+
+priv fn run_http_listener_bg(
+    port_ch: std.sync.Channel<u16>,
+    handle_slot: std.sync.Shared<std.sync.Mutex<Option<http.ServerHandle>>>,
+    state: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    tls_server: std.sync.Shared<std.sync.Mutex<TlsServerSlot>>,
+    ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    shutting_down: std.sync.Shared<std.sync.Atomic<bool>>,
+    rr_counter: std.sync.Shared<std.sync.Atomic<u64>>,
+    listener: vaelway.core.ListenerConfig,
+) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+    http.WorkerLane,
+    http.PipeLane,
+} {
+    let rt = SharedRuntime.from_shared_parts(state, tls_server, ready, shutting_down, rr_counter)
+    defer rt.release()
+    let bound_res = try bind_http_listener("127.0.0.1:0", 200u64)
+    let .Ok((srv, handle)) = move bound_res else {
+        let _ = port_ch.send(0u16)
+        return
+    }
+    let port = srv.port()
+    let h_share = handle.share()
+    handle_slot.with_mutex(|mut slot: Option<http.ServerHandle>| {
+        let prev = std.mem.replace(mut slot, Option<http.ServerHandle>.Some(move h_share))
+        if move prev is .Some(old) {
+            old.release()
+        }
+    })
+    let _ = port_ch.send(port)
+    let _ = try run_http_listener(move srv, rt, listener)
+    handle.release()
+}
+
+priv fn run_upstream_bg(
+    port_ch: std.sync.Channel<u16>,
+    handle_slot: std.sync.Shared<std.sync.Mutex<Option<http.ServerHandle>>>,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.WorkerLane,
+    http.PipeLane,
+} {
+    let bound_res = try http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })
+    let .Ok((srv, handle)) = move bound_res else {
+        let _ = port_ch.send(0u16)
+        return
+    }
+    let port = srv.port()
+    let h_share = handle.share()
+    handle_slot.with_mutex(|mut slot: Option<http.ServerHandle>| {
+        let prev = std.mem.replace(mut slot, Option<http.ServerHandle>.Some(move h_share))
+        if move prev is .Some(old) {
+            old.release()
+        }
+    })
+    let _ = port_ch.send(port)
+    run_echo_upstream(move srv)
+    handle.release()
+}
+
+priv fn shutdown_server_slot(slot: std.sync.Shared<std.sync.Mutex<Option<http.ServerHandle>>>) {
+    let taken: Option<http.ServerHandle> = slot.with_mutex(|mut s: Option<http.ServerHandle>| -> Option<http.ServerHandle> {
+        std.mem.replace(mut s, Option<http.ServerHandle>.None)
+    })
+    if move taken is .Some(h) {
+        h.shutdown()
+        h.release()
+    }
+}
+
+priv fn run_tls_listener_bg(
+    port_ch: std.sync.Channel<u16>,
+    state: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    tls_server: std.sync.Shared<std.sync.Mutex<TlsServerSlot>>,
+    ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    shutting_down: std.sync.Shared<std.sync.Atomic<bool>>,
+    rr_counter: std.sync.Shared<std.sync.Atomic<u64>>,
+    listener: vaelway.core.ListenerConfig,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} {
+    let rt = SharedRuntime.from_shared_parts(state, tls_server, ready, shutting_down, rr_counter)
+    defer rt.release()
+    let bound_res = try bind_tls_listener("127.0.0.1:0")
+    let .Ok((fd, port)) = move bound_res else {
+        let _ = port_ch.send(0u16)
+        return
+    }
+    let _ = port_ch.send(port)
+    let _ = try run_tls_listener(move fd, rt, listener, stop)
+}
+
+test "live_l7_plaintext_http_respond_and_reverse_proxy" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        // 1. Start real loopback echo upstream on 127.0.0.1:0
+        let up_port_ch = std.sync.Channel.new<u16>(1u64)
+        let up_handle_slot = std.sync.Shared.new_mutex<Option<http.ServerHandle>>(Option<http.ServerHandle>.None)
+
+        let proxy_port_ch = std.sync.Channel.new<u16>(1u64)
+        let proxy_handle_slot = std.sync.Shared.new_mutex<Option<http.ServerHandle>>(Option<http.ServerHandle>.None)
+
+        let rt = SharedRuntime.new(VaelwayRuntime.new())
+        let rt_state = rt.state.share()
+        let rt_tls = rt.tls_server.share()
+        let rt_ready = rt.ready.share()
+        let rt_shut = rt.shutting_down.share()
+        let rt_rr = rt.rr_counter.share()
+
+        let listener_cfg = vaelway.core.ListenerConfig {
+            bind: "127.0.0.1:0",
+            protocol: .Http,
+            tls: false,
+        }
+
+        scope {
+            let t_up = fork {
+                run_upstream_bg(up_port_ch, up_handle_slot)
+            }
+            let up_port = up_port_ch.recv() catch {
+                std.sync.ChannelClosed { .. } => 0u16
+            }
+            assert up_port > 0u16
+
+            // Configure Vaelway with an inline respond route AND a reverse proxy route to up_port.
+            let cfg = vaelway.core.VaelwayConfig.default()
+            let slots: Map<str, vaelway.core.SlotConfig> = Map.new()
+            slots.insert(
+                "blue",
+                vaelway.core.SlotConfig {
+                    weight: 100u8,
+                    upstreams: [vaelway.core.UpstreamConfig { address: "127.0.0.1:${up_port}" }],
+                },
+            )
+            cfg.services.insert("echo-svc", vaelway.core.ServiceConfig { slots })
+            cfg.routes.insert(
+                "inline-health",
+                vaelway.core.HttpRouteConfig {
+                    priority: 20,
+                    paths: ["/health-inline"],
+                    respond: .Some(vaelway.core.StaticResponseConfig {
+                        status: 200u16,
+                        body: "{\"ok\":true}",
+                        content_type: "application/json",
+                    }),
+                },
+            )
+            let resp_hdrs = vaelway.core.HeaderMutationConfig {}
+            resp_hdrs.set.insert("x-proxy-by", "vaelway")
+            cfg.routes.insert(
+                "api-proxy",
+                vaelway.core.HttpRouteConfig {
+                    priority: 10,
+                    paths: ["/api/{*rest}"],
+                    service: "echo-svc",
+                    rewrite: .Some(vaelway.core.PathRewriteConfig { strip_prefix: .Some("/api") }),
+                    response_headers: resp_hdrs,
+                },
+            )
+            let g1 = rt.apply_config("boot", move cfg, []) catch {
+                _ => {
+                    assert false
+                    0u64
+                }
+            }
+            assert g1 == 1u64
+
+            let t_proxy = fork {
+                run_http_listener_bg(
+                    proxy_port_ch,
+                    proxy_handle_slot,
+                    rt_state,
+                    rt_tls,
+                    rt_ready,
+                    rt_shut,
+                    rt_rr,
+                    listener_cfg,
+                )
+            }
+            let proxy_port = proxy_port_ch.recv() catch {
+                std.sync.ChannelClosed { .. } => 0u16
+            }
+            assert proxy_port > 0u16
+
+            // Test inline respond route
+            let r1 = http.Client.get("http://127.0.0.1:${proxy_port}/health-inline") catch {
+                _ => {
+                    assert false
+                    shutdown_server_slot(proxy_handle_slot)
+                    shutdown_server_slot(up_handle_slot)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_proxy)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_up)
+                    return
+                }
+            }
+            assert r1.status == 200u16
+            let r1_body = if (try r1.text()) is .Ok(s) { s } else { "" }
+            assert r1_body == "{\"ok\":true}"
+
+            // Test reverse proxy route with strip_prefix, query preservation, X-Forwarded-*, and response_headers
+            let r2 = http.Client.get("http://127.0.0.1:${proxy_port}/api/items?q=42") catch {
+                _ => {
+                    assert false
+                    shutdown_server_slot(proxy_handle_slot)
+                    shutdown_server_slot(up_handle_slot)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_proxy)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_up)
+                    return
+                }
+            }
+            assert r2.status == 200u16
+            let r2_body = if (try r2.text()) is .Ok(s) { s } else { "" }
+            assert r2_body.contains("target=/items?q=42")
+            assert r2_body.contains("proto=http")
+            assert r2_body.contains("xff=127.0.0.1")
+            assert (r2.header("x-proxy-by") ?? "") == "vaelway"
+            assert (r2.header("x-upstream") ?? "") == "echo-1"
+
+            shutdown_server_slot(proxy_handle_slot)
+            shutdown_server_slot(up_handle_slot)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_proxy)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_up)
+        }
+
+        SharedRuntime {
+            state: move rt_state,
+            tls_server: move rt_tls,
+            ready: move rt_ready,
+            shutting_down: move rt_shut,
+            rr_counter: move rt_rr,
+        }.release()
+        rt.release()
+        std.sync.Channel.release<u16>(move up_port_ch)
+        std.sync.Channel.release<u16>(move proxy_port_ch)
+        std.sync.Shared.release_mutex_with<Option<http.ServerHandle>>(move up_handle_slot, |move opt: Option<http.ServerHandle>| {
+            if move opt is .Some(h) { h.release() }
+        })
+        std.sync.Shared.release_mutex_with<Option<http.ServerHandle>>(move proxy_handle_slot, |move opt: Option<http.ServerHandle>| {
+            if move opt is .Some(h) { h.release() }
+        })
+    }
+}
+
+test "live_l7_plaintext_http_https_redirect_exempts_acme" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        TestLoopbackLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+        let handle_slot = std.sync.Shared.new_mutex<Option<http.ServerHandle>>(Option<http.ServerHandle>.None)
+
+        let rt = SharedRuntime.new(VaelwayRuntime.new())
+        let cfg = vaelway.core.VaelwayConfig.default()
+        cfg.routes.insert(
+            "acme",
+            vaelway.core.HttpRouteConfig {
+                priority: 100,
+                paths: ["/.well-known/acme-challenge/{*rest}"],
+                respond: .Some(vaelway.core.StaticResponseConfig {
+                    status: 200u16,
+                    body: "acme-token-ok",
+                    content_type: "text/plain",
+                }),
+            },
+        )
+        let _ = rt.apply_config("boot", move cfg, []) catch {
+            _ => {
+                assert false
+                0u64
+            }
+        }
+
+        let rt_state = rt.state.share()
+        let rt_tls = rt.tls_server.share()
+        let rt_ready = rt.ready.share()
+        let rt_shut = rt.shutting_down.share()
+        let rt_rr = rt.rr_counter.share()
+
+        let listener_cfg = vaelway.core.ListenerConfig {
+            bind: "127.0.0.1:0",
+            protocol: .Http,
+            tls: false,
+            redirect_https_port: .Some(443u16),
+        }
+
+        scope {
+            let t_srv = fork {
+                run_http_listener_bg(
+                    port_ch,
+                    handle_slot,
+                    rt_state,
+                    rt_tls,
+                    rt_ready,
+                    rt_shut,
+                    rt_rr,
+                    listener_cfg,
+                )
+            }
+            let port = port_ch.recv() catch {
+                std.sync.ChannelClosed { .. } => 0u16
+            }
+            assert port > 0u16
+
+            // Regular path redirects 308 -> https://<host><target> (omitting :443)
+            let r1 = http.Client.get("http://app.example.test:${port}/dashboard?x=1") catch {
+                _ => {
+                    assert false
+                    shutdown_server_slot(handle_slot)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_srv)
+                    return
+                }
+            }
+            assert r1.status == 308u16
+            assert (r1.header("location") ?? "") == "https://app.example.test/dashboard?x=1"
+
+            // ACME HTTP-01 path is NOT redirected
+            let r2 = http.Client.get("http://127.0.0.1:${port}/.well-known/acme-challenge/tok123") catch {
+                _ => {
+                    assert false
+                    shutdown_server_slot(handle_slot)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_srv)
+                    return
+                }
+            }
+            assert r2.status == 200u16
+            let r2_text = if (try r2.text()) is .Ok(s) { s } else { "" }
+            assert r2_text == "acme-token-ok"
+
+            shutdown_server_slot(handle_slot)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_srv)
+        }
+
+        SharedRuntime {
+            state: move rt_state,
+            tls_server: move rt_tls,
+            ready: move rt_ready,
+            shutting_down: move rt_shut,
+            rr_counter: move rt_rr,
+        }.release()
+        rt.release()
+        std.sync.Channel.release<u16>(move port_ch)
+        std.sync.Shared.release_mutex_with<Option<http.ServerHandle>>(move handle_slot, |move opt: Option<http.ServerHandle>| {
+            if move opt is .Some(h) { h.release() }
+        })
+    }
+}
+
+priv fn send_tls_h1_get(
+    port: u16,
+    sni: str,
+    path: str,
+    trust: tls.TrustStore,
+) -> (Option<str>, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { vaelway.core.VaelwayError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option<std.os.Timespec>.None) catch {
+        std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("TLS H1 client connect failed")
+    }
+    let sname = tls.ServerName.parse(sni) catch {
+        _ => {
+            std.sys.Net.close_quiet(move fd)
+            fail vaelway.core.VaelwayError.Tls("invalid SNI")
+        }
+    }
+    let cfg = tls.ClientConfig {
+        server_name: sname,
+        roots: trust.clone(),
+        alpn: ["http/1.1"],
+    }
+    let seed: [u8; 32] = [11u8; 32]
+    let now_ts = std.time.Timestamp { ns: 1_767_225_600i64 * 1_000_000_000i64 }
+    let hs = tls.io.Handshake.client_manual(cfg, move fd, seed, now_ts)
+    let deadline = http.read_deadline(std.sys.Clock.now(), 10_000u64)
+    let sock = http.Socket.handshake(move hs, deadline) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("TLS H1 handshake failed")
+    }
+    let alpn = sock.alpn()
+    let req_wire = "GET ${path} HTTP/1.1\r\nHost: ${sni}\r\nConnection: close\r\n\r\n"
+    let req_bytes = std.bytes.of_str(req_wire)
+    sock.write_all(req_bytes.view_of(), deadline) catch {
+        _ => {
+            sock.close()
+            fail vaelway.core.VaelwayError.Io("TLS H1 write failed")
+        }
+    }
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let got_opt: Option<u64> = try sock.read(mut buf, 4096u64, deadline)
+        let got = got_opt ?? 0u64
+        if got == 0u64 {
+            break
+        }
+    }
+    sock.close()
+    let text = if (try std.text.from_utf8(buf.into_vec())) is .Ok(s) { s } else { "" }
+    (alpn, text)
+}
+
+priv fn send_tls_h2_get(
+    port: u16,
+    sni: str,
+    path: str,
+    trust: tls.TrustStore,
+) -> (str, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { vaelway.core.VaelwayError } {
+    let url_str = "https://${sni}:${port}${path}"
+    let url = http.parse_url(url_str) catch {
+        _ => fail vaelway.core.VaelwayError.Config("bad URL")
+    }
+    let deadline = http.read_deadline(std.sys.Clock.now(), 10_000u64)
+    let h2 = http.H2Socket.connect(
+        url,
+        http.H2Policy { allow_http: false, allow_private_ips: true },
+        trust,
+        http.H2Config {},
+        deadline,
+    ) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("TLS H2 connect failed for '${sni}'")
+    }
+    let msg = http.H2Message.request(http.Method.Get, url) catch {
+        _ => {
+            http.H2Socket.close(move h2)
+            fail vaelway.core.VaelwayError.Config("bad H2 request")
+        }
+    }
+    let _stream_id = h2.request(move msg) catch {
+        _ => {
+            http.H2Socket.close(move h2)
+            fail vaelway.core.VaelwayError.Tls("H2 request failed")
+        }
+    }
+    h2.flush(deadline) catch {
+        _ => {
+            http.H2Socket.close(move h2)
+            fail vaelway.core.VaelwayError.Tls("H2 flush failed")
+        }
+    }
+    let ev_outer: Option<Option<http.H2Event>> = try h2.next(deadline)
+    http.H2Socket.close(move h2)
+    let .Some(.Some(http.H2Event.Message { message, .. })) = ev_outer else {
+        fail vaelway.core.VaelwayError.Tls("did not receive H2 response message")
+    }
+    let status = ""
+    for f in message.headers {
+        let name = if (try std.text.from_utf8(f.name)) is .Ok(s) { s } else { "" }
+        if name == ":status" {
+            status = if (try std.text.from_utf8(f.value)) is .Ok(s) { s } else { "" }
+        }
+    }
+    let body = if (try std.text.from_utf8(message.body)) is .Ok(s) { s } else { "" }
+    (status, body)
+}
+
+test "live_l7_tls_https_h1_h2_and_live_cert_hotswap" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        TestLoopbackLookup,
+    } {
+        let ca = vaelway.tls.DevCa.generate("Vaelway Live TLS Test CA") catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let leaf_v1 = ca.issue_leaf("app.local.test") catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let srv_v1 = vaelway.tls.build_live_tls_server([leaf_v1], .None, ["h2", "http/1.1"]) catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let trust1 = tls.TrustStore.from_pem(std.bytes.of_str(ca.ca_cert_pem).view_of()) catch {
+            _ => {
+                srv_v1.close()
+                assert false
+                return
+            }
+        }
+        let trust2 = tls.TrustStore.from_pem(std.bytes.of_str(ca.ca_cert_pem).view_of()) catch {
+            _ => {
+                srv_v1.close()
+                assert false
+                return
+            }
+        }
+        let trust3 = tls.TrustStore.from_pem(std.bytes.of_str(ca.ca_cert_pem).view_of()) catch {
+            _ => {
+                srv_v1.close()
+                assert false
+                return
+            }
+        }
+
+        let rt = SharedRuntime.new(VaelwayRuntime.new())
+        let cfg = vaelway.core.VaelwayConfig.default()
+        cfg.routes.insert(
+            "hello",
+            vaelway.core.HttpRouteConfig {
+                priority: 10,
+                paths: ["/hello"],
+                respond: .Some(vaelway.core.StaticResponseConfig {
+                    status: 200u16,
+                    body: "hello-tls",
+                    content_type: "text/plain; charset=utf-8",
+                }),
+            },
+        )
+        let _ = rt.apply_config("boot", move cfg, []) catch {
+            _ => {
+                assert false
+                0u64
+            }
+        }
+        rt.swap_tls_server(move srv_v1)
+
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        let rt_state = rt.state.share()
+        let rt_tls = rt.tls_server.share()
+        let rt_ready = rt.ready.share()
+        let rt_shut = rt.shutting_down.share()
+        let rt_rr = rt.rr_counter.share()
+        let listener_cfg = vaelway.core.ListenerConfig {
+            bind: "127.0.0.1:0",
+            protocol: .Https,
+            tls: true,
+            http2: true,
+        }
+
+        scope {
+            let t_tls = fork {
+                run_tls_listener_bg(
+                    port_ch,
+                    rt_state,
+                    rt_tls,
+                    rt_ready,
+                    rt_shut,
+                    rt_rr,
+                    listener_cfg,
+                    stop,
+                )
+            }
+            let port = port_ch.recv() catch {
+                std.sync.ChannelClosed { .. } => 0u16
+            }
+            assert port > 0u16
+
+            // 1. Real TLS 1.3 + HTTP/1.1 request
+            let (alpn_h1, raw_h1) = send_tls_h1_get(port, "app.local.test", "/hello", trust1) catch {
+                _ => {
+                    assert false
+                    stop.with(|a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_tls)
+                    return
+                }
+            }
+            assert alpn_h1 == .Some("http/1.1")
+            assert raw_h1.contains("HTTP/1.1 200 OK")
+            assert raw_h1.contains("hello-tls")
+
+            // 2. Real TLS 1.3 + HTTP/2 (ALPN "h2") request against the same HTTPS listener
+            let (st_h2, body_h2) = send_tls_h2_get(port, "app.local.test", "/hello", trust2) catch {
+                _ => {
+                    assert false
+                    stop.with(|a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_tls)
+                    return
+                }
+            }
+            assert st_h2 == "200"
+            assert body_h2 == "hello-tls"
+
+            // 3. Hot-swap TlsServer on SharedRuntime with a new cert for v2.local.test
+            //    without restarting the listener!
+            let leaf_v2 = ca.issue_leaf("v2.local.test") catch {
+                _ => {
+                    assert false
+                    stop.with(|a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_tls)
+                    return
+                }
+            }
+            let srv_v2 = vaelway.tls.build_live_tls_server([leaf_v2], .None, ["h2", "http/1.1"]) catch {
+                _ => {
+                    assert false
+                    stop.with(|a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_tls)
+                    return
+                }
+            }
+            rt.swap_tls_server(move srv_v2)
+
+            let (st_v2, body_v2) = send_tls_h2_get(port, "v2.local.test", "/hello", trust3) catch {
+                _ => {
+                    assert false
+                    stop.with(|a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_tls)
+                    return
+                }
+            }
+            assert st_v2 == "200"
+            assert body_v2 == "hello-tls"
+
+            stop.with(|a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_tls)
+        }
+
+        SharedRuntime {
+            state: move rt_state,
+            tls_server: move rt_tls,
+            ready: move rt_ready,
+            shutting_down: move rt_shut,
+            rr_counter: move rt_rr,
+        }.release()
+        rt.release()
+        std.sync.Shared.release_atomic<bool>(move stop)
+        std.sync.Channel.release<u16>(move port_ch)
+    }
+}

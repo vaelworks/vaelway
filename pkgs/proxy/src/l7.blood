@@ -8,6 +8,41 @@ pub struct RouteMatch {
     pub priority: i32
 }
 
+/// Matched route metadata paired with the full `CompiledRoute` configuration.
+pub struct CompiledRouteHit {
+    pub matched: RouteMatch
+    pub route: vaelway.core.CompiledRoute
+}
+
+/// Matches `(host, method, path, headers)` against `hosts`, returning both `RouteMatch`
+/// and the matched `CompiledRoute` for live L7 dispatch.
+pub fn match_http_route_compiled(
+    hosts: vaelway.core.CompiledHttpHosts,
+    host: str,
+    method: str,
+    path: str,
+    headers: Map<str, str>,
+) -> Option<CompiledRouteHit> {
+    let norm_host = strip_host_port(vaelway.core.ascii_lower(host.trim()))
+    let norm_method = vaelway.core.ascii_upper(method.trim())
+
+    if hosts.exact.get_view(norm_host) is .Some(bucket) {
+        if match_bucket_compiled(bucket, norm_method, path, headers) is .Some(hit) {
+            return .Some(hit)
+        }
+    }
+
+    for w in hosts.wildcards {
+        if host_matches_wildcard(norm_host, w.host_pattern) {
+            if match_bucket_compiled(w, norm_method, path, headers) is .Some(hit) {
+                return .Some(hit)
+            }
+        }
+    }
+
+    match_bucket_compiled(hosts.fallback, norm_method, path, headers)
+}
+
 /// Matches `(host, method, path, headers)` against `hosts` using exact host ->
 /// most-specific wildcard host -> fallback `"*"` host buckets, evaluating routes
 /// in priority-descending order.
@@ -65,6 +100,36 @@ priv fn host_matches_wildcard(host: str, pattern: str) -> bool {
     // Single-label wildcard only: the prefix before `.example.com` must not contain '.'
     let label = host[0..(host.len() - suffix.len())]
     !label.is_empty() && !label.contains(".")
+}
+
+priv fn match_bucket_compiled(
+    bucket: vaelway.core.CompiledHostBucket,
+    method: str,
+    path: str,
+    headers: Map<str, str>,
+) -> Option<CompiledRouteHit> {
+    for rt in bucket.routes {
+        if !method_matches(rt.methods.view_of(), method) {
+            continue
+        }
+        if !paths_match(rt.paths.view_of(), path) {
+            continue
+        }
+        if !headers_match(rt.headers, headers) {
+            continue
+        }
+        let rewritten = apply_path_rewrite(path, rt.strip_prefix, rt.add_prefix)
+        return .Some(CompiledRouteHit {
+            matched: RouteMatch {
+                route_name: rt.name.clone(),
+                service_name: rt.service.clone(),
+                rewritten_path: rewritten,
+                priority: rt.priority,
+            },
+            route: rt.clone(),
+        })
+    }
+    .None
 }
 
 priv fn match_bucket(
