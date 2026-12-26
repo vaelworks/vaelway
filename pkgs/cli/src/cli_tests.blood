@@ -1,19 +1,19 @@
 namespace vaelway.cli
 
 test "cli_version_and_schema_succeed" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         assert run_cli(["version"]) == 0
         assert run_cli(["schema"]) == 0
         assert run_cli(["--help"]) == 0
         assert run_cli(["validate", "--config", "examples/vaelway.ucl", "--json"]) == 0
         assert run_cli(["doctor", "--config", "examples/vaelway.ucl", "--json"]) == 0
         assert run_cli(["config", "dump", "--config", "examples/vaelway.ucl"]) == 0
-        assert run_cli(["serve", "--config", "examples/vaelway.ucl"]) == 0
+        assert run_cli(["serve", "--dry-run", "--config", "examples/vaelway.ucl"]) == 0
     }
 }
 
 test "generate_random_salt_hex_produces_distinct_32_char_hex_salts" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
         let s1 = generate_random_salt_hex() catch {
             _ => {
                 assert false

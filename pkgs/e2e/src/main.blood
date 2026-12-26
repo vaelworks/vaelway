@@ -2,7 +2,17 @@ namespace vaelway.e2e
 
 /// Runs cross-platform OS, crypto, TLS, config, proxy, admin, and runtime E2E checks.
 /// Exits `0` if every check passes, `1` on any failure.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+pub fn main() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+    std.sys.Stdio,
+} {
     let passed: u64 = 0
     let failed: u64 = 0
 
@@ -23,6 +33,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Std
 
     let r6: Result<(), vaelway.core.VaelwayError> = try check_runtime()
     if report("runtime_merge_deploy_audit_http1", r6) { passed += 1 } else { failed += 1 }
+
+    let r7: Result<(), vaelway.core.VaelwayError> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        try vaelway.runtime.run_live_loopback_e2e_smoke()
+    }
+    if report("live_loopback_proxy_and_admin", r7) { passed += 1 } else { failed += 1 }
 
     write_out("vaelway-e2e: passed=${passed} failed=${failed}\n")
     if failed == 0 { 0 } else { 1 }

@@ -1,0 +1,790 @@
+namespace vaelway.runtime
+
+priv struct BoundHttpEntry {
+    srv: http.BoundServer
+    listener: vaelway.core.ListenerConfig
+}
+
+priv struct BoundTlsEntry {
+    fd: std.os.Fd
+    listener: vaelway.core.ListenerConfig
+}
+
+priv struct BoundL4Entry {
+    name: str
+    fd: std.os.Fd
+    listener: vaelway.core.ListenerConfig
+}
+
+priv fn write_stdout_line(msg: str) needs { std.sys.Stdio } {
+    let line = "${msg}\n"
+    let _ = try std.sys.Stdio.write_out(std.bytes.of_str(line).view_of())
+}
+
+priv fn cleanup_bound_listeners(
+    move http_entries: Vec<BoundHttpEntry>,
+    move tls_entries: Vec<BoundTlsEntry>,
+    move l4_entries: Vec<BoundL4Entry>,
+    move handles: Vec<http.ServerHandle>,
+    move admin_srv: Option<http.BoundServer>,
+) needs { std.sys.Net } {
+    for h in move handles {
+        h.shutdown()
+        h.release()
+    }
+    for e in move http_entries {
+        e.srv.close()
+    }
+    for e in move tls_entries {
+        std.sys.Net.close_quiet(move e.fd)
+    }
+    for e in move l4_entries {
+        std.sys.Net.close_quiet(move e.fd)
+    }
+    if move admin_srv is .Some(asrv) {
+        asrv.close()
+    }
+}
+
+priv fn send_http_entry_or_close(
+    ch: std.sync.Channel<BoundHttpEntry>,
+    move entry: BoundHttpEntry,
+) needs { std.sys.Net } {
+    match ch.send(move entry) {
+        .Ok(_) => ()
+        .Err(.Full { item }) => {
+            let BoundHttpEntry { srv, .. } = move item
+            srv.close()
+        }
+        .Err(.Closed { item }) => {
+            let BoundHttpEntry { srv, .. } = move item
+            srv.close()
+        }
+    }
+}
+
+priv fn send_tls_entry_or_close(
+    ch: std.sync.Channel<BoundTlsEntry>,
+    move entry: BoundTlsEntry,
+) needs { std.sys.Net } {
+    match ch.send(move entry) {
+        .Ok(_) => ()
+        .Err(.Full { item }) => {
+            let BoundTlsEntry { fd, .. } = move item
+            std.sys.Net.close_quiet(move fd)
+        }
+        .Err(.Closed { item }) => {
+            let BoundTlsEntry { fd, .. } = move item
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+}
+
+priv fn send_l4_entry_or_close(
+    ch: std.sync.Channel<BoundL4Entry>,
+    move entry: BoundL4Entry,
+) needs { std.sys.Net } {
+    match ch.send(move entry) {
+        .Ok(_) => ()
+        .Err(.Full { item }) => {
+            let BoundL4Entry { fd, .. } = move item
+            std.sys.Net.close_quiet(move fd)
+        }
+        .Err(.Closed { item }) => {
+            let BoundL4Entry { fd, .. } = move item
+            std.sys.Net.close_quiet(move fd)
+        }
+    }
+}
+
+priv fn send_srv_or_close(
+    ch: std.sync.Channel<http.BoundServer>,
+    move srv: http.BoundServer,
+) needs { std.sys.Net } {
+    match ch.send(move srv) {
+        .Ok(_) => ()
+        .Err(.Full { item }) => item.close()
+        .Err(.Closed { item }) => item.close()
+    }
+}
+
+priv fn send_fd_or_close(
+    ch: std.sync.Channel<std.os.Fd>,
+    move fd: std.os.Fd,
+) needs { std.sys.Net } {
+    match ch.send(move fd) {
+        .Ok(_) => ()
+        .Err(.Full { item }) => std.sys.Net.close_quiet(move item)
+        .Err(.Closed { item }) => std.sys.Net.close_quiet(move item)
+    }
+}
+
+priv fn run_http_entry_from_channel(
+    ch: std.sync.Channel<BoundHttpEntry>,
+    move state: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    move tls_server: std.sync.Shared<std.sync.Mutex<TlsServerSlot>>,
+    move ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    move shutting_down: std.sync.Shared<std.sync.Atomic<bool>>,
+    move rr_counter: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+    http.WorkerLane,
+    http.PipeLane,
+} {
+    let rt = SharedRuntime { state, tls_server, ready, shutting_down, rr_counter }
+    defer rt.release()
+    let res = try ch.recv()
+    if move res is .Ok(entry) {
+        let BoundHttpEntry { srv, listener } = move entry
+        let _ = try run_http_listener(move srv, rt, listener)
+    }
+}
+
+priv fn run_tls_entry_from_channel(
+    ch: std.sync.Channel<BoundTlsEntry>,
+    move state: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    move tls_server: std.sync.Shared<std.sync.Mutex<TlsServerSlot>>,
+    move ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    move shutting_down: std.sync.Shared<std.sync.Atomic<bool>>,
+    move rr_counter: std.sync.Shared<std.sync.Atomic<u64>>,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} {
+    let rt = SharedRuntime { state, tls_server, ready, shutting_down, rr_counter }
+    defer rt.release()
+    defer stop.release()
+    let res = try ch.recv()
+    if move res is .Ok(entry) {
+        let BoundTlsEntry { fd, listener } = move entry
+        let _ = try run_tls_listener(move fd, rt, listener, stop)
+    }
+}
+
+priv fn run_l4_entry_from_channel(
+    ch: std.sync.Channel<BoundL4Entry>,
+    move state: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    move tls_server: std.sync.Shared<std.sync.Mutex<TlsServerSlot>>,
+    move ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    move shutting_down: std.sync.Shared<std.sync.Atomic<bool>>,
+    move rr_counter: std.sync.Shared<std.sync.Atomic<u64>>,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} {
+    let rt = SharedRuntime { state, tls_server, ready, shutting_down, rr_counter }
+    defer rt.release()
+    defer stop.release()
+    let res = try ch.recv()
+    if move res is .Ok(entry) {
+        let BoundL4Entry { name, fd, listener } = move entry
+        let _ = try run_l4_listener(move fd, rt, name, listener, stop)
+    }
+}
+
+priv fn release_shared_parts(
+    move state: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    move tls_server: std.sync.Shared<std.sync.Mutex<TlsServerSlot>>,
+    move ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    move shutting_down: std.sync.Shared<std.sync.Atomic<bool>>,
+    move rr_counter: std.sync.Shared<std.sync.Atomic<u64>>,
+) {
+    let tmp = SharedRuntime { state, tls_server, ready, shutting_down, rr_counter }
+    tmp.release()
+}
+
+priv fn run_http_from_channel(
+    ch: std.sync.Channel<http.BoundServer>,
+    move state: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    move tls_server: std.sync.Shared<std.sync.Mutex<TlsServerSlot>>,
+    move ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    move shutting_down: std.sync.Shared<std.sync.Atomic<bool>>,
+    move rr_counter: std.sync.Shared<std.sync.Atomic<u64>>,
+    listener: vaelway.core.ListenerConfig,
+) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+    http.WorkerLane,
+    http.PipeLane,
+} {
+    let rt = SharedRuntime { state, tls_server, ready, shutting_down, rr_counter }
+    defer rt.release()
+    if (try ch.recv()) is .Ok(srv) {
+        let _ = try run_http_listener(move srv, rt, listener)
+    }
+}
+
+priv fn run_tls_from_channel(
+    ch: std.sync.Channel<std.os.Fd>,
+    move state: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    move tls_server: std.sync.Shared<std.sync.Mutex<TlsServerSlot>>,
+    move ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    move shutting_down: std.sync.Shared<std.sync.Atomic<bool>>,
+    move rr_counter: std.sync.Shared<std.sync.Atomic<u64>>,
+    listener: vaelway.core.ListenerConfig,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} {
+    let rt = SharedRuntime { state, tls_server, ready, shutting_down, rr_counter }
+    defer rt.release()
+    defer stop.release()
+    if (try ch.recv()) is .Ok(fd) {
+        let _ = try run_tls_listener(move fd, rt, listener, stop)
+    }
+}
+
+priv fn run_l4_from_channel(
+    ch: std.sync.Channel<std.os.Fd>,
+    move state: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    move tls_server: std.sync.Shared<std.sync.Mutex<TlsServerSlot>>,
+    move ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    move shutting_down: std.sync.Shared<std.sync.Atomic<bool>>,
+    move rr_counter: std.sync.Shared<std.sync.Atomic<u64>>,
+    listener_name: str,
+    listener: vaelway.core.ListenerConfig,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} {
+    let rt = SharedRuntime { state, tls_server, ready, shutting_down, rr_counter }
+    defer rt.release()
+    defer stop.release()
+    if (try ch.recv()) is .Ok(fd) {
+        let _ = try run_l4_listener(move fd, rt, listener_name, listener, stop)
+    }
+}
+
+priv fn run_admin_from_channel(
+    ch: std.sync.Channel<http.BoundServer>,
+    move state: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    move tls_server: std.sync.Shared<std.sync.Mutex<TlsServerSlot>>,
+    move ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    move shutting_down: std.sync.Shared<std.sync.Atomic<bool>>,
+    move rr_counter: std.sync.Shared<std.sync.Atomic<u64>>,
+    config_path: Option<str>,
+    env_overrides: Map<str, str>,
+) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    http.WorkerLane,
+    http.PipeLane,
+} {
+    let rt = SharedRuntime { state, tls_server, ready, shutting_down, rr_counter }
+    defer rt.release()
+    if (try ch.recv()) is .Ok(srv) {
+        let _ = try run_admin_listener(move srv, rt, config_path, env_overrides)
+    }
+}
+
+priv fn run_docker_from_parts(
+    move state: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    move tls_server: std.sync.Shared<std.sync.Mutex<TlsServerSlot>>,
+    move ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    move shutting_down: std.sync.Shared<std.sync.Atomic<bool>>,
+    move rr_counter: std.sync.Shared<std.sync.Atomic<u64>>,
+    docker_cfg: vaelway.core.DockerProviderConfig,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+} {
+    let rt = SharedRuntime { state, tls_server, ready, shutting_down, rr_counter }
+    defer rt.release()
+    defer stop.release()
+    run_docker_discovery_loop(rt, docker_cfg, stop)
+}
+
+priv fn run_acme_from_parts(
+    move state: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    move tls_server: std.sync.Shared<std.sync.Mutex<TlsServerSlot>>,
+    move ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    move shutting_down: std.sync.Shared<std.sync.Atomic<bool>>,
+    move rr_counter: std.sync.Shared<std.sync.Atomic<u64>>,
+    cfg: vaelway.core.VaelwayConfig,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+} {
+    let rt = SharedRuntime { state, tls_server, ready, shutting_down, rr_counter }
+    defer rt.release()
+    defer stop.release()
+    run_acme_renewal_loop(rt, cfg, stop)
+}
+
+priv fn reload_config_from_disk(
+    rt: SharedRuntime,
+    config_path: str,
+    env_overrides: Map<str, str>,
+) -> u64 needs { std.sys.Fs } fails { vaelway.core.VaelwayError } {
+    let raw = std.sys.Fs.read_text(config_path) catch {
+        std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("failed to read '${config_path}'")
+        std.Malformed { .. } => fail vaelway.core.VaelwayError.Config("invalid UTF-8 in '${config_path}'")
+    }
+    let next_cfg = vaelway.config.load_ucl_config(raw)?
+    vaelway.config.apply_vaelway_env_overrides(mut next_cfg, { k => env_overrides.lookup(k) })
+    let extra_patches: Vec<vaelway.core.ConfigPatch> = []
+    let dp_opt = rt.state.with_mutex(|mut st: RuntimeState| -> Option<vaelway.core.ConfigPatch> {
+        st.docker_patch.clone()
+    })
+    if dp_opt is .Some(dp) {
+        extra_patches.push(move dp)
+    }
+    let gen = rt.apply_config("sighup-reload", move next_cfg, move extra_patches)?
+    let _ = try rt.append_audit_entry("sighup", "config.reload", config_path.clone(), "reloaded generation=${gen}", "0")
+    gen
+}
+
+/// Runs Vaelway as a long-running reverse proxy process:
+/// 1. Opens `std.sys.Signals` (`SIGINT`, `SIGTERM`, `SIGHUP`) before spawning worker threads.
+/// 2. Boots `SharedRuntime`, loads TLS certificates (including Rust bundle layout), and binds all
+///    configured HTTP, HTTPS, L4 TCP/TLS, and Admin listeners up front (failing fast on bind error).
+/// 3. Spawns listeners, Docker discovery, and ACME DNS-01 renewal loops on `PoolTasks`.
+/// 4. Handles `SIGHUP` for live config reload and `SIGINT`/`SIGTERM` for graceful drain and exit.
+pub fn serve_runtime(
+    config_path: str,
+    move cfg: vaelway.core.VaelwayConfig,
+    env_overrides: Map<str, str>,
+) -> u8 needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
+    // 1. Open OS signal watcher BEFORE spawning any worker threads (Linux signalfd mask inheritance).
+    let watcher_res = try std.sys.Signals.open([
+        std.sys.Signal.Int,
+        std.sys.Signal.Term,
+        std.sys.Signal.Hup,
+    ])
+    let watcher = match move watcher_res {
+        .Ok(w) => move w
+        .Err(_) => {
+            std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term]) catch {
+                std.sys.IoError { .. } => {
+                    std.sys.Stdio.eprintln("serve: failed to initialize OS signal watcher")
+                    return 1u8
+                }
+            }
+        }
+    }
+
+    // 2. Initialize SharedRuntime and apply generation 1.
+    let rt = SharedRuntime.new(VaelwayRuntime.new())
+    if !cfg.admin.audit_log_path.trim().is_empty() {
+        rt.set_audit_log_path(.Some(cfg.admin.audit_log_path.clone()))
+    }
+    if cfg.observability.access_log.enabled && !cfg.observability.access_log.path.trim().is_empty() {
+        rt.set_access_log_path(.Some(cfg.observability.access_log.path.clone()))
+    }
+
+    let cfg_copy = cfg.clone()
+    let gen = rt.apply_config("boot", move cfg, []) catch {
+        err => {
+            std.sys.Stdio.eprintln("serve: ${err.message()}")
+            let _ = try watcher.close()
+            rt.release()
+            return 1u8
+        }
+    }
+
+    // 3. Bootstrap TLS certificates from disk (+ optional DevCa fallback).
+    let cert_res = try bootstrap_tls_certs(rt, cfg_copy)
+    if cert_res is .Err(err) {
+        std.sys.Stdio.eprintln("serve: TLS bootstrap failed: ${err.message()}")
+        let _ = try watcher.close()
+        rt.release()
+        return 1u8
+    }
+
+    // 4. Bind ALL configured listeners up front (fail fast on any bind error).
+    let http_entries: Vec<BoundHttpEntry> = []
+    let tls_entries: Vec<BoundTlsEntry> = []
+    let l4_entries: Vec<BoundL4Entry> = []
+    let handles: Vec<http.ServerHandle> = []
+    let admin_srv: Option<http.BoundServer> = .None
+
+    let lkeys: Vec<str> = []
+    let lview = cfg_copy.listeners.keys_view()
+    for i in 0..lview.len() {
+        lkeys.push(lview[i].clone())
+    }
+    let listener_count = lkeys.len()
+    for i in 0..lkeys.len() {
+        let lname = lkeys[i]
+        let .Some(lcfg) = cfg_copy.listeners.get_view(lname) else { continue }
+        let lcfg_owned = vaelway.core.ListenerConfig {
+            bind: lcfg.bind.clone(),
+            protocol: lcfg.protocol,
+            tls: lcfg.tls,
+            http2: lcfg.http2,
+            h2c: lcfg.h2c,
+            redirect_https_port: lcfg.redirect_https_port,
+            read_timeout: lcfg.read_timeout,
+            write_timeout: lcfg.write_timeout,
+            idle_timeout: lcfg.idle_timeout,
+            drain_timeout: lcfg.drain_timeout,
+            max_connections: lcfg.max_connections,
+            proxy_protocol: lcfg.proxy_protocol.clone(),
+        }
+        let drain_ms = if lcfg_owned.drain_timeout.millis > 0u64 {
+            lcfg_owned.drain_timeout.millis
+        } else {
+            5_000u64
+        }
+        if lcfg_owned.protocol == .Tcp {
+            let b_res = try bind_l4_listener(lcfg_owned.bind)
+            match move b_res {
+                .Ok((fd, _port)) => {
+                    l4_entries.push(BoundL4Entry { name: lname.clone(), fd, listener: lcfg_owned })
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("serve: failed to bind L4 listener '${lname}' on '${lcfg_owned.bind}': ${err.message()}")
+                    cleanup_bound_listeners(move http_entries, move tls_entries, move l4_entries, move handles, move admin_srv)
+                    let _ = try watcher.close()
+                    rt.release()
+                    return 1u8
+                }
+            }
+        } else if lcfg_owned.tls || lcfg_owned.protocol == .Https {
+            let b_res = try bind_tls_listener(lcfg_owned.bind)
+            match move b_res {
+                .Ok((fd, _port)) => {
+                    tls_entries.push(BoundTlsEntry { fd, listener: lcfg_owned })
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("serve: failed to bind TLS listener '${lname}' on '${lcfg_owned.bind}': ${err.message()}")
+                    cleanup_bound_listeners(move http_entries, move tls_entries, move l4_entries, move handles, move admin_srv)
+                    let _ = try watcher.close()
+                    rt.release()
+                    return 1u8
+                }
+            }
+        } else {
+            let b_res = try bind_http_listener(lcfg_owned.bind, drain_ms)
+            match move b_res {
+                .Ok((srv, handle)) => {
+                    http_entries.push(BoundHttpEntry { srv, listener: lcfg_owned })
+                    handles.push(move handle)
+                }
+                .Err(err) => {
+                    std.sys.Stdio.eprintln("serve: failed to bind HTTP listener '${lname}' on '${lcfg_owned.bind}': ${err.message()}")
+                    cleanup_bound_listeners(move http_entries, move tls_entries, move l4_entries, move handles, move admin_srv)
+                    let _ = try watcher.close()
+                    rt.release()
+                    return 1u8
+                }
+            }
+        }
+    }
+
+    let admin_desc = "disabled"
+    if cfg_copy.admin.enabled {
+        let a_res = try bind_admin_listener(cfg_copy.admin.bind, 2_000u64)
+        match move a_res {
+            .Ok((asrv, ahandle)) => {
+                let prev = std.mem.replace(mut admin_srv, Option<http.BoundServer>.Some(move asrv))
+                if move prev is .Some(old) {
+                    old.close()
+                }
+                handles.push(move ahandle)
+                admin_desc = cfg_copy.admin.bind.clone()
+            }
+            .Err(err) => {
+                std.sys.Stdio.eprintln("serve: failed to bind Admin listener on '${cfg_copy.admin.bind}': ${err.message()}")
+                cleanup_bound_listeners(move http_entries, move tls_entries, move l4_entries, move handles, move admin_srv)
+                let _ = try watcher.close()
+                rt.release()
+                return 1u8
+            }
+        }
+    }
+
+    // 5. Mark ready and emit startup banner.
+    rt.set_ready(true)
+    write_stdout_line(
+        "vaelway serve: ready generation=${gen} listeners=${listener_count} admin=${admin_desc}",
+    )
+
+    // 6. Spawn all listeners, Docker discovery, and ACME renewal on PoolTasks.
+    let stop: std.sync.Shared<std.sync.Atomic<bool>> =
+        std.sync.Shared.new(std.sync.Atomic.new(false))
+    let http_count = http_entries.len()
+    let tls_count = tls_entries.len()
+    let l4_count = l4_entries.len()
+    let has_admin = admin_srv is .Some(_)
+
+    let http_ch: std.sync.Channel<BoundHttpEntry> = std.sync.Channel.new(if http_count > 0u64 { http_count } else { 1u64 })
+    let tls_ch: std.sync.Channel<BoundTlsEntry> = std.sync.Channel.new(if tls_count > 0u64 { tls_count } else { 1u64 })
+    let l4_ch: std.sync.Channel<BoundL4Entry> = std.sync.Channel.new(if l4_count > 0u64 { l4_count } else { 1u64 })
+    let admin_ch: std.sync.Channel<http.BoundServer> = std.sync.Channel.new(1u64)
+
+    for e in move http_entries {
+        send_http_entry_or_close(http_ch, move e)
+    }
+    for e in move tls_entries {
+        send_tls_entry_or_close(tls_ch, move e)
+    }
+    for e in move l4_entries {
+        send_l4_entry_or_close(l4_ch, move e)
+    }
+    if move admin_srv is .Some(asrv) {
+        send_srv_or_close(admin_ch, move asrv)
+    }
+
+    let rt_state = rt.state.share()
+    let rt_tls = rt.tls_server.share()
+    let rt_ready = rt.ready.share()
+    let rt_shut = rt.shutting_down.share()
+    let rt_rr = rt.rr_counter.share()
+    let admin_cfg_path = Option<str>.Some(config_path.clone())
+    let admin_env = env_overrides.clone()
+    let docker_cfg = cfg_copy.docker.clone()
+    let acme_cfg = cfg_copy.clone()
+
+    provide {
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        http.DnsLookup,
+    } {
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _ in 0..http_count {
+                tasks.push(fork {
+                    run_http_entry_from_channel(
+                        http_ch,
+                        rt_state.share(),
+                        rt_tls.share(),
+                        rt_ready.share(),
+                        rt_shut.share(),
+                        rt_rr.share(),
+                    )
+                })
+            }
+
+            for _ in 0..tls_count {
+                tasks.push(fork {
+                    run_tls_entry_from_channel(
+                        tls_ch,
+                        rt_state.share(),
+                        rt_tls.share(),
+                        rt_ready.share(),
+                        rt_shut.share(),
+                        rt_rr.share(),
+                        stop.share(),
+                    )
+                })
+            }
+
+            for _ in 0..l4_count {
+                tasks.push(fork {
+                    run_l4_entry_from_channel(
+                        l4_ch,
+                        rt_state.share(),
+                        rt_tls.share(),
+                        rt_ready.share(),
+                        rt_shut.share(),
+                        rt_rr.share(),
+                        stop.share(),
+                    )
+                })
+            }
+
+            if has_admin {
+                tasks.push(fork {
+                    run_admin_from_channel(
+                        admin_ch,
+                        rt_state.share(),
+                        rt_tls.share(),
+                        rt_ready.share(),
+                        rt_shut.share(),
+                        rt_rr.share(),
+                        admin_cfg_path,
+                        admin_env,
+                    )
+                })
+            }
+
+            if cfg_copy.docker.enabled {
+                tasks.push(fork {
+                    run_docker_from_parts(
+                        rt_state.share(),
+                        rt_tls.share(),
+                        rt_ready.share(),
+                        rt_shut.share(),
+                        rt_rr.share(),
+                        docker_cfg,
+                        stop.share(),
+                    )
+                })
+            }
+
+            if cfg_copy.acme.enabled {
+                tasks.push(fork {
+                    run_acme_from_parts(
+                        rt_state.share(),
+                        rt_tls.share(),
+                        rt_ready.share(),
+                        rt_shut.share(),
+                        rt_rr.share(),
+                        acme_cfg,
+                        stop.share(),
+                    )
+                })
+            }
+
+            // 7. Block main thread in Signals.wait: SIGHUP reloads, SIGINT/SIGTERM shuts down.
+            loop {
+                let sig_res = try std.sys.Signals.wait(watcher, Option<u64>.None)
+                match sig_res {
+                    .Ok(.Some(std.sys.Signal.Hup)) => {
+                        match (try reload_config_from_disk(rt, config_path, env_overrides)) {
+                            .Ok(next_gen) => {
+                                write_stdout_line("vaelway serve: reloaded generation=${next_gen}")
+                            }
+                            .Err(err) => {
+                                std.sys.Stdio.eprintln("vaelway serve: SIGHUP reload rejected (previous generation kept): ${err.message()}")
+                            }
+                        }
+                    }
+                    .Ok(.Some(std.sys.Signal.Int)) | .Ok(.Some(std.sys.Signal.Term)) => {
+                        break
+                    }
+                    .Ok(.Some(_)) | .Ok(.None) => continue
+                    .Err(_) => break
+                }
+            }
+
+            // 8. Graceful shutdown: mark not-ready, request shutdown, stop all listeners, join scope.
+            rt.set_ready(false)
+            rt.request_shutdown()
+            stop.with(|a: std.sync.Atomic<bool>| {
+                a.store(true, std.sync.Ordering.Release)
+            })
+            for h in move handles {
+                h.shutdown()
+                h.release()
+            }
+            for t in move tasks {
+                let _ = t.join()
+            }
+        }
+    }
+
+    for e in move http_ch.into_vec() {
+        let BoundHttpEntry { srv, .. } = move e
+        srv.close()
+    }
+    for e in move tls_ch.into_vec() {
+        let BoundTlsEntry { fd, .. } = move e
+        std.sys.Net.close_quiet(move fd)
+    }
+    for e in move l4_ch.into_vec() {
+        let BoundL4Entry { fd, .. } = move e
+        std.sys.Net.close_quiet(move fd)
+    }
+    for s in move admin_ch.into_vec() { s.close() }
+    release_shared_parts(move rt_state, move rt_tls, move rt_ready, move rt_shut, move rt_rr)
+    let _ = try watcher.close()
+    stop.release()
+    rt.release()
+    0u8
+}
+
+/// Calls `POST <admin_url>/api/v1/config/reload` with an optional bearer token and returns
+/// `(http_status, response_body)`.
+pub fn trigger_admin_config_reload(
+    admin_url: str,
+    bearer_token: Option<str>,
+) -> (u16, str) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+} fails { vaelway.core.VaelwayError } {
+    let base = admin_url.trim()
+    let trimmed = if base.ends_with("/") && base.len() > 1u64 {
+        base[0u64..(base.len() - 1u64)].clone()
+    } else {
+        base
+    }
+    let url = "${trimmed}/api/v1/config/reload"
+    let client_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide {
+        http.DnsLookup,
+        http.ClientFetch(client_cfg),
+    } {
+        let req = http.ClientRequest.new(http.Method.Post, url)
+        req.timeout = http.ClientTimeout {
+            connect_ms: 5_000u64,
+            headers_ms: 15_000u64,
+            idle_ms: 15_000u64,
+            total_ms: 20_000u64,
+        }
+        if bearer_token is .Some(tok) {
+            if !tok.trim().is_empty() {
+                let _ = try req.headers.set("Authorization", "Bearer ${tok.trim()}")
+            }
+        }
+        let resp = http.Client.execute(req) catch {
+            err => fail vaelway.core.VaelwayError.Io("reload request to '${url}' failed: ${err.describe()}")
+        }
+        let body_str = if (try std.text.from_utf8(resp.body)) is .Ok(s) { s } else { "" }
+        (resp.status, body_str)
+    }
+}

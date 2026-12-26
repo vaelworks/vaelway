@@ -256,7 +256,7 @@ jobs:
           "$RUNNER_TEMP/bin/vaelway" doctor --config examples/vaelway.ucl --json
           "$RUNNER_TEMP/bin/vaelway" explain --config examples/vaelway.ucl --host api.example.com --path /api/v1/users --method GET
           "$RUNNER_TEMP/bin/vaelway" config dump --config examples/vaelway.ucl
-          "$RUNNER_TEMP/bin/vaelway" serve --config examples/vaelway.ucl
+          "$RUNNER_TEMP/bin/vaelway" serve --dry-run --config examples/vaelway.ucl
           VAELWAY_PASSWORD="ci-e2e-password" "$RUNNER_TEMP/bin/vaelway" auth hash-password
       - name: Run Windows E2E and CLI smoke suite
         if: runner.os == 'Windows'
@@ -276,7 +276,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "vaelway.exe explain failed ($LASTEXITCODE)" }
           & "$binDir\vaelway.exe" config dump --config examples/vaelway.ucl
           if ($LASTEXITCODE -ne 0) { throw "vaelway.exe config dump failed ($LASTEXITCODE)" }
-          & "$binDir\vaelway.exe" serve --config examples/vaelway.ucl
+          & "$binDir\vaelway.exe" serve --dry-run --config examples/vaelway.ucl
           if ($LASTEXITCODE -ne 0) { throw "vaelway.exe serve failed ($LASTEXITCODE)" }
           $env:VAELWAY_PASSWORD = "ci-e2e-password"
           & "$binDir\vaelway.exe" auth hash-password

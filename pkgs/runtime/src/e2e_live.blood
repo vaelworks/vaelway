@@ -1,0 +1,342 @@
+namespace vaelway.runtime
+
+priv fn e2e_ensure(cond: bool, move msg: str) fails { vaelway.core.VaelwayError } {
+    if !cond {
+        fail vaelway.core.VaelwayError.Internal(msg)
+    }
+}
+
+priv fn run_e2e_echo_backend(
+    ch: std.sync.Channel<std.os.Fd>,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs { std.sys.Net, std.sys.Poll } {
+    defer stop.release()
+    let .Ok(listen_fd) = (try ch.recv()) else { return }
+    defer std.sys.Net.close_quiet(move listen_fd)
+    while !stop.with(|a: std.sync.Atomic<bool>| -> bool { a.load(std.sync.Ordering.Acquire) }) {
+        let acc_res: Result<std.os.Fd, std.sys.IoError> =
+            try std.sys.Net.accept(listen_fd)
+        match move acc_res {
+            .Ok(conn_fd) => {
+                let buf = std.bytes.Bytes.with_capacity(256u64)
+                let n = if (try std.sys.Net.recv(conn_fd, mut buf)) is .Ok(k) { k } else { 0u64 }
+                if n > 0u64 {
+                    let _ = try std.sys.Net.send(conn_fd, buf.view_of())
+                }
+                std.sys.Net.close_quiet(move conn_fd)
+                break
+            }
+            .Err(_) => {
+                wait_briefly(10_000_000u64)
+            }
+        }
+    }
+}
+
+priv fn e2e_h2_get(
+    port: u16,
+    trust: tls.TrustStore,
+) -> (str, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { vaelway.core.VaelwayError } {
+    let url = http.parse_url("https://localhost:${port}/") catch {
+        _ => fail vaelway.core.VaelwayError.Config("invalid H2 E2E URL")
+    }
+    let deadline = http.read_deadline(std.sys.Clock.now(), 10_000u64)
+    let h2 = http.H2Socket.connect(
+        url,
+        http.H2Policy { allow_http: false, allow_private_ips: true },
+        trust,
+        http.H2Config {},
+        deadline,
+    ) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("E2E TLS H2 connect failed")
+    }
+    let msg = http.H2Message.request(http.Method.Get, url) catch {
+        _ => {
+            http.H2Socket.close(move h2)
+            fail vaelway.core.VaelwayError.Config("E2E bad H2 request")
+        }
+    }
+    let _sid = h2.request(move msg) catch {
+        _ => {
+            http.H2Socket.close(move h2)
+            fail vaelway.core.VaelwayError.Tls("E2E H2 request failed")
+        }
+    }
+    h2.flush(deadline) catch {
+        _ => {
+            http.H2Socket.close(move h2)
+            fail vaelway.core.VaelwayError.Tls("E2E H2 flush failed")
+        }
+    }
+    let ev_outer: Option<Option<http.H2Event>> = try h2.next(deadline)
+    http.H2Socket.close(move h2)
+    let .Some(.Some(http.H2Event.Message { message, .. })) = ev_outer else {
+        fail vaelway.core.VaelwayError.Tls("E2E did not receive H2 response message")
+    }
+    let status = ""
+    for f in message.headers {
+        let name = if (try std.text.from_utf8(f.name)) is .Ok(s) { s } else { "" }
+        if name == ":status" {
+            status = if (try std.text.from_utf8(f.value)) is .Ok(s) { s } else { "" }
+        }
+    }
+    let body = if (try std.text.from_utf8(message.body)) is .Ok(s) { s } else { "" }
+    (status, body)
+}
+
+priv fn e2e_raw_tcp_roundtrip(port: u16, payload: str) -> str needs { std.sys.Net } fails { vaelway.core.VaelwayError } {
+    let addr = std.sys.SocketAddr.parse("127.0.0.1:${port}") catch {
+        std.Malformed { .. } => fail vaelway.core.VaelwayError.Config("bad loopback L4 addr")
+    }
+    let fd = std.sys.Net.connect(addr, Option<std.os.Timespec>.None) catch {
+        std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("E2E L4 connect failed")
+    }
+    defer std.sys.Net.close_quiet(move fd)
+    let raw = std.bytes.of_str(payload)
+    let _ = std.sys.Net.send(fd, raw.view_of()) catch {
+        std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("E2E L4 write failed")
+    }
+    let buf = std.bytes.Bytes.with_capacity(256u64)
+    let _n = std.sys.Net.recv(fd, mut buf) catch {
+        std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("E2E L4 read failed")
+    }
+    if (try std.text.from_utf8(buf.into_vec())) is .Ok(s) { s } else { "" }
+}
+
+/// Runs a live cross-platform loopback E2E smoke test binding real `127.0.0.1:0` HTTP,
+/// HTTPS (TLS 1.3 + HTTP/2), L4 TCP, and Admin listeners, exercising each over real sockets,
+/// and cleanly shutting down all listeners.
+pub fn run_live_loopback_e2e_smoke() needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+    std.tasks.Tasks,
+} fails { vaelway.core.VaelwayError } {
+    // 1. Generate Dev CA + leaf cert for localhost
+    let ca = vaelway.tls.DevCa.generate("Vaelway E2E Live CA")?
+    let leaf = ca.issue_leaf("localhost")?
+    let trust = tls.TrustStore.from_pem(std.bytes.of_str(ca.ca_cert_pem).view_of()) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("E2E failed to build TrustStore from Dev CA")
+    }
+
+    // 2. Bind all loopback sockets and transfer into channels before any further fallible steps
+    let (echo_fd, echo_port) = bind_l4_listener("127.0.0.1:0")?
+    let echo_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(1u64)
+    send_fd_or_close(echo_ch, move echo_fd)
+    defer { for fd in move echo_ch.into_vec() { std.sys.Net.close_quiet(move fd) } }
+
+    let (http_srv, http_handle) = bind_http_listener("127.0.0.1:0", 200u64)?
+    let http_port = http_srv.port()
+    let http_ch: std.sync.Channel<http.BoundServer> = std.sync.Channel.new(1u64)
+    send_srv_or_close(http_ch, move http_srv)
+    defer { for s in move http_ch.into_vec() { s.close() } }
+    defer http_handle.release()
+
+    let (tls_fd, tls_port) = bind_tls_listener("127.0.0.1:0")?
+    let tls_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(1u64)
+    send_fd_or_close(tls_ch, move tls_fd)
+    defer { for fd in move tls_ch.into_vec() { std.sys.Net.close_quiet(move fd) } }
+
+    let (l4_fd, l4_port) = bind_l4_listener("127.0.0.1:0")?
+    let l4_ch: std.sync.Channel<std.os.Fd> = std.sync.Channel.new(1u64)
+    send_fd_or_close(l4_ch, move l4_fd)
+    defer { for fd in move l4_ch.into_vec() { std.sys.Net.close_quiet(move fd) } }
+
+    let (admin_srv, admin_handle) = bind_admin_listener("127.0.0.1:0", 200u64)?
+    let admin_port = admin_srv.port()
+    let admin_ch: std.sync.Channel<http.BoundServer> = std.sync.Channel.new(1u64)
+    send_srv_or_close(admin_ch, move admin_srv)
+    defer { for s in move admin_ch.into_vec() { s.close() } }
+    defer admin_handle.release()
+
+    // 3. Build VaelwayConfig with inline L7 route, L4 echo service, and Admin bearer auth
+    let cfg = vaelway.core.VaelwayConfig {}
+    cfg.listeners.insert("http", vaelway.core.ListenerConfig { bind: "127.0.0.1:0", protocol: .Http, tls: false })
+    cfg.listeners.insert("https", vaelway.core.ListenerConfig { bind: "127.0.0.1:0", protocol: .Https, tls: true })
+    cfg.listeners.insert("l4", vaelway.core.ListenerConfig { bind: "127.0.0.1:0", protocol: .Tcp, tls: false })
+    cfg.routes.insert("hello", vaelway.core.HttpRouteConfig {
+        hosts: ["localhost", "127.0.0.1"],
+        paths: ["/{*rest}"],
+        respond: .Some(vaelway.core.StaticResponseConfig {
+            status: 200u16,
+            content_type: "application/json",
+            body: "{\"ok\":true,\"via\":\"vaelway-e2e\"}",
+        }),
+    })
+    cfg.tcp_services.insert("echo", vaelway.core.TcpServiceConfig {
+        listener: "l4",
+        mode: .Raw,
+        upstreams: [vaelway.core.UpstreamConfig { address: "127.0.0.1:${echo_port}" }],
+    })
+    cfg.admin.enabled = true
+    cfg.admin.bind = "127.0.0.1:0"
+    cfg.admin.bearer_tokens.push(vaelway.core.SecretString.new("e2e-live-tok"))
+
+    let rt = SharedRuntime.new(VaelwayRuntime.new())
+    defer rt.release()
+    let gen = rt.apply_config("e2e-boot", move cfg, [])?
+    e2e_ensure(gen == 1u64, "expected generation 1 on boot")?
+    let tls_srv = vaelway.tls.build_live_tls_server([leaf], .None, ["h2", "http/1.1"])?
+    rt.swap_tls_server(move tls_srv)
+
+    let stop: std.sync.Shared<std.sync.Atomic<bool>> =
+        std.sync.Shared.new(std.sync.Atomic.new(false))
+    defer stop.release()
+
+    let http_lcfg = vaelway.core.ListenerConfig { bind: "127.0.0.1:${http_port}", protocol: .Http, tls: false }
+    let tls_lcfg = vaelway.core.ListenerConfig { bind: "127.0.0.1:${tls_port}", protocol: .Https, tls: true }
+    let l4_lcfg = vaelway.core.ListenerConfig { bind: "127.0.0.1:${l4_port}", protocol: .Tcp, tls: false }
+
+    rt.set_ready(true)
+
+    let rt_state = rt.state.share()
+    let rt_tls = rt.tls_server.share()
+    let rt_ready = rt.ready.share()
+    let rt_shut = rt.shutting_down.share()
+    let rt_rr = rt.rr_counter.share()
+
+    let check_err: Option<vaelway.core.VaelwayError> = .None
+    provide {
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        scope {
+            let t_echo = fork { run_e2e_echo_backend(echo_ch, stop.share()) }
+            let t_http = fork {
+                run_http_from_channel(
+                    http_ch,
+                    rt_state.share(),
+                    rt_tls.share(),
+                    rt_ready.share(),
+                    rt_shut.share(),
+                    rt_rr.share(),
+                    http_lcfg,
+                )
+            }
+            let t_tls = fork {
+                run_tls_from_channel(
+                    tls_ch,
+                    rt_state.share(),
+                    rt_tls.share(),
+                    rt_ready.share(),
+                    rt_shut.share(),
+                    rt_rr.share(),
+                    tls_lcfg,
+                    stop.share(),
+                )
+            }
+            let t_l4 = fork {
+                run_l4_from_channel(
+                    l4_ch,
+                    rt_state.share(),
+                    rt_tls.share(),
+                    rt_ready.share(),
+                    rt_shut.share(),
+                    rt_rr.share(),
+                    "l4",
+                    l4_lcfg,
+                    stop.share(),
+                )
+            }
+            let t_admin = fork {
+                run_admin_from_channel(
+                    admin_ch,
+                    rt_state.share(),
+                    rt_tls.share(),
+                    rt_ready.share(),
+                    rt_shut.share(),
+                    rt_rr.share(),
+                    .None,
+                    Map.new(),
+                )
+            }
+
+            // A. Plaintext HTTP check
+            let http_res = try http.Client.get("http://127.0.0.1:${http_port}/")
+            match move http_res {
+                .Ok(r) => {
+                    let body = if (try std.text.from_utf8(r.body)) is .Ok(s) { s } else { "" }
+                    if r.status != 200u16 || !body.contains("vaelway-e2e") {
+                        check_err = .Some(vaelway.core.VaelwayError.Proxy("E2E HTTP check failed: status=${r.status}"))
+                    }
+                }
+                .Err(e) => {
+                    check_err = .Some(vaelway.core.VaelwayError.Io("E2E HTTP request failed: ${e.describe()}"))
+                }
+            }
+
+            // B. TLS 1.3 + HTTP/2 check
+            if check_err is .None {
+                match (try e2e_h2_get(tls_port, trust)) {
+                    .Ok((st, body)) => {
+                        if st != "200" || !body.contains("vaelway-e2e") {
+                            check_err = .Some(vaelway.core.VaelwayError.Tls("E2E HTTPS H2 check failed: status=${st}"))
+                        }
+                    }
+                    .Err(e) => {
+                        check_err = .Some(e)
+                    }
+                }
+            }
+
+            // C. L4 TCP echo check
+            if check_err is .None {
+                match (try e2e_raw_tcp_roundtrip(l4_port, "ping-e2e")) {
+                    .Ok(echoed) => {
+                        if echoed != "ping-e2e" {
+                            check_err = .Some(vaelway.core.VaelwayError.Proxy("E2E L4 echo mismatch: got '${echoed}'"))
+                        }
+                    }
+                    .Err(e) => {
+                        check_err = .Some(e)
+                    }
+                }
+            }
+
+            // D. Admin API (/healthz, /readyz, /api/v1/status)
+            if check_err is .None {
+                let hz = try http.Client.get("http://127.0.0.1:${admin_port}/healthz")
+                let rz = try http.Client.get("http://127.0.0.1:${admin_port}/readyz")
+                let st_req = http.ClientRequest.new(http.Method.Get, "http://127.0.0.1:${admin_port}/api/v1/status")
+                let _ = try st_req.headers.set("Authorization", "Bearer e2e-live-tok")
+                let st_resp = try http.Client.execute(st_req)
+                match (move hz, move rz, move st_resp) {
+                    (.Ok(r1), .Ok(r2), .Ok(r3)) => {
+                        let b2 = if (try std.text.from_utf8(r2.body)) is .Ok(s) { s } else { "" }
+                        let b3 = if (try std.text.from_utf8(r3.body)) is .Ok(s) { s } else { "" }
+                        if r1.status != 200u16 || r2.status != 200u16 || !b2.contains("\"ready\":true") || r3.status != 200u16 || !b3.contains("\"generation\":1") {
+                            check_err = .Some(vaelway.core.VaelwayError.Internal("E2E Admin API verification failed"))
+                        }
+                    }
+                    _ => {
+                        check_err = .Some(vaelway.core.VaelwayError.Io("E2E Admin API request error"))
+                    }
+                }
+            }
+
+            // Clean shutdown
+            rt.set_ready(false)
+            rt.request_shutdown()
+            stop.with(|a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+            http_handle.shutdown()
+            admin_handle.shutdown()
+            let _ = t_echo.join()
+            let _ = t_http.join()
+            let _ = t_tls.join()
+            let _ = t_l4.join()
+            let _ = t_admin.join()
+        }
+    }
+
+    release_shared_parts(move rt_state, move rt_tls, move rt_ready, move rt_shut, move rt_rr)
+
+    if check_err is .Some(err) {
+        fail err
+    }
+}

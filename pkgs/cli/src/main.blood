@@ -4,13 +4,38 @@ namespace vaelway.cli
 pub const VERSION: str = "0.0.0-alpha.1 (blood)"
 
 /// Entry point for the `vaelway` CLI binary.
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+pub fn main() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+    std.sys.Signals,
+    std.sys.Stdio,
+} {
     let args = std.os.args()
-    run_cli(args)
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+        run_cli(args)
+    }
 }
 
 /// Dispatches CLI arguments and returns a process exit code.
-pub fn run_cli(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Random, std.sys.Stdio } {
+pub fn run_cli(args: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
     if args.is_empty() || args[0] == "--help" || args[0] == "-h" || args[0] == "help" {
         write_line(usage_text())
         return 0
@@ -335,9 +360,19 @@ priv fn cmd_doctor(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
     0
 }
 
-priv fn cmd_config(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn cmd_config(args: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+    std.sys.Stdio,
+} {
     if args.len() < 2 {
-        std.sys.Stdio.eprintln("usage: vaelway config <dump> [--config <path>]")
+        std.sys.Stdio.eprintln("usage: vaelway config <dump|reload> [--config <path>] [--admin-url <url>]")
         return 2
     }
     let sub = args[1]
@@ -367,12 +402,87 @@ priv fn cmd_config(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sy
         write_line("{\"version\":${cfg.version},\"state_dir\":\"${vaelway.core.json_escape(cfg.state_dir)}\",\"listeners\":${cfg.listeners.len()},\"services\":${cfg.services.len()},\"routes\":${cfg.routes.len()},\"tcp_services\":${cfg.tcp_services.len()},\"admin_tokens\":\"${vaelway.core.REDACTED_SENTINEL}\"}")
         return 0
     }
+    if sub == "reload" {
+        let admin_url = match find_flag_value(args, "--admin-url") {
+            .Some(u) => u
+            .None => {
+                let explicit = find_flag_value(args, "--config")
+                let derived = "http://127.0.0.1:9090"
+                if vaelway.config.resolve_config_path(explicit) is .Some(path) {
+                    let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+                    if raw_opt is .Some(raw) {
+                        if (try vaelway.config.load_ucl_config(raw)) is .Ok(cfg) {
+                            let bind = cfg.admin.bind.trim()
+                            if !bind.is_empty() {
+                                let host_bind = if bind.starts_with("0.0.0.0:") {
+                                    "127.0.0.1:${bind[8u64..bind.len()]}"
+                                } else {
+                                    bind
+                                }
+                                derived = "http://${host_bind}"
+                            }
+                        }
+                    }
+                }
+                derived
+            }
+        }
+        let token = std.sys.Env.var("VAELWAY_ADMIN_TOKEN")
+        let (status, body) = vaelway.runtime.trigger_admin_config_reload(admin_url, token) catch {
+            err => {
+                std.sys.Stdio.eprintln("config reload: ${err.message()}")
+                return 1
+            }
+        }
+        if status >= 200u16 && status < 300u16 {
+            write_line(body)
+            return 0
+        }
+        std.sys.Stdio.eprintln("config reload failed (HTTP ${status}): ${body}")
+        return 1
+    }
     std.sys.Stdio.eprintln("unknown config subcommand '${sub}'")
     2
 }
 
-priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+priv fn collect_vaelway_env_overrides() -> Map<str, str> needs { std.sys.Env } {
+    let out: Map<str, str> = Map.new()
+    let keys: [str; 10] = [
+        "VAELWAY_STATE_DIR",
+        "VAELWAY_LOG_LEVEL",
+        "VAELWAY_ADMIN_BIND",
+        "VAELWAY_ADMIN_ENABLED",
+        "VAELWAY_ADMIN_TOKEN",
+        "VAELWAY_ADMIN_SESSION_SECRET",
+        "VAELWAY_ADMIN_ALLOW_INSECURE_NO_AUTH",
+        "VAELWAY_DOCKER_ENABLED",
+        "VAELWAY_DOCKER_ENDPOINT",
+        "VAELWAY_ACME_ENABLED",
+    ]
+    for i in 0..10 {
+        let k = keys[i]
+        if std.sys.Env.var(k) is .Some(v) {
+            out.insert(k.clone(), move v)
+        }
+    }
+    out
+}
+
+priv fn cmd_serve(args: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+} {
     let explicit = find_flag_value(args, "--config")
+    let dry_run = has_flag(args, "--dry-run")
     let path_opt = vaelway.config.resolve_config_path(explicit)
     let .Some(path) = path_opt else {
         std.sys.Stdio.eprintln("serve: no config file found (pass --config <path>)")
@@ -394,16 +504,20 @@ priv fn cmd_serve(args: Vec<str>) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys
             return 1
         }
     }
+    let env_overrides = collect_vaelway_env_overrides()
     vaelway.config.apply_vaelway_env_overrides(mut cfg, { k => std.sys.Env.var(k) })
-    let rt = vaelway.runtime.VaelwayRuntime.new()
-    let gen = rt.apply_config("boot", move cfg, []) catch {
-        err => {
-            std.sys.Stdio.eprintln("serve: ${err.message()}")
-            return 1
+    if dry_run {
+        let rt = vaelway.runtime.VaelwayRuntime.new()
+        let gen = rt.apply_config("boot", move cfg, []) catch {
+            err => {
+                std.sys.Stdio.eprintln("serve: ${err.message()}")
+                return 1
+            }
         }
+        write_line("vaelway runtime booted generation=${gen} audit_valid=${rt.audit.verify()}")
+        return 0
     }
-    write_line("vaelway runtime booted generation=${gen} audit_valid=${rt.audit.verify()}")
-    0
+    vaelway.runtime.serve_runtime(path, move cfg, env_overrides)
 }
 
 priv fn find_flag_value(args: Vec<str>, flag: str) -> Option<str> {
@@ -436,11 +550,12 @@ priv fn usage_text() -> str {
     vaelway - Blood-native L7/L4 reverse proxy and edge router
 
     Usage:
-      vaelway serve    [--config <path>]
+      vaelway serve    [--config <path>] [--dry-run]
       vaelway validate [--config <path>] [--json]
       vaelway explain  [--config <path>] --host <host> --path <path> [--method <method>]
       vaelway doctor   [--config <path>] [--json]
-      vaelway config dump [--config <path>]
+      vaelway config dump   [--config <path>]
+      vaelway config reload [--config <path>] [--admin-url <url>]
       vaelway auth set-user <username> --hash <hash> [--role <role>] [--config <path>]
       vaelway auth remove-user <username> [--config <path>]
       vaelway auth list-users [--config <path>]
