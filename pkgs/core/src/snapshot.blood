@@ -29,6 +29,13 @@ pub struct CompiledRoute {
     pub max_body_bytes: u64
     pub strip_prefix: Option<str>
     pub add_prefix: Option<str>
+    pub respond: Option<StaticResponseConfig> = .None
+    pub redirect: Option<StaticRedirectConfig> = .None
+    pub file_server: Option<FileServerConfig> = .None
+    pub request_headers: HeaderMutationConfig = HeaderMutationConfig {}
+    pub response_headers: HeaderMutationConfig = HeaderMutationConfig {}
+    pub cors: Option<CorsConfig> = .None
+    pub rate_limit: Option<RateLimitConfig> = .None
 }
 
 /// Ordered list of compiled HTTP routes sharing a host matcher.
@@ -81,6 +88,7 @@ pub struct CompiledTcpService {
     pub connect_timeout_ms: u64
     pub idle_timeout_ms: u64
     pub upstreams: Vec<UpstreamTarget>
+    pub upstream_tls: UpstreamTlsConfig = UpstreamTlsConfig {}
 }
 
 /// Pre-validated, immutable runtime snapshot swapped atomically on reload.
@@ -315,6 +323,101 @@ priv fn clone_opt_str(opt: Option<str>) -> Option<str> {
     }
 }
 
+priv fn clone_str_vec(xs: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in xs {
+        out.push(x.clone())
+    }
+    out
+}
+
+priv fn clone_str_map(m: Map<str, str>) -> Map<str, str> {
+    let out: Map<str, str> = Map.new()
+    let keys = m.keys_view()
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if m.get_view(k) is .Some(v) {
+            out.insert(k.clone(), v.to_owned())
+        }
+    }
+    out
+}
+
+priv fn clone_header_mutation(hm: HeaderMutationConfig) -> HeaderMutationConfig {
+    HeaderMutationConfig {
+        set: clone_str_map(hm.set),
+        add: clone_str_map(hm.add),
+        remove: clone_str_vec(hm.remove),
+    }
+}
+
+priv fn clone_opt_respond(opt: Option<StaticResponseConfig>) -> Option<StaticResponseConfig> {
+    match opt {
+        .Some(r) => .Some(StaticResponseConfig {
+            status: r.status,
+            body: r.body.clone(),
+            content_type: r.content_type.clone(),
+        })
+        .None => .None
+    }
+}
+
+priv fn clone_opt_redirect(opt: Option<StaticRedirectConfig>) -> Option<StaticRedirectConfig> {
+    match opt {
+        .Some(r) => .Some(StaticRedirectConfig {
+            status: r.status,
+            location: r.location.clone(),
+        })
+        .None => .None
+    }
+}
+
+priv fn clone_opt_file_server(opt: Option<FileServerConfig>) -> Option<FileServerConfig> {
+    match opt {
+        .Some(fs) => .Some(FileServerConfig {
+            root: fs.root.clone(),
+            fallback: clone_opt_str(fs.fallback),
+        })
+        .None => .None
+    }
+}
+
+priv fn clone_opt_cors(opt: Option<CorsConfig>) -> Option<CorsConfig> {
+    match opt {
+        .Some(c) => .Some(CorsConfig {
+            enabled: c.enabled,
+            allow_origins: clone_str_vec(c.allow_origins),
+            allow_methods: clone_str_vec(c.allow_methods),
+            allow_headers: clone_str_vec(c.allow_headers),
+            expose_headers: clone_str_vec(c.expose_headers),
+            allow_credentials: c.allow_credentials,
+            max_age: c.max_age,
+        })
+        .None => .None
+    }
+}
+
+priv fn clone_opt_rate_limit(opt: Option<RateLimitConfig>) -> Option<RateLimitConfig> {
+    match opt {
+        .Some(rl) => .Some(RateLimitConfig {
+            per_second: rl.per_second,
+            burst: rl.burst,
+            key_by: rl.key_by,
+            header_name: clone_opt_str(rl.header_name),
+        })
+        .None => .None
+    }
+}
+
+priv fn clone_upstream_tls(ut: UpstreamTlsConfig) -> UpstreamTlsConfig {
+    UpstreamTlsConfig {
+        enabled: ut.enabled,
+        server_name: clone_opt_str(ut.server_name),
+        insecure_skip_verify: ut.insecure_skip_verify,
+        ca_pem: clone_opt_str(ut.ca_pem),
+    }
+}
+
 priv fn make_compiled_route(
     move name: str,
     rt: HttpRouteConfig,
@@ -354,6 +457,13 @@ priv fn make_compiled_route(
         max_body_bytes,
         strip_prefix,
         add_prefix,
+        respond: clone_opt_respond(rt.respond),
+        redirect: clone_opt_redirect(rt.redirect),
+        file_server: clone_opt_file_server(rt.file_server),
+        request_headers: clone_header_mutation(rt.request_headers),
+        response_headers: clone_header_mutation(rt.response_headers),
+        cors: clone_opt_cors(rt.cors),
+        rate_limit: clone_opt_rate_limit(rt.rate_limit),
     }
 }
 
@@ -417,6 +527,7 @@ priv fn compile_tcp_services(cfg: VaelwayConfig) -> Map<str, CompiledTcpService>
                     connect_timeout_ms: tcp.connect_timeout.as_millis(),
                     idle_timeout_ms: tcp.idle_timeout.as_millis(),
                     upstreams: ups,
+                    upstream_tls: clone_upstream_tls(tcp.upstream_tls),
                 },
             )
         }

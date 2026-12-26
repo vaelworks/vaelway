@@ -1,15 +1,18 @@
 /// `vaelway.runtime`: priority provider merger, certificate lifecycle, and VaelwayRuntime orchestration.
 Package {
     name: "vaelway.runtime"
-    caps: [.Fs, .Random]
-    test_caps: [.Env, .Fs, .Random]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "vaelway.core" }
         Dep { name: "vaelway.deploy" }
         Dep { name: "vaelway.docker" }
         Dep { name: "vaelway.observability" }
-        Dep { name: "vaelway.tls", caps: [.Fs, .Random] }
-        Dep { name: "vaelway.proxy", caps: [.Fs, .Random] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+        Dep { name: "vaelway.tls", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "vaelway.proxy", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "vaelway.admin", caps: [.Fs, .Random] }
     ]
 }

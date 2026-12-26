@@ -126,3 +126,135 @@ test "runtime_dev_ca_bootstrap_and_admin_http1_dispatch" {
     assert st.starts_with("HTTP/1.1 200 OK\r\n")
     assert st.contains("\"generation\":1")
 }
+
+test "shared_runtime_apply_config_preserves_generation_on_invalid_config" {
+    let shared = SharedRuntime.new(VaelwayRuntime.new())
+    let clone = shared.share()
+
+    let cfg1 = vaelway.core.VaelwayConfig.default()
+    let g1 = shared.apply_config("boot", move cfg1, []) catch {
+        _ => {
+            assert false
+            shared.release()
+            clone.release()
+            return
+        }
+    }
+    assert g1 == 1
+    assert clone.current_generation() == 1
+
+    // Invalid config (version = 99) must fail without bumping or disturbing active generation.
+    let bad = vaelway.core.VaelwayConfig.default()
+    bad.version = 99
+    let bad_res: Result<u64, vaelway.core.VaelwayError> = try shared.apply_config("bad-reload", move bad, [])
+    assert bad_res.is_err()
+    assert clone.current_generation() == 1
+
+    // Subsequent valid config bumps to generation 2.
+    let cfg2 = vaelway.core.VaelwayConfig.default()
+    let g2 = shared.apply_config("good-reload", move cfg2, []) catch {
+        _ => {
+            assert false
+            shared.release()
+            clone.release()
+            return
+        }
+    }
+    assert g2 == 2
+    assert clone.current_generation() == 2
+
+    clone.release()
+    shared.release()
+}
+
+test "shared_runtime_flags_tls_swap_and_audit_jsonl_persistence" {
+    provide { std.sys.Host } {
+        let shared = SharedRuntime.new(VaelwayRuntime.new())
+        let peer = shared.share()
+
+        assert !shared.is_ready()
+        assert !shared.is_shutting_down()
+        shared.set_ready(true)
+        assert peer.is_ready()
+        peer.request_shutdown()
+        assert shared.is_shutting_down()
+
+        // Swap in a live TlsServer and swap it out cleanly.
+        let ca = vaelway.tls.DevCa.generate("Vaelway SharedRuntime CA") catch {
+            _ => {
+                assert false
+                peer.release()
+                shared.release()
+                return
+            }
+        }
+        let leaf = ca.issue_leaf("shared.local.test") catch {
+            _ => {
+                assert false
+                peer.release()
+                shared.release()
+                return
+            }
+        }
+        let srv1 = vaelway.tls.build_live_tls_server([leaf], .None, ["http/1.1"]) catch {
+            _ => {
+                assert false
+                peer.release()
+                shared.release()
+                return
+            }
+        }
+        assert !shared.has_tls_server()
+        shared.swap_tls_server(move srv1)
+        assert peer.has_tls_server()
+
+        // Persist audit.jsonl entries to a temp directory.
+        let tmp = std.r#test.TempDir.with_prefix("vaelway-audit-") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                peer.release()
+                shared.release()
+                return
+            }
+        }
+        let audit_path = std.path.join(tmp.path(), "audit.jsonl")
+        shared.set_audit_log_path(.Some(audit_path.clone()))
+        shared.append_audit_entry("2026-12-26T00:00:00Z", "admin", "config.reload", "gen/1", "ok") catch {
+            _ => {
+                assert false
+                let _ = try std.r#test.TempDir.close(move tmp)
+                peer.release()
+                shared.release()
+                return
+            }
+        }
+        peer.append_audit_entry("2026-12-26T00:00:01Z", "admin", "tls.reload", "certs", "ok") catch {
+            _ => {
+                assert false
+                let _ = try std.r#test.TempDir.close(move tmp)
+                peer.release()
+                shared.release()
+                return
+            }
+        }
+        assert shared.verify_audit()
+
+        let raw = std.sys.Fs.read_text(audit_path) catch {
+            _ => {
+                assert false
+                let _ = try std.r#test.TempDir.close(move tmp)
+                peer.release()
+                shared.release()
+                return
+            }
+        }
+        assert raw.contains("\"action\":\"config.reload\"")
+        assert raw.contains("\"action\":\"tls.reload\"")
+        assert raw.contains("\"seq\":1")
+        assert raw.contains("\"seq\":2")
+
+        let _ = try std.r#test.TempDir.close(move tmp)
+        peer.release()
+        shared.release()
+    }
+}

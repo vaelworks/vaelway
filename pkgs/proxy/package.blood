@@ -1,11 +1,14 @@
 /// `vaelway.proxy`: L7 HTTP router, GCRA rate limiter, health registry, L4 Postgres/MySQL/PROXY handshakes, and ProxyEngine.
 Package {
     name: "vaelway.proxy"
-    caps: [.Fs, .Random]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "vaelway.core" }
         Dep { name: "vaelway.deploy" }
         Dep { name: "vaelway.observability" }
-        Dep { name: "vaelway.tls", caps: [.Fs, .Random] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "tls.io", source: .Blood, caps: [.Fs, .Net] }
+        Dep { name: "vaelway.tls", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

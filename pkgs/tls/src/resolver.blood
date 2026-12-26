@@ -6,6 +6,8 @@ pub struct CertificateRecord {
     pub cert_pem: str
     pub key_pem: vaelway.core.SecretString
     pub issuer: str = "self-signed"
+    pub sans: Vec<str> = []
+    pub not_after: Option<str> = .None
 }
 
 /// In-memory SNI certificate store and resolver supporting exact matches,

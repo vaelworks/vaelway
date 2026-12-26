@@ -1,0 +1,211 @@
+namespace vaelway.runtime
+
+/// Mutable control-plane state guarded by `SharedRuntime.state`.
+pub struct RuntimeState {
+    pub runtime: VaelwayRuntime
+    pub audit_log_path: Option<str> = .None
+    pub access_log_path: Option<str> = .None
+    pub docker_patch: Option<vaelway.core.ConfigPatch> = .None
+}
+
+/// Thread-safe shared runtime handle suitable for sharing across listener,
+/// admin API, hot-reload, and background tasks.
+pub linear struct SharedRuntime {
+    pub state: std.sync.Shared<std.sync.Mutex<RuntimeState>>
+    pub tls_server: std.sync.Shared<std.sync.Mutex<Option<tls.TlsServer>>>
+    pub ready: std.sync.Shared<std.sync.Atomic<bool>>
+    pub shutting_down: std.sync.Shared<std.sync.Atomic<bool>>
+}
+
+/// Wraps an owned `VaelwayRuntime` in a thread-safe `SharedRuntime`.
+pub fn SharedRuntime.new(move rt: VaelwayRuntime) -> SharedRuntime {
+    let st = RuntimeState { runtime: move rt }
+    SharedRuntime {
+        state: std.sync.Shared.new_mutex<RuntimeState>(move st),
+        tls_server: std.sync.Shared.new_mutex<Option<tls.TlsServer>>(Option<tls.TlsServer>.None),
+        ready: std.sync.Shared.new_atomic<bool>(false),
+        shutting_down: std.sync.Shared.new_atomic<bool>(false),
+    }
+}
+
+/// Clones the reference-counted handles for sharing with another task or thread.
+pub fn SharedRuntime.share(s: SharedRuntime) -> SharedRuntime {
+    SharedRuntime {
+        state: std.sync.Shared.share<std.sync.Mutex<RuntimeState>>(s.state),
+        tls_server: std.sync.Shared.share<std.sync.Mutex<Option<tls.TlsServer>>>(s.tls_server),
+        ready: std.sync.Shared.share<std.sync.Atomic<bool>>(s.ready),
+        shutting_down: std.sync.Shared.share<std.sync.Atomic<bool>>(s.shutting_down),
+    }
+}
+
+/// Releases this `SharedRuntime` handle, wiping any active `tls.TlsServer` keys when the
+/// last reference drops.
+pub fn SharedRuntime.release(move s: SharedRuntime) {
+    let SharedRuntime { state, tls_server, ready, shutting_down } = s
+    std.sync.Shared.release_mutex<RuntimeState>(move state)
+    std.sync.Shared.release_mutex_with<Option<tls.TlsServer>>(move tls_server, |move opt: Option<tls.TlsServer>| {
+        match move opt {
+            .Some(srv) => srv.close()
+            .None => ()
+        }
+    })
+    std.sync.Shared.release_atomic<bool>(move ready)
+    std.sync.Shared.release_atomic<bool>(move shutting_down)
+}
+
+/// Atomically merges `cfg` + `extra_patches`, validates, and publishes a new snapshot
+/// generation. Invalid configuration fails without disturbing the active generation.
+pub fn SharedRuntime.apply_config(
+    s: SharedRuntime,
+    source: str,
+    move cfg: vaelway.core.VaelwayConfig,
+    move extra_patches: Vec<vaelway.core.ConfigPatch>,
+) -> u64 fails { vaelway.core.VaelwayError } {
+    let res: Result<u64, vaelway.core.VaelwayError> = s.state.with_mutex(|mut st: RuntimeState| -> Result<u64, vaelway.core.VaelwayError> {
+        try st.runtime.apply_config(source.clone(), move cfg, move extra_patches)
+    })
+    match res {
+        .Ok(gen) => gen
+        .Err(err) => fail err
+    }
+}
+
+/// Atomically installs a new live `tls.TlsServer`, closing the previous server (if any)
+/// outside the mutex critical section.
+pub fn SharedRuntime.swap_tls_server(s: SharedRuntime, move server: tls.TlsServer) {
+    let prev: Option<tls.TlsServer> = s.tls_server.with_mutex(|mut slot: Option<tls.TlsServer>| -> Option<tls.TlsServer> {
+        std.mem.replace(mut slot, Option<tls.TlsServer>.Some(move server))
+    })
+    match move prev {
+        .Some(old) => old.close()
+        .None => ()
+    }
+}
+
+/// Returns `true` if a live `tls.TlsServer` is currently installed.
+pub fn SharedRuntime.has_tls_server(s: SharedRuntime) -> bool {
+    s.tls_server.with_mutex(|mut slot: Option<tls.TlsServer>| -> bool {
+        slot is .Some(_)
+    })
+}
+
+/// Starts a new `tls.ServerHandshake` using the currently installed `tls.TlsServer`,
+/// holding the lock only long enough to bump the internal shared config reference count.
+pub fn SharedRuntime.start_tls_handshake(
+    s: SharedRuntime,
+    seed: [u8; 32],
+) -> Option<tls.ServerHandshake> {
+    s.tls_server.with_mutex(|mut slot: Option<tls.TlsServer>| -> Option<tls.ServerHandshake> {
+        if slot is .Some(srv) {
+            .Some(srv.handshake(seed))
+        } else {
+            .None
+        }
+    })
+}
+
+/// Returns the current readiness flag (`GET /readyz`).
+pub fn SharedRuntime.is_ready(s: SharedRuntime) -> bool {
+    s.ready.with(|a: std.sync.Atomic<bool>| -> bool {
+        a.load(std.sync.Ordering.Acquire)
+    })
+}
+
+/// Updates the readiness flag (`GET /readyz`).
+pub fn SharedRuntime.set_ready(s: SharedRuntime, ready: bool) {
+    s.ready.with(|a: std.sync.Atomic<bool>| -> () {
+        a.store(ready, std.sync.Ordering.Release)
+    })
+}
+
+/// Returns `true` once graceful shutdown has been requested.
+pub fn SharedRuntime.is_shutting_down(s: SharedRuntime) -> bool {
+    s.shutting_down.with(|a: std.sync.Atomic<bool>| -> bool {
+        a.load(std.sync.Ordering.Acquire)
+    })
+}
+
+/// Signals graceful shutdown across all listeners and background workers.
+pub fn SharedRuntime.request_shutdown(s: SharedRuntime) {
+    s.shutting_down.with(|a: std.sync.Atomic<bool>| -> () {
+        a.store(true, std.sync.Ordering.Release)
+    })
+}
+
+/// Returns the currently active published configuration generation (`0` before first publish).
+pub fn SharedRuntime.current_generation(s: SharedRuntime) -> u64 {
+    s.state.with_mutex(|mut st: RuntimeState| -> u64 {
+        st.runtime.engine.current_generation()
+    })
+}
+
+/// Configures the `audit.jsonl` persistence path used by `append_audit_entry`.
+pub fn SharedRuntime.set_audit_log_path(s: SharedRuntime, move path: Option<str>) {
+    s.state.with_mutex(|mut st: RuntimeState| -> () {
+        st.audit_log_path = move path
+    })
+}
+
+/// Configures the access log file path stored on `RuntimeState`.
+pub fn SharedRuntime.set_access_log_path(s: SharedRuntime, move path: Option<str>) {
+    s.state.with_mutex(|mut st: RuntimeState| -> () {
+        st.access_log_path = move path
+    })
+}
+
+/// Verifies the in-memory tamper-evident `AuditChain`.
+pub fn SharedRuntime.verify_audit(s: SharedRuntime) -> bool {
+    s.state.with_mutex(|mut st: RuntimeState| -> bool {
+        st.runtime.audit.verify()
+    })
+}
+
+/// Appends a signed entry to the runtime's `AuditChain` and, when `audit_log_path` is
+/// configured, appends the JSONL line to disk via `std.sys.Fs`.
+pub fn SharedRuntime.append_audit_entry(
+    s: SharedRuntime,
+    move timestamp: str,
+    move actor: str,
+    move action: str,
+    move resource: str,
+    move outcome: str,
+) needs { std.sys.Fs } fails { vaelway.core.VaelwayError } {
+    let (line, path_opt): (str, Option<str>) = s.state.with_mutex(|mut st: RuntimeState| -> (str, Option<str>) {
+        st.runtime.audit.append(move timestamp, move actor, move action, move resource, move outcome)
+        let n = st.runtime.audit.entries.len()
+        let jsonl = if n > 0 {
+            "${st.runtime.audit.entries[n - 1].to_jsonl()}\n"
+        } else {
+            ""
+        }
+        let p: Option<str> = match st.audit_log_path {
+            .Some(ap) => .Some(ap.clone())
+            .None => .None
+        }
+        (jsonl, p)
+    })
+
+    if path_opt is .Some(path) {
+        if !path.trim().is_empty() && !line.is_empty() {
+            if (try std.path.parent(path)) is .Ok(parent) {
+                if !parent.is_empty() {
+                    let parent_exists = std.sys.Fs.exists(parent) catch { std.sys.IoError { .. } => false }
+                    if !parent_exists {
+                        std.sys.Fs.make_dir_all(parent) catch {
+                            std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("failed to create audit log directory '${parent}'")
+                        }
+                    }
+                }
+            }
+            let fd = std.sys.Fs.open(path, std.sys.OpenHow.Append) catch {
+                std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("failed to open audit log '${path}'")
+            }
+            let line_bytes = std.bytes.of_str(line)
+            let write_res: Result<(), std.sys.IoError> = try std.sys.Fs.write_all(fd, line_bytes.view_of())
+            std.sys.Fs.close_quiet(move fd)
+            if write_res is .Err(_) {
+                fail vaelway.core.VaelwayError.Io("failed to append to audit log '${path}'")
+            }
+        }
+    }
+}

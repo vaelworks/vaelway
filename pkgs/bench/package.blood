@@ -1,11 +1,11 @@
 /// `vaelway.bench`: latency percentile statistics and data-plane micro-benchmarks.
 Package {
     name: "vaelway.bench"
-    caps: [.Env, .Fs, .Random]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "vaelway.core" }
         Dep { name: "vaelway.config", caps: [.Env, .Fs, .Random] }
         Dep { name: "vaelway.observability" }
-        Dep { name: "vaelway.proxy", caps: [.Fs, .Random] }
+        Dep { name: "vaelway.proxy", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

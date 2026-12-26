@@ -2,16 +2,16 @@
 Package {
     name: "vaelway.cli"
     entry: "vaelway.cli.main"
-    caps: [.Env, .Fs, .Random, .Stdio]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
         Dep { name: "vaelway.core" }
         Dep { name: "vaelway.config", caps: [.Env, .Fs, .Random] }
         Dep { name: "vaelway.deploy" }
         Dep { name: "vaelway.docker" }
         Dep { name: "vaelway.observability" }
-        Dep { name: "vaelway.tls", caps: [.Fs, .Random] }
-        Dep { name: "vaelway.proxy", caps: [.Fs, .Random] }
+        Dep { name: "vaelway.tls", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "vaelway.proxy", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "vaelway.admin", caps: [.Fs, .Random] }
-        Dep { name: "vaelway.runtime", caps: [.Fs, .Random] }
+        Dep { name: "vaelway.runtime", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
 }

@@ -205,3 +205,77 @@ test "sanitize_domain_filename_strips_traversal_characters" {
         assert load_empty is .None
     }
 }
+
+test "file_cert_store_loads_rust_bundle_layout_and_builds_live_tls_server" {
+    provide { std.sys.Host } {
+        let ca = DevCa.generate("Vaelway Live Test CA") catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+        let leaf = ca.issue_leaf("edge.example.test") catch {
+            _ => {
+                assert false
+                return
+            }
+        }
+
+        // Write Rust Vaelway on-disk bundle layout:
+        // <dir>/<id>.current -> <dir>/bundles/<bundle_name>/{cert.pem, key.pem, meta.json}
+        let tmp = std.r#test.TempDir.with_prefix("vaelway-rust-bundle-") catch {
+            std.sys.IoError { .. } => {
+                assert false
+                return
+            }
+        }
+        let bundle_name = "edge_example_test-00000000000000000000000000000001"
+        let bundle_dir = std.path.join(std.path.join(tmp.path(), "bundles"), bundle_name)
+        let _ = try std.sys.Fs.make_dir_all(bundle_dir)
+        let _ = try std.sys.write_text(std.path.join(bundle_dir, "cert.pem"), leaf.cert_pem)
+        let _ = try std.sys.write_text(std.path.join(bundle_dir, "key.pem"), leaf.key_pem.expose())
+        let _ = try std.sys.write_text(
+            std.path.join(bundle_dir, "meta.json"),
+            "{\"id\":\"edge.example.test\",\"domains\":[\"edge.example.test\"]}",
+        )
+        let _ = try std.sys.write_text(std.path.join(tmp.path(), "edge_example_test.current"), "${bundle_name}\n")
+
+        let store = FileCertStore.new(tmp.path())
+        let loaded = store.load_all() catch {
+            _ => {
+                assert false
+                let _ = try std.r#test.TempDir.close(move tmp)
+                return
+            }
+        }
+        assert loaded.len() == 1
+        assert loaded[0].domain == "edge.example.test"
+        assert !loaded[0].sans.is_empty()
+        assert loaded[0].sans[0] == "edge.example.test"
+        assert loaded[0].not_after is .Some(_)
+        assert loaded[0].cert_pem == leaf.cert_pem
+        assert loaded[0].key_pem.expose() == leaf.key_pem.expose()
+
+        // Verify DevCa Ed25519 PEM loads cleanly into tls.ServerIdentity.from_pem + tls.TlsServer.from_config
+        let fb = ca.issue_leaf("fallback.example.test") catch {
+            _ => {
+                assert false
+                let _ = try std.r#test.TempDir.close(move tmp)
+                return
+            }
+        }
+        let server = build_live_tls_server(loaded, .Some(fb), ["h2", "http/1.1"]) catch {
+            _ => {
+                assert false
+                let _ = try std.r#test.TempDir.close(move tmp)
+                return
+            }
+        }
+        let seed: [u8; 32] = [7u8; 32]
+        let hs = server.handshake(seed)
+        let _ = hs.abort()
+        server.close()
+
+        let _ = try std.r#test.TempDir.close(move tmp)
+    }
+}

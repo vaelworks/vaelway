@@ -1,10 +1,12 @@
 /// `vaelway.tls`: SNI resolver, Dev CA, age-encrypted FileCertStore, ACME/DNS-01, JWT/OIDC, and On-Demand TLS.
 Package {
     name: "vaelway.tls"
-    caps: [.Fs, .Random]
-    test_caps: [.Env, .Fs, .Random]
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    test_caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
     deps: [
         Dep { name: "vaelway.core" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "neotales.age", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.2", path: "lib/age" }, caps: [.Random] }
         Dep { name: "neotales.x509", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.2", path: "lib/x509" }, caps: [.Random] }
         Dep { name: "neotales.crypto", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.2", path: "lib/crypto" }, caps: [.Random] }
