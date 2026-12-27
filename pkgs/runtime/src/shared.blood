@@ -1,5 +1,12 @@
 namespace vaelway.runtime
 
+/// Pending upstream WebSocket connection stashed between `Exchange.handle` (`Outcome.Upgrade`)
+/// and `Exchange.on_upgrade` (`DetachedConn` handoff).
+pub struct PendingWsUpgrade {
+    pub upstream_raw_fd: i32
+    pub upstream_buffered: Vec<u8>
+}
+
 /// Mutable control-plane state guarded by `SharedRuntime.state`.
 pub struct RuntimeState {
     pub runtime: VaelwayRuntime
@@ -10,6 +17,8 @@ pub struct RuntimeState {
     pub last_docker_digest: Option<str> = .None
     pub rate_limiters: Map<str, vaelway.proxy.GcraLimiter> = Map.new()
     pub jwks_cache: Map<str, vaelway.proxy.JwksDocument> = Map.new()
+    pub ip_lists: vaelway.core.IpListStore = vaelway.core.IpListStore.new()
+    pub pending_ws: Map<u64, PendingWsUpgrade> = Map.new()
     pub ephemeral_session_secret: str = ""
     pub started_at_ns: u64 = 0u64
     pub active_conns: i64 = 0i64
@@ -152,6 +161,15 @@ pub fn SharedRuntime.apply_config(
                 otel_snap.service_name.clone()
             }
             st.otel_batcher.batch_size = if otel_snap.batch_size == 0u64 { 128u64 } else { otel_snap.batch_size }
+            if st.runtime.engine.active is .Some(ag) {
+                let ikeys = ag.snapshot.config.ip_lists.keys_view()
+                for i in 0u64..ikeys.len() {
+                    let lname = ikeys[i]
+                    if ag.snapshot.config.ip_lists.get_view(lname) is .Some(lcfg) {
+                        let _ = try st.ip_lists.register_config(lname, lcfg)
+                    }
+                }
+            }
             if source != "docker-sync" {
                 st.base_config = .Some(move base_snap)
             }
@@ -418,6 +436,81 @@ pub fn SharedRuntime.dec_active_conns(s: SharedRuntime) {
         if st.active_conns > 0i64 {
             st.active_conns -= 1i64
         }
+    })
+}
+
+/// Plans a WebSocket upgrade dispatch if `req` matches a route with `route.websocket == true`
+/// and resolves to an `http://` upstream backend.
+pub fn SharedRuntime.plan_websocket_upgrade(
+    s: SharedRuntime,
+    listener: vaelway.core.ListenerConfig,
+    req: vaelway.proxy.LiveHttpRequest,
+) -> Option<(str, str, Map<str, str>, u64)> {
+    let seq = s.next_request_seq()
+    let req_id = "vw-ws-${seq}"
+    s.state.with_mutex(|mut st: RuntimeState| -> Option<(str, str, Map<str, str>, u64)> {
+        let .Some(ag) = st.runtime.engine.active else { return .None }
+        let path_only = if (try req.target.find("?")) is .Ok(idx) {
+            req.target[0u64..idx].clone()
+        } else {
+            req.target.clone()
+        }
+        let .Some(hit) = vaelway.proxy.match_http_route_compiled(
+            ag.snapshot.http_hosts,
+            req.host,
+            req.method,
+            path_only,
+            req.headers,
+        ) else {
+            return .None
+        }
+        if !hit.route.websocket {
+            return .None
+        }
+        let plan = vaelway.proxy.plan_l7_request(
+            st.runtime.engine,
+            listener,
+            req,
+            seq,
+            req_id,
+            mut st.rate_limiters,
+            0u64,
+        )
+        match move plan {
+            .Proxy { upstream_url, method, headers, connect_timeout_ms, .. } => {
+                if upstream_url.starts_with("http://") {
+                    .Some((upstream_url, method, headers, connect_timeout_ms))
+                } else {
+                    .None
+                }
+            }
+            _ => .None
+        }
+    })
+}
+
+/// Stores a pending upstream WebSocket connection for handoff in `Exchange.on_upgrade`.
+pub fn SharedRuntime.store_pending_ws(
+    s: SharedRuntime,
+    flight_id: u64,
+    upstream_raw_fd: i32,
+    upstream_buffered: Vec<u8>,
+) {
+    s.state.with_mutex(|mut st: RuntimeState| {
+        st.pending_ws.insert(
+            flight_id,
+            PendingWsUpgrade { upstream_raw_fd, upstream_buffered: upstream_buffered.clone() },
+        )
+    })
+}
+
+/// Removes and returns a pending upstream WebSocket connection by `flight_id`.
+pub fn SharedRuntime.take_pending_ws(
+    s: SharedRuntime,
+    flight_id: u64,
+) -> Option<PendingWsUpgrade> {
+    s.state.with_mutex(|mut st: RuntimeState| -> Option<PendingWsUpgrade> {
+        st.pending_ws.remove(flight_id)
     })
 }
 
@@ -690,10 +783,28 @@ pub fn SharedRuntime.dispatch_l7(
     let req_target = req.target.clone()
     let req_peer_ip = req.peer_ip.clone()
 
-    // Phase 0: If the matched route enforces remote JWKS JWT auth, verify lock-free before planning.
-    let route_jwt_opt: Option<vaelway.core.JwtAuthConfig> = s.state.with_mutex(
-        |mut st: RuntimeState| -> Option<vaelway.core.JwtAuthConfig> {
-            let .Some(ag) = st.runtime.engine.active else { return .None }
+    // Phase 0: Check global/route IP filters against live `st.ip_lists` and check route `jwt_auth`.
+    let (ip_blocked, route_jwt_opt): (bool, Option<vaelway.core.JwtAuthConfig>) = s.state.with_mutex(
+        |mut st: RuntimeState| -> (bool, Option<vaelway.core.JwtAuthConfig>) {
+            let .Some(ag) = st.runtime.engine.active else { return (false, .None) }
+            let eff_ip_str = if ag.snapshot.config.security.ip_filter_use_forwarded_ip {
+                if req.headers.lookup("x-forwarded-for") is .Some(xff) && !xff.trim().is_empty() {
+                    let parts = xff.split(",")
+                    parts[0].trim()
+                } else {
+                    req.peer_ip.clone()
+                }
+            } else {
+                req.peer_ip.clone()
+            }
+            let client_ip_opt: Option<vaelway.core.IpAddr> = try vaelway.core.parse_ip_addr(eff_ip_str)
+            if ag.snapshot.config.security.ip_filter is .Some(gf) {
+                if client_ip_opt is .Some(cip) {
+                    if !vaelway.core.evaluate_ip_filter(gf, st.ip_lists, cip) {
+                        return (true, .None)
+                    }
+                }
+            }
             let path_only = if (try req.target.find("?")) is .Ok(idx) {
                 req.target[0u64..idx].clone()
             } else {
@@ -706,18 +817,35 @@ pub fn SharedRuntime.dispatch_l7(
                 path_only,
                 req.headers,
             ) else {
-                return .None
+                return (false, .None)
             }
             if ag.snapshot.config.routes.get_view(hit.matched.route_name) is .Some(rcfg) {
+                if rcfg.ip_filter is .Some(rf) {
+                    if client_ip_opt is .Some(cip) {
+                        if !vaelway.core.evaluate_ip_filter(rf, st.ip_lists, cip) {
+                            return (true, .None)
+                        }
+                    }
+                }
                 if rcfg.jwt_auth is .Some(jc) {
                     if jc.enabled && !jc.jwks_url.trim().is_empty() {
-                        return .Some(jc.clone())
+                        return (false, .Some(jc.clone()))
                     }
                 }
             }
-            .None
+            (false, .None)
         },
     )
+    if ip_blocked {
+        let hdrs: Map<str, str> = Map.new()
+        hdrs.insert("content-type", "text/plain; charset=utf-8")
+        hdrs.insert("x-request-id", req_id)
+        return vaelway.proxy.LiveHttpResponse {
+            status: 403u16,
+            headers: hdrs,
+            body: std.bytes.of_str("Forbidden"),
+        }
+    }
     let jwt_sub_opt: Option<str> = if route_jwt_opt is .Some(jwt_cfg) {
         let now_secs = now_ms / 1_000u64
         let claims_opt = s.verify_jwt_header(jwt_cfg, req.headers, now_secs)

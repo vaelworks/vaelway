@@ -442,3 +442,94 @@ test "prometheus_metrics_series_and_live_otlp_http_trace_export" {
         std.sync.Shared.release_mutex<str>(move captured)
     }
 }
+
+priv fn serve_one_ip_list(port_ch: std.sync.Channel<u16>, list_body: str) needs { std.sys.Net } {
+    let lres = try std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0u16),
+        std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 },
+    )
+    let .Ok(lfd) = move lres else {
+        let _ = port_ch.send(0u16)
+        return
+    }
+    defer std.sys.Net.close_quiet(move lfd)
+    let port = if (try std.sys.Net.local_port(lfd)) is .Ok(p) { p } else { 0u16 }
+    let _ = port_ch.send(port)
+    if port == 0u16 { return }
+    if (try std.sys.Net.accept(lfd)) is .Ok(conn) {
+        let rx = std.bytes.Bytes.with_capacity(1024u64)
+        let _ = try std.sys.Net.recv_upto(conn, mut rx, 1024u64)
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${list_body.len()}\r\nConnection: close\r\n\r\n${list_body}"
+        let _ = try std.sys.Net.send(conn, std.bytes.of_str(resp).view_of())
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+test "live_http_ip_list_refresh_blocks_matching_ip_and_allows_other" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+        let list_body = "# dynamic blocklist\n203.0.113.0/24\n"
+
+        scope {
+            let t_srv = fork { serve_one_ip_list(port_ch, list_body) }
+            let port = if (try port_ch.recv()) is .Ok(p) { p } else { 0u16 }
+            assert port > 0u16
+
+            let rt = SharedRuntime.new(VaelwayRuntime.new())
+            let cfg = vaelway.core.VaelwayConfig.default()
+            cfg.ip_lists.insert("blocklist", vaelway.core.IpListConfig.Http {
+                url: "http://127.0.0.1:${port}/blocklist.txt",
+            })
+            cfg.routes.insert("api", vaelway.core.HttpRouteConfig {
+                hosts: ["api.test"],
+                paths: ["/check"],
+                respond: .Some(vaelway.core.StaticResponseConfig { status: 200u16, body: "allowed" }),
+                ip_filter: .Some(vaelway.core.IpFilterConfig {
+                    deny_lists: ["blocklist"],
+                }),
+            })
+            let _ = try rt.apply_config("boot", move cfg, [])
+
+            // Fetch & compile HTTP IP list
+            let refreshed = refresh_ip_lists_once(rt)
+            assert refreshed == 1u64
+            let _ = t_srv.join()
+
+            let listener = vaelway.core.ListenerConfig { bind: "127.0.0.1:80", protocol: .Http, tls: false }
+
+            // Blocked IP in 203.0.113.0/24 -> 403 Forbidden
+            let blocked_req = vaelway.proxy.LiveHttpRequest {
+                method: "GET",
+                host: "api.test",
+                target: "/check",
+                headers: Map.new(),
+                body: [],
+                peer_ip: "203.0.113.42",
+                is_tls: false,
+            }
+            let r_blocked = rt.dispatch_l7(listener, blocked_req)
+            assert r_blocked.status == 403u16
+
+            // Non-matching IP -> 200 OK
+            let ok_req = vaelway.proxy.LiveHttpRequest {
+                method: "GET",
+                host: "api.test",
+                target: "/check",
+                headers: Map.new(),
+                body: [],
+                peer_ip: "198.51.100.7",
+                is_tls: false,
+            }
+            let r_ok = rt.dispatch_l7(listener, ok_req)
+            assert r_ok.status == 200u16
+
+            rt.release()
+        }
+        std.sync.Channel.release<u16>(move port_ch)
+    }
+}

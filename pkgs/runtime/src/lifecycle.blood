@@ -22,15 +22,119 @@ pub fn sync_ip_lists_from_config(
                     let nets = vaelway.core.parse_ip_list_text(raw, max_entries, allow_catch_all) catch {
                         vaelway.core.IpParseError { message } => fail vaelway.core.VaelwayError.Config(message)
                     }
-                    for net in nets {
-                        let _ = net
-                    }
+                    store.replace_list_entries(name, nets)
                 }
             }
             synced += 1
         }
     }
     synced
+}
+
+priv struct IpListRefreshJob {
+    name: str
+    is_http: bool
+    source: str
+    max_entries: u64
+    allow_catch_all: bool
+    headers: Map<str, str>
+}
+
+/// Refreshes all `.File` and `.Http` IP lists declared in the active config of `rt`
+/// outside any runtime mutex during file/network I/O, then atomically swaps compiled
+/// `CompiledIpList` entries into `rt.state.ip_lists`.
+pub fn refresh_ip_lists_once(
+    rt: SharedRuntime,
+) -> u64 needs { std.sys.Fs, http.Client } {
+    let jobs: Vec<IpListRefreshJob> = rt.state.with_mutex(
+        |mut st: RuntimeState| -> Vec<IpListRefreshJob> {
+            let out: Vec<IpListRefreshJob> = []
+            if st.runtime.engine.active is .Some(ag) {
+                let keys = ag.snapshot.config.ip_lists.keys_view()
+                for i in 0u64..keys.len() {
+                    let k = keys[i]
+                    if ag.snapshot.config.ip_lists.get_view(k) is .Some(v) {
+                        match v {
+                            .File { path, max_entries, allow_catch_all } => {
+                                out.push(IpListRefreshJob {
+                                    name: k.clone(),
+                                    is_http: false,
+                                    source: path.clone(),
+                                    max_entries,
+                                    allow_catch_all,
+                                    headers: Map.new(),
+                                })
+                            }
+                            .Http { url, max_entries, allow_catch_all, headers, .. } => {
+                                let hdr_copy: Map<str, str> = Map.new()
+                                let hk = headers.keys_view()
+                                for j in 0u64..hk.len() {
+                                    let hname = hk[j]
+                                    if headers.get_view(hname) is .Some(hv) {
+                                        hdr_copy.insert(hname.clone(), hv.expose().to_owned())
+                                    }
+                                }
+                                out.push(IpListRefreshJob {
+                                    name: k.clone(),
+                                    is_http: true,
+                                    source: url.clone(),
+                                    max_entries,
+                                    allow_catch_all,
+                                    headers: hdr_copy,
+                                })
+                            }
+                            _ => ()
+                        }
+                    }
+                }
+            }
+            out
+        },
+    )
+
+    let refreshed: u64 = 0u64
+    for i in 0u64..jobs.len() {
+        let job = jobs[i]
+        if !job.is_http {
+            let raw_opt: Option<str> = try std.sys.Fs.read_text(job.source)
+            if raw_opt is .Some(raw) {
+                if (try vaelway.core.parse_ip_list_text(raw, job.max_entries, job.allow_catch_all)) is .Ok(nets) {
+                    rt.state.with_mutex(|mut st: RuntimeState| {
+                        st.ip_lists.replace_list_entries(job.name, nets)
+                    })
+                    refreshed += 1u64
+                }
+            }
+        } else {
+            let req = http.ClientRequest.get(job.source.trim())
+            req.timeout = http.ClientTimeout {
+                connect_ms: 3_000u64,
+                headers_ms: 5_000u64,
+                idle_ms: 5_000u64,
+                total_ms: 5_000u64,
+            }
+            let hkeys = job.headers.keys_view()
+            for j in 0u64..hkeys.len() {
+                let hk = hkeys[j]
+                if job.headers.get_view(hk) is .Some(hv) {
+                    let _ = try req.headers.set(hk, hv)
+                }
+            }
+            if (try http.Client.execute(req)) is .Ok(resp) {
+                if resp.status >= 200u16 && resp.status < 300u16 {
+                    if (try std.text.from_utf8(resp.body)) is .Ok(raw) {
+                        if (try vaelway.core.parse_ip_list_text(raw, job.max_entries, job.allow_catch_all)) is .Ok(nets) {
+                            rt.state.with_mutex(|mut st: RuntimeState| {
+                                st.ip_lists.replace_list_entries(job.name, nets)
+                            })
+                            refreshed += 1u64
+                        }
+                    }
+                }
+            }
+        }
+    }
+    refreshed
 }
 
 /// Bootstraps a local `DevCa` certificate for `domain` and installs it into `rt.tls`.

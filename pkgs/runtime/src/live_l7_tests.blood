@@ -928,3 +928,134 @@ test "tls_server_pool_concurrent_checkout_checkin_and_hotswap" {
         rt.release()
     }
 }
+
+priv fn run_mock_ws_echo_upstream(port_ch: std.sync.Channel<u16>) needs { std.sys.Net } {
+    let lres = try std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0u16),
+        std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 },
+    )
+    let .Ok(lfd) = move lres else {
+        let _ = port_ch.send(0u16)
+        return
+    }
+    defer std.sys.Net.close_quiet(move lfd)
+    let port = if (try std.sys.Net.local_port(lfd)) is .Ok(p) { p } else { 0u16 }
+    let _ = port_ch.send(port)
+    if port == 0u16 { return }
+    if (try std.sys.Net.accept(lfd)) is .Ok(conn) {
+        defer std.sys.Net.close_quiet(move conn)
+        let rx = std.bytes.Bytes.with_capacity(2048u64)
+        let _ = try std.sys.Net.recv_upto(conn, mut rx, 2048u64)
+        let req_txt = if (try std.text.from_utf8(rx.view_of().to_vec())) is .Ok(s) { s } else { "" }
+        let lower = vaelway.core.ascii_lower(req_txt)
+        if lower.contains("upgrade: websocket") && lower.contains("sec-websocket-key:") {
+            let hs = "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+            let _ = try std.sys.Net.send(conn, std.bytes.of_str(hs).view_of())
+            // Echo one raw frame payload back to client
+            let frame_buf = std.bytes.Bytes.with_capacity(1024u64)
+            let n_res = try std.sys.Net.recv_upto(conn, mut frame_buf, 1024u64)
+            if n_res is .Ok(n) && n > 0u64 {
+                let _ = try std.sys.Net.send(conn, frame_buf.view_of())
+            }
+        }
+    }
+}
+
+test "live_l7_websocket_101_upgrade_and_bidirectional_echo" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let ws_up_port_ch = std.sync.Channel.new<u16>(1u64)
+        let http_port_ch = std.sync.Channel.new<u16>(1u64)
+        let handle_slot = std.sync.Shared.new_mutex<Option<http.ServerHandle>>(Option<http.ServerHandle>.None)
+        let rt = SharedRuntime.new(VaelwayRuntime.new())
+        let rt_state = rt.state.share()
+        let rt_tls = rt.tls_server.share()
+        let rt_ready = rt.ready.share()
+        let rt_shut = rt.shutting_down.share()
+        let rt_rr = rt.rr_counter.share()
+
+        scope {
+            let t_up = fork { run_mock_ws_echo_upstream(ws_up_port_ch) }
+            let up_port = if (try ws_up_port_ch.recv()) is .Ok(p) { p } else { 0u16 }
+            assert up_port > 0u16
+
+            let cfg = vaelway.core.VaelwayConfig.default()
+            let slots: Map<str, vaelway.core.SlotConfig> = Map.new()
+            slots.insert("default", vaelway.core.SlotConfig {
+                weight: 100u8,
+                upstreams: [vaelway.core.UpstreamConfig { address: "127.0.0.1:${up_port}" }],
+            })
+            cfg.services.insert("ws_svc", vaelway.core.ServiceConfig { slots })
+            cfg.routes.insert("ws_route", vaelway.core.HttpRouteConfig {
+                hosts: ["ws.test"],
+                paths: ["/ws"],
+                service: "ws_svc",
+                websocket: true,
+            })
+            let _ = try rt.apply_config("boot", move cfg, [])
+
+            let listener = vaelway.core.ListenerConfig { bind: "127.0.0.1:0", protocol: .Http, tls: false }
+            let t_http = fork {
+                run_http_listener_bg(
+                    http_port_ch,
+                    handle_slot,
+                    rt_state,
+                    rt_tls,
+                    rt_ready,
+                    rt_shut,
+                    rt_rr,
+                    listener,
+                )
+            }
+            let proxy_port = if (try http_port_ch.recv()) is .Ok(p) { p } else { 0u16 }
+            assert proxy_port > 0u16
+
+            let c_res = try std.sys.Net.connect(std.sys.SocketAddr.localhost(proxy_port), Option<std.os.Timespec>.None)
+            assert c_res is .Ok(_)
+            if move c_res is .Ok(cfd) {
+                let upg_req = "GET /ws HTTP/1.1\r\nHost: ws.test\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+                let _ = try std.sys.Net.send(cfd, std.bytes.of_str(upg_req).view_of())
+
+                let rx = std.bytes.Bytes.with_capacity(2048u64)
+                let _ = try std.sys.Net.recv_upto(cfd, mut rx, 2048u64)
+                let hs_txt = if (try std.text.from_utf8(rx.view_of().to_vec())) is .Ok(s) { s } else { "" }
+                assert hs_txt.starts_with("HTTP/1.1 101")
+                assert hs_txt.contains("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+
+                // Send raw payload over upgraded WebSocket tunnel and verify bidirectional echo
+                let payload = "hello-ws-frame!"
+                let _ = try std.sys.Net.send(cfd, std.bytes.of_str(payload).view_of())
+                let echo_buf = std.bytes.Bytes.with_capacity(256u64)
+                let _ = try std.sys.Net.recv_upto(cfd, mut echo_buf, 256u64)
+                let echoed = if (try std.text.from_utf8(echo_buf.view_of().to_vec())) is .Ok(s) { s } else { "" }
+                assert echoed == payload
+
+                std.sys.Net.close_quiet(move cfd)
+            }
+
+            shutdown_server_slot(handle_slot)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_http)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_up)
+        }
+
+        SharedRuntime {
+            state: move rt_state,
+            tls_server: move rt_tls,
+            ready: move rt_ready,
+            shutting_down: move rt_shut,
+            rr_counter: move rt_rr,
+        }.release()
+        rt.release()
+        std.sync.Channel.release<u16>(move ws_up_port_ch)
+        std.sync.Channel.release<u16>(move http_port_ch)
+        std.sync.Shared.release_mutex_with<Option<http.ServerHandle>>(move handle_slot, |move opt: Option<http.ServerHandle>| {
+            if move opt is .Some(h) { h.release() }
+        })
+    }
+}

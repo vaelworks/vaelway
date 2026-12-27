@@ -255,6 +255,20 @@ priv fn IpListStore.recompile(mut store: IpListStore, name: str) {
     store.compiled.insert(name.clone(), CompiledIpList.new(nets.view_of()))
 }
 
+/// Replaces all entries for a File/HTTP/API IP list with `nets` and recompiles it.
+pub fn IpListStore.replace_list_entries(
+    mut store: IpListStore,
+    name: str,
+    nets: Vec<IpNet>,
+) {
+    let entries: Vec<DynamicIpEntry> = []
+    for i in 0u64..nets.len() {
+        entries.push(DynamicIpEntry { cidr: "", net: nets[i] })
+    }
+    store.lists.insert(name.clone(), move entries)
+    store.compiled.insert(name.clone(), CompiledIpList.new(nets.view_of()))
+}
+
 priv fn clone_str_keys(keys: [str]) -> Vec<str> {
     let out: Vec<str> = []
     for k in keys {

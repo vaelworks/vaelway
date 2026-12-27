@@ -86,11 +86,12 @@ priv fn live_response_to_http_response(move resp: vaelway.proxy.LiveHttpResponse
     r
 }
 
-/// `http.Exchange` layer backing Vaelway's live plaintext HTTP (`:80`) `BoundServer`.
+/// `http.Exchange` layer backing Vaelway's live plaintext HTTP (`:80`) `BoundServer`,
+/// including WebSocket `101 Switching Protocols` upgrade proxying.
 pub layer VaelwayHttpExchange(
     rt: SharedRuntime,
     listener: vaelway.core.ListenerConfig,
-): http.Exchange needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, http.Client } {
+): http.Exchange needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Dns, std.sys.Clock, http.Client } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let methods: [http.Method; 6] = [
             http.Method.Get,
@@ -114,8 +115,54 @@ pub layer VaelwayHttpExchange(
     ) -> http.Outcome {
         let wire = req.wire()
         let live_req = live_request_from_wire(wire, req.rx.view_of(), "127.0.0.1", listener.tls)
+
+        if vaelway.proxy.is_websocket_upgrade_headers(live_req.headers) {
+            if rt.plan_websocket_upgrade(listener, live_req) is .Some((up_url, meth, fwd_hdrs, conn_ms)) {
+                let upg_opt = vaelway.proxy.dial_and_upgrade_websocket(up_url, meth, fwd_hdrs, conn_ms)
+                if move upg_opt is .Some(upg) {
+                    let (status, up_hdrs, upstream_fd, buffered) = upg.into_parts()
+                    let fid = rt.next_request_seq()
+                    rt.store_pending_ws(fid, std.os.into_raw(move upstream_fd), buffered)
+                    let rheaders = http.ClientHeaders.new()
+                    let hkeys = up_hdrs.keys_view()
+                    for i in 0u64..hkeys.len() {
+                        let k = hkeys[i]
+                        if up_hdrs.get_view(k) is .Some(v) {
+                            let _ = try rheaders.set(k, v)
+                        }
+                    }
+                    return http.Outcome.Upgrade {
+                        head: http.ResponseHead { status, headers: rheaders },
+                        flight: http.FlightId.new(fid),
+                    }
+                }
+                return http.Outcome.Reply(
+                    http.Response.text(502u16, "Bad Gateway (WebSocket upgrade failed)"),
+                )
+            }
+        }
+
         let live_resp = rt.dispatch_l7(listener, live_req)
         http.Outcome.Reply(live_response_to_http_response(move live_resp))
+    }
+
+    fn on_upgrade(
+        _meta: http.RequestMeta,
+        flight: http.FlightId,
+        move detached: http.DetachedConn,
+    ) -> Option<http.DetachedConn> {
+        let .Some(pending) = rt.take_pending_ws(flight.raw()) else {
+            return Option<http.DetachedConn>.Some(move detached)
+        }
+        let (client_fd, client_buf) = detached.into_fd()
+        let upstream_fd = std.os.from_raw(pending.upstream_raw_fd)
+        vaelway.proxy.relay_websocket_fds(
+            move client_fd,
+            client_buf.view_of(),
+            move upstream_fd,
+            pending.upstream_buffered.view_of(),
+        )
+        Option<http.DetachedConn>.None
     }
 }
 

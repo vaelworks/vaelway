@@ -280,6 +280,7 @@ priv fn build_h1_upstream_request(
     headers: Map<str, str>,
     body: Vec<u8>,
     keep_alive: bool,
+    preserve_grpc_headers: bool = false,
 ) -> Option<std.bytes.Bytes> {
     if !wire_safe_str(method_upper) || !wire_safe_str(target) || !wire_safe_str(out_host) {
         return .None
@@ -297,11 +298,12 @@ priv fn build_h1_upstream_request(
     for i in 0u64..keys.len() {
         let k = keys[i]
         let lk = vaelway.core.ascii_lower(k)
+        let keep_te = preserve_grpc_headers && lk == "te"
         if lk == "host"
             || lk == "connection"
             || lk == "content-length"
             || lk == "transfer-encoding"
-            || is_hop_by_hop_header(lk)
+            || (!keep_te && is_hop_by_hop_header(lk))
         {
             continue
         }
@@ -695,6 +697,7 @@ pub fn forward_http1_upstream(
     body: Vec<u8>,
     connect_timeout_ms: u64,
     pool: Option<std.sync.Shared<std.sync.Mutex<UpstreamPoolState>>>,
+    preserve_grpc_headers: bool = false,
 ) -> Option<UpstreamHttpResponse> needs { std.sys.Net, std.sys.Dns } {
     let .Some((authority, target)) = parse_http_url_parts(upstream_url) else {
         return .None
@@ -719,6 +722,7 @@ pub fn forward_http1_upstream(
         headers,
         body,
         use_pool,
+        preserve_grpc_headers,
     ) else {
         return .None
     }
@@ -790,4 +794,240 @@ pub fn forward_http1_upstream(
         }
     }
     .None
+}
+
+/// Returns `true` when `headers` carries a WebSocket HTTP/1.1 upgrade request
+/// (`Upgrade: websocket` and `Connection` containing `upgrade`).
+pub fn is_websocket_upgrade_headers(headers: Map<str, str>) -> bool {
+    let upg = vaelway.core.ascii_lower((headers.lookup("upgrade") ?? "").trim())
+    if upg != "websocket" {
+        return false
+    }
+    header_has_token(headers.lookup("connection") ?? "", "upgrade")
+}
+
+/// Active upstream WebSocket connection after a successful `101 Switching Protocols` handshake.
+pub linear struct WsUpstreamUpgrade {
+    pub status: u16
+    pub headers: Map<str, str>
+    pub upstream_fd: std.os.Fd
+    pub buffered: Vec<u8>
+}
+
+/// Consumes `u` and returns `(status, headers, upstream_fd, buffered)`.
+pub fn WsUpstreamUpgrade.into_parts(
+    move u: WsUpstreamUpgrade,
+) -> (u16, Map<str, str>, std.os.Fd, Vec<u8>) {
+    let WsUpstreamUpgrade { status, headers, upstream_fd, buffered } = move u
+    (status, headers, move upstream_fd, buffered)
+}
+
+/// Dials a dedicated (non-pooled) TCP connection to an `http://` upstream, forwards the
+/// HTTP/1.1 WebSocket upgrade request preserving `Host`, `Upgrade`, `Connection: Upgrade`,
+/// `Sec-WebSocket-*`, `Origin`, and `X-Forwarded-*`, and returns the upgraded upstream fd
+/// plus any early frame bytes when the upstream replies `101 Switching Protocols`.
+pub fn dial_and_upgrade_websocket(
+    upstream_url: str,
+    method: str,
+    headers: Map<str, str>,
+    connect_timeout_ms: u64,
+) -> Option<WsUpstreamUpgrade> needs { std.sys.Net, std.sys.Dns } {
+    let .Some((authority, target)) = parse_http_url_parts(upstream_url) else {
+        return Option<WsUpstreamUpgrade>.None
+    }
+    let .Some((host, port, norm_addr)) = split_authority_host_port(authority) else {
+        return Option<WsUpstreamUpgrade>.None
+    }
+    let .Some(sock_addr) = resolve_upstream_socket_addr(norm_addr, host, port) else {
+        return Option<WsUpstreamUpgrade>.None
+    }
+    let method_upper = vaelway.core.ascii_upper(method.trim())
+    let out_host = match headers.lookup("host") {
+        .Some(h) if !h.trim().is_empty() => h
+        _ => authority.clone()
+    }
+    if !wire_safe_str(method_upper) || !wire_safe_str(target) || !wire_safe_str(out_host) {
+        return Option<WsUpstreamUpgrade>.None
+    }
+
+    let wire = std.bytes.Bytes.with_capacity(512u64)
+    wire.push_str(method_upper)
+    wire.push_str(" ")
+    wire.push_str(target)
+    wire.push_str(" HTTP/1.1\r\nHost: ")
+    wire.push_str(out_host)
+    wire.push_str("\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n")
+    let keys = headers.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let lk = vaelway.core.ascii_lower(k)
+        if lk == "host" || lk == "upgrade" || lk == "connection" || lk == "content-length" || lk == "transfer-encoding" {
+            continue
+        }
+        if headers.get_view(k) is .Some(v) {
+            if wire_safe_str(k) && wire_safe_str(v) {
+                wire.push_str(k)
+                wire.push_str(": ")
+                wire.push_str(v)
+                wire.push_str("\r\n")
+            }
+        }
+    }
+    wire.push_str("\r\n")
+
+    let .Some(fd) = dial_upstream_tcp(sock_addr, connect_timeout_ms) else {
+        return Option<WsUpstreamUpgrade>.None
+    }
+    if (try std.sys.Net.send(fd, wire.view_of())) is .Err(_) {
+        std.sys.Net.close_quiet(move fd)
+        return Option<WsUpstreamUpgrade>.None
+    }
+
+    // Read upstream 101 response headers
+    let buf = std.bytes.Bytes.with_capacity(2048u64)
+    let hdr_end_opt: Option<u64> = loop {
+        if find_crlf_crlf(buf.view_of(), 0u64) is .Some(pos) {
+            break .Some(pos)
+        }
+        if buf.len() > MAX_UPSTREAM_HEADER_BYTES {
+            break .None
+        }
+        let n_res = try std.sys.Net.recv_upto(fd, mut buf, 4096u64)
+        match n_res {
+            .Ok(0u64) | .Err(_) => break .None
+            .Ok(_) => ()
+        }
+    }
+    let .Some(hdr_end) = hdr_end_opt else {
+        std.sys.Net.close_quiet(move fd)
+        return Option<WsUpstreamUpgrade>.None
+    }
+    let .Ok(hdr_text) = (try std.text.from_utf8(buf.view_range(0u64, hdr_end).to_vec())) else {
+        std.sys.Net.close_quiet(move fd)
+        return Option<WsUpstreamUpgrade>.None
+    }
+    let first_line = ""
+    let got_first = false
+    let resp_hdrs: Map<str, str> = Map.new()
+    for line in hdr_text.split("\r\n") {
+        if !got_first {
+            first_line = line.clone()
+            got_first = true
+            continue
+        }
+        if (try line.find(":")) is .Ok(col) {
+            let k = vaelway.core.ascii_lower(line[0u64..col].trim())
+            let v = line[(col + 1u64)..line.len()].trim()
+            if !k.is_empty() {
+                resp_hdrs.insert(move k, move v)
+            }
+        }
+    }
+    let .Some((_minor, status)) = parse_status_line(first_line) else {
+        std.sys.Net.close_quiet(move fd)
+        return Option<WsUpstreamUpgrade>.None
+    }
+    if status != 101u16 {
+        std.sys.Net.close_quiet(move fd)
+        return Option<WsUpstreamUpgrade>.None
+    }
+    let body_start = hdr_end + 4u64
+    let buffered: Vec<u8> = if buf.len() > body_start {
+        buf.view_range(body_start, buf.len()).to_vec()
+    } else {
+        []
+    }
+    Option<WsUpstreamUpgrade>.Some(WsUpstreamUpgrade {
+        status,
+        headers: resp_hdrs,
+        upstream_fd: move fd,
+        buffered,
+    })
+}
+
+/// Relays raw WebSocket bytes bidirectionally between `client_fd` and `upstream_fd`
+/// until either peer closes or errors, then closes both descriptors.
+pub fn relay_websocket_fds(
+    move client_fd: std.os.Fd,
+    client_buffered: [u8],
+    move upstream_fd: std.os.Fd,
+    upstream_buffered: [u8],
+) needs { std.sys.Net, std.sys.Poll } {
+    defer std.sys.Net.close_quiet(move client_fd)
+    defer std.sys.Net.close_quiet(move upstream_fd)
+
+    if client_buffered.len > 0u64 {
+        if (try std.sys.Net.send(upstream_fd, client_buffered)) is .Err(_) {
+            return
+        }
+    }
+    if upstream_buffered.len > 0u64 {
+        if (try std.sys.Net.send(client_fd, upstream_buffered)) is .Err(_) {
+            return
+        }
+    }
+
+    let _ = try std.sys.Net.set_nonblocking(client_fd, true)
+    let _ = try std.sys.Net.set_nonblocking(upstream_fd, true)
+
+    let .Ok(poller) = (try std.sys.Poll.open()) else {
+        return
+    }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let _ = try std.sys.Poll.register_fd(
+        mut poller,
+        client_fd.borrow(),
+        std.sys.Token { raw: 1u64 },
+        std.sys.Interest.of(std.sys.InterestFlag.Readable),
+    )
+    let _ = try std.sys.Poll.register_fd(
+        mut poller,
+        upstream_fd.borrow(),
+        std.sys.Token { raw: 2u64 },
+        std.sys.Interest.of(std.sys.InterestFlag.Readable),
+    )
+
+    let events: Vec<std.sys.PollEvent> = []
+    let scratch = std.bytes.Bytes.with_capacity(16_384u64)
+    let done = false
+    while !done {
+        let wres = try std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(30_000_000_000u64))
+        if wres is .Err(_) {
+            break
+        }
+        if events.is_empty() {
+            break
+        }
+        for i in 0u64..events.len() {
+            let ev = events[i]
+            scratch.clear()
+            if ev.token.raw == 1u64 {
+                match (try std.sys.Net.recv_upto(client_fd, mut scratch, 16_384u64)) {
+                    .Ok(0u64) => { done = true; break }
+                    .Ok(_) => {
+                        let _ = try std.sys.Net.set_nonblocking(upstream_fd, false)
+                        let sres = try std.sys.Net.send(upstream_fd, scratch.view_of())
+                        let _ = try std.sys.Net.set_nonblocking(upstream_fd, true)
+                        if sres is .Err(_) { done = true; break }
+                    }
+                    .Err(err) => {
+                        if !(err.kind is .WouldBlock) { done = true; break }
+                    }
+                }
+            } else if ev.token.raw == 2u64 {
+                match (try std.sys.Net.recv_upto(upstream_fd, mut scratch, 16_384u64)) {
+                    .Ok(0u64) => { done = true; break }
+                    .Ok(_) => {
+                        let _ = try std.sys.Net.set_nonblocking(client_fd, false)
+                        let sres = try std.sys.Net.send(client_fd, scratch.view_of())
+                        let _ = try std.sys.Net.set_nonblocking(client_fd, true)
+                        if sres is .Err(_) { done = true; break }
+                    }
+                    .Err(err) => {
+                        if !(err.kind is .WouldBlock) { done = true; break }
+                    }
+                }
+            }
+        }
+    }
 }

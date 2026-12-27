@@ -345,3 +345,90 @@ test "service_config_preserve_host_defaults_true_in_l7_plan" {
         _ => assert false
     }
 }
+
+priv fn serve_one_grpc_mock(port_ch: std.sync.Channel<u16>) needs { std.sys.Net } {
+    let lres = try std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0u16),
+        std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 },
+    )
+    let .Ok(lfd) = move lres else {
+        let _ = port_ch.send(0u16)
+        return
+    }
+    defer std.sys.Net.close_quiet(move lfd)
+    let port = if (try std.sys.Net.local_port(lfd)) is .Ok(p) { p } else { 0u16 }
+    let _ = port_ch.send(port)
+    if port == 0u16 { return }
+    if (try std.sys.Net.accept(lfd)) is .Ok(conn) {
+        let rx = std.bytes.Bytes.with_capacity(2048u64)
+        let _ = try std.sys.Net.recv_upto(conn, mut rx, 2048u64)
+        let raw = if (try std.text.from_utf8(rx.view_of().to_vec())) is .Ok(s) { s } else { "" }
+        let lower = vaelway.core.ascii_lower(raw)
+        let has_te = lower.contains("te: trailers")
+        let has_ct = lower.contains("content-type: application/grpc")
+        let status_hdr = if has_te && has_ct { "0" } else { "13" }
+        let msg_hdr = if has_te && has_ct { "ok" } else { "missing-grpc-headers" }
+        let wire = "HTTP/1.1 200 OK\r\nContent-Type: application/grpc\r\ngrpc-status: ${status_hdr}\r\ngrpc-message: ${msg_hdr}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        let _ = try std.sys.Net.send(conn, std.bytes.of_str(wire).view_of())
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+test "grpc_service_preserves_te_trailers_and_grpc_headers" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+        scope {
+            let t_srv = fork { serve_one_grpc_mock(port_ch) }
+            let port = if (try port_ch.recv()) is .Ok(p) { p } else { 0u16 }
+            assert port > 0u16
+
+            let cfg = vaelway.core.VaelwayConfig.default()
+            let slots: Map<str, vaelway.core.SlotConfig> = Map.new()
+            slots.insert("default", vaelway.core.SlotConfig {
+                weight: 100u8,
+                upstreams: [vaelway.core.UpstreamConfig { address: "127.0.0.1:${port}" }],
+            })
+            cfg.services.insert("grpc_svc", vaelway.core.ServiceConfig {
+                protocol: .Grpc,
+                slots,
+            })
+            cfg.routes.insert("r_grpc", vaelway.core.HttpRouteConfig {
+                hosts: ["grpc.example.test"],
+                paths: ["/pkg.Svc/Call"],
+                service: "grpc_svc",
+            })
+
+            let engine = ProxyEngine.new()
+            let pub_res = try engine.publish("test", 1u64, move cfg, Map.new())
+            assert pub_res is .Ok(_)
+            let listener = vaelway.core.ListenerConfig { bind: "127.0.0.1:80", protocol: .Http, tls: false }
+            let hdrs: Map<str, str> = Map.new()
+            hdrs.insert("te", "trailers")
+            hdrs.insert("content-type", "application/grpc")
+            hdrs.insert("grpc-timeout", "5S")
+            let req = LiveHttpRequest {
+                method: "POST",
+                host: "grpc.example.test",
+                target: "/pkg.Svc/Call",
+                headers: hdrs,
+                body: [],
+                peer_ip: "127.0.0.1",
+                is_tls: false,
+            }
+            let rl: Map<str, GcraLimiter> = Map.new()
+            let plan = plan_l7_request(engine, listener, req, 0u64, "req-grpc", mut rl, 1000u64)
+            let outcome = execute_l7_plan(move plan)
+            assert outcome.response.status == 200u16
+            assert (outcome.response.headers.lookup("grpc-status") ?? "") == "0"
+            assert (outcome.response.headers.lookup("grpc-message") ?? "") == "ok"
+
+            let _ = t_srv.join()
+        }
+        std.sync.Channel.release<u16>(move port_ch)
+    }
+}

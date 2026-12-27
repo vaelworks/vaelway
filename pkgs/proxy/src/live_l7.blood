@@ -45,6 +45,7 @@ pub enum LiveDispatchPlan {
         request_id: str
         connect_timeout_ms: u64
         request_timeout_ms: u64
+        preserve_grpc_headers: bool = false
     }
 }
 
@@ -336,14 +337,20 @@ pub fn plan_l7_request(
     let upstream_url = "${scheme}://${authority}${hit.matched.rewritten_path}${query}"
 
     // Build forwarded headers (strip hop-by-hop, apply request_headers, add X-Forwarded-*, Host)
+    let is_grpc_or_h2c = svc.protocol == .Grpc || svc.protocol == .H2c
+    let is_ws_upgrade = route.websocket && is_websocket_upgrade_headers(req.headers)
     let conn_tokens = parse_connection_tokens(req.headers)
     let fwd_headers: Map<str, str> = Map.new()
     let hkeys = req.headers.keys_view()
     for i in 0..hkeys.len() {
         let k = hkeys[i]
         let lk = vaelway.core.ascii_lower(k)
-        if lk == "host" || lk == "content-length" || is_hop_by_hop_header(lk) || vec_contains_str(conn_tokens, lk) {
-            continue
+        let keep_grpc_te = is_grpc_or_h2c && lk == "te"
+        let keep_ws = is_ws_upgrade && (lk == "upgrade" || lk == "connection" || lk.starts_with("sec-websocket-"))
+        if !keep_grpc_te && !keep_ws {
+            if lk == "host" || lk == "content-length" || is_hop_by_hop_header(lk) || vec_contains_str(conn_tokens, lk) {
+                continue
+            }
         }
         if req.headers.get_view(k) is .Some(v) {
             fwd_headers.insert(lk, v.to_owned())
@@ -389,6 +396,7 @@ pub fn plan_l7_request(
         request_id: request_id.clone(),
         connect_timeout_ms: svc.connect_timeout_ms,
         request_timeout_ms: svc.request_timeout_ms,
+        preserve_grpc_headers: is_grpc_or_h2c,
     }
 }
 
@@ -439,6 +447,7 @@ pub fn execute_l7_plan_with_pool(
             request_id,
             connect_timeout_ms,
             request_timeout_ms,
+            preserve_grpc_headers,
         } => {
             if upstream_url.starts_with("http://") {
                 match forward_http1_upstream(
@@ -448,6 +457,7 @@ pub fn execute_l7_plan_with_pool(
                     body,
                     connect_timeout_ms,
                     pool,
+                    preserve_grpc_headers,
                 ) {
                     .Some(up_resp) => {
                         let out_headers: Map<str, str> = Map.new()
@@ -455,7 +465,8 @@ pub fn execute_l7_plan_with_pool(
                         for i in 0..hkeys.len() {
                             let k = hkeys[i]
                             let ename = vaelway.core.ascii_lower(k)
-                            if is_hop_by_hop_header(ename) || ename == "content-length" {
+                            let keep_grpc = preserve_grpc_headers && (ename == "te" || ename == "trailers" || ename.starts_with("grpc-"))
+                            if !keep_grpc && (is_hop_by_hop_header(ename) || ename == "content-length") {
                                 continue
                             }
                             if up_resp.headers.get_view(k) is .Some(val_str) {

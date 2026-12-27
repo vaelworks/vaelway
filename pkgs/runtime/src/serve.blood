@@ -428,6 +428,134 @@ priv fn run_otel_from_parts(
     run_otel_export_loop(rt, interval_ms, stop)
 }
 
+/// Periodically refreshes `.File` and `.Http` `ip_lists` in the background until
+/// `stop` or `rt.is_shutting_down()` is set.
+pub fn run_ip_list_refresh_loop(
+    rt: SharedRuntime,
+    interval_ms: u64,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+} {
+    let eff_interval = if interval_ms == 0u64 { 60_000u64 } else { interval_ms }
+    let client_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide {
+        http.DnsLookup,
+        http.ClientFetch(client_cfg),
+    } {
+        let _ = refresh_ip_lists_once(rt)
+        loop {
+            let done = rt.is_shutting_down()
+                || stop.with(|a: std.sync.Atomic<bool>| -> bool { a.load(std.sync.Ordering.Acquire) })
+            if done {
+                break
+            }
+            let slept: u64 = 0u64
+            while slept < eff_interval {
+                let quitting = rt.is_shutting_down()
+                    || stop.with(|a: std.sync.Atomic<bool>| -> bool { a.load(std.sync.Ordering.Acquire) })
+                if quitting {
+                    break
+                }
+                let step = if eff_interval - slept < 500u64 { eff_interval - slept } else { 500u64 }
+                wait_briefly(step * 1_000_000u64)
+                slept += step
+            }
+            let quitting_now = rt.is_shutting_down()
+                || stop.with(|a: std.sync.Atomic<bool>| -> bool { a.load(std.sync.Ordering.Acquire) })
+            if !quitting_now {
+                let _ = refresh_ip_lists_once(rt)
+            }
+        }
+    }
+}
+
+priv fn ip_list_refresh_interval_ms(cfg: vaelway.core.VaelwayConfig) -> Option<u64> {
+    let has_dynamic = false
+    let min_ms: u64 = 60_000u64
+    let il_keys = cfg.ip_lists.keys_view()
+    for i in 0u64..il_keys.len() {
+        if cfg.ip_lists.get_view(il_keys[i]) is .Some(lcfg) {
+            match lcfg {
+                .File { .. } => has_dynamic = true
+                .Http { refresh_interval, .. } => {
+                    has_dynamic = true
+                    if refresh_interval.millis > 0u64 && refresh_interval.millis < min_ms {
+                        min_ms = refresh_interval.millis
+                    }
+                }
+                _ => ()
+            }
+        }
+    }
+    if has_dynamic { .Some(min_ms) } else { .None }
+}
+
+priv fn run_maintenance_from_parts(
+    move state: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    move tls_server: std.sync.Shared<std.sync.Mutex<TlsServerSlot>>,
+    move ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    move shutting_down: std.sync.Shared<std.sync.Atomic<bool>>,
+    move rr_counter: std.sync.Shared<std.sync.Atomic<u64>>,
+    otel_enabled: bool,
+    otel_interval_ms: u64,
+    ip_refresh_enabled: bool,
+    ip_refresh_ms: u64,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs {
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+} {
+    let rt = SharedRuntime { state, tls_server, ready, shutting_down, rr_counter }
+    defer rt.release()
+    defer stop.release()
+    let eff_otel_ms = if otel_interval_ms == 0u64 { 5_000u64 } else { otel_interval_ms }
+    let eff_ip_ms = if ip_refresh_ms == 0u64 { 60_000u64 } else { ip_refresh_ms }
+    let client_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide {
+        http.DnsLookup,
+        http.ClientFetch(client_cfg),
+    } {
+        if ip_refresh_enabled {
+            let _ = refresh_ip_lists_once(rt)
+        }
+        let otel_elapsed: u64 = 0u64
+        let ip_elapsed: u64 = 0u64
+        loop {
+            let done = rt.is_shutting_down()
+                || stop.with(|a: std.sync.Atomic<bool>| -> bool { a.load(std.sync.Ordering.Acquire) })
+            if done {
+                if otel_enabled {
+                    let _ = flush_otel_once(rt)
+                }
+                break
+            }
+            wait_briefly(250_000_000u64)
+            otel_elapsed += 250u64
+            ip_elapsed += 250u64
+            if otel_enabled && otel_elapsed >= eff_otel_ms {
+                let _ = flush_otel_once(rt)
+                otel_elapsed = 0u64
+            }
+            if ip_refresh_enabled && ip_elapsed >= eff_ip_ms {
+                let _ = refresh_ip_lists_once(rt)
+                ip_elapsed = 0u64
+            }
+        }
+    }
+}
+
 priv fn reload_config_from_disk(
     rt: SharedRuntime,
     config_path: str,
@@ -670,6 +798,9 @@ pub fn serve_runtime(
     let admin_env = env_overrides.clone()
     let docker_cfg = cfg_copy.docker.clone()
     let acme_cfg = cfg_copy.clone()
+    let ip_refresh_opt = ip_list_refresh_interval_ms(cfg_copy)
+    let has_ip_refresh = ip_refresh_opt is .Some(_)
+    let ip_refresh_ms = ip_refresh_opt ?? 60_000u64
 
     provide {
         http.WorkerLane.None,
@@ -762,16 +893,20 @@ pub fn serve_runtime(
                 })
             }
 
-            if cfg_copy.observability.otel.enabled {
+            if cfg_copy.observability.otel.enabled || has_ip_refresh {
+                let otel_enabled = cfg_copy.observability.otel.enabled
                 let otel_interval_ms = cfg_copy.observability.otel.export_interval.millis
                 tasks.push(fork {
-                    run_otel_from_parts(
+                    run_maintenance_from_parts(
                         rt_state.share(),
                         rt_tls.share(),
                         rt_ready.share(),
                         rt_shut.share(),
                         rt_rr.share(),
+                        otel_enabled,
                         otel_interval_ms,
+                        has_ip_refresh,
+                        ip_refresh_ms,
                         stop.share(),
                     )
                 })
