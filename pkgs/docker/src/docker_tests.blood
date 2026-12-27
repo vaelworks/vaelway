@@ -54,3 +54,40 @@ test "docker_tcp_labels_and_reconcile_containers" {
         assert false
     }
 }
+
+test "select_container_network_ip_prefers_default_network_and_label_override" {
+    let nets: Map<str, str> = Map.new()
+    nets.insert("bridge", "172.17.0.2")
+    nets.insert("vaelway-proxy", "172.25.0.10")
+    nets.insert("custom-edge", "10.10.0.5")
+
+    // Without label, prefers default_network ("vaelway-proxy")
+    let empty_labels: Map<str, str> = Map.new()
+    let picked = select_container_network_ip_with_default(
+        "vaelway",
+        empty_labels,
+        nets,
+        .Some("vaelway-proxy"),
+    )
+    assert (picked ?? "") == "172.25.0.10"
+
+    // When default_network is absent from container's networks, falls back to first available
+    let fallback = select_container_network_ip_with_default(
+        "vaelway",
+        empty_labels,
+        nets,
+        .Some("nonexistent-net"),
+    )
+    assert fallback is .Some(_)
+
+    // Explicit <prefix>.network label overrides default_network
+    let labeled: Map<str, str> = Map.new()
+    labeled.insert("vaelway.network", "custom-edge")
+    let explicit = select_container_network_ip_with_default(
+        "vaelway",
+        labeled,
+        nets,
+        .Some("vaelway-proxy"),
+    )
+    assert (explicit ?? "") == "10.10.0.5"
+}

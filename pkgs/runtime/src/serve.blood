@@ -363,13 +363,17 @@ priv fn reload_config_from_disk(
     rt: SharedRuntime,
     config_path: str,
     env_overrides: Map<str, str>,
-) -> u64 needs { std.sys.Fs } fails { vaelway.core.VaelwayError } {
+) -> u64 needs { std.sys.Env, std.sys.Fs } fails { vaelway.core.VaelwayError } {
     let raw = std.sys.Fs.read_text(config_path) catch {
         std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("failed to read '${config_path}'")
         std.Malformed { .. } => fail vaelway.core.VaelwayError.Config("invalid UTF-8 in '${config_path}'")
     }
     let next_cfg = vaelway.config.load_ucl_config(raw)?
     vaelway.config.apply_vaelway_env_overrides(mut next_cfg, { k => env_overrides.lookup(k) })
+    let secret_issues = next_cfg.resolve_secret_envs({ k => std.sys.Env.var(k) })
+    if !secret_issues.is_empty() {
+        fail vaelway.core.VaelwayError.Validation(move secret_issues)
+    }
     let extra_patches: Vec<vaelway.core.ConfigPatch> = []
     let dp_opt = rt.state.with_mutex(|mut st: RuntimeState| -> Option<vaelway.core.ConfigPatch> {
         st.docker_patch.clone()
@@ -393,6 +397,7 @@ pub fn serve_runtime(
     move cfg: vaelway.core.VaelwayConfig,
     env_overrides: Map<str, str>,
 ) -> u8 needs {
+    std.sys.Env,
     std.sys.Fs,
     std.sys.Net,
     std.sys.Poll,

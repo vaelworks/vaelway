@@ -124,3 +124,210 @@ test "list_admin_users_and_env_overrides" {
     assert cfg.state_dir == "/srv/vaelway"
     assert cfg.observability.log_level == "debug"
 }
+
+test "ucl_parses_vm_vaelway_test_shape_and_resolves_secret_envs" {
+    let ucl = """
+    version = 1
+    state_dir = "/var/lib/vaelway"
+
+    listeners "http" {
+      bind = "0.0.0.0:80"
+      protocol = "http"
+      redirect_https_port = 443
+    }
+
+    listeners "https" {
+      bind = "0.0.0.0:443"
+      protocol = "https"
+      tls = true
+      http2 = true
+    }
+
+    routes "health" {
+      priority = 1000
+      hosts = ["vway.hyprx.cloud", "health.vway.hyprx.cloud"]
+      paths = ["/", "/{*rest}"]
+      respond {
+        status = 200
+        content_type = "application/json"
+        body = "{\\\"status\\\":\\\"ok\\\",\\\"proxy\\\":\\\"vaelway\\\"}"
+      }
+    }
+
+    routes "redir" {
+      hosts = ["old.vway.hyprx.cloud"]
+      paths = ["/{*rest}"]
+      redirect {
+        status = 301
+        to = "https://vway.hyprx.cloud/"
+      }
+    }
+
+    routes "assets" {
+      hosts = ["static.vway.hyprx.cloud"]
+      paths = ["/assets/{*rest}"]
+      file_server {
+        root = "/var/www/assets"
+        fallback = "index.html"
+      }
+    }
+
+    tls {
+      fallback_self_signed = true
+      min_version = "tls12"
+      store {
+        type = "file"
+        dir = "/var/lib/vaelway/certs"
+      }
+      dev_ca {
+        enabled = true
+      }
+    }
+
+    acme {
+      enabled = true
+      directory_url = "https://acme-v02.api.letsencrypt.org/directory"
+      email = "ops@vway.hyprx.cloud"
+      agree_tos = true
+      challenge = "dns-01"
+      domains = ["vway.hyprx.cloud", "*.vway.hyprx.cloud"]
+      renew_before_days = 30
+      dns {
+        provider = "cloudflare"
+        api_token = "$${CF_API_TOKEN}"
+        propagation_delay = "20s"
+        ttl = 120
+      }
+    }
+
+    docker {
+      enabled = true
+      endpoint = "http://socket-proxy:2375"
+      label_prefix = "vaelway"
+      exposed_by_default = false
+      network = "vaelway-proxy"
+      poll_fallback_interval = "45s"
+    }
+
+    admin {
+      enabled = true
+      bind = "0.0.0.0:9090"
+      allow_insecure_no_auth = true
+      metrics_path = "/metrics"
+      audit_log_path = "/var/lib/vaelway/audit.jsonl"
+    }
+
+    observability {
+      log_level = "info"
+      prometheus_enabled = true
+      access_log {
+        enabled = true
+        path = "/var/lib/vaelway/logs/access.log"
+        format = "json"
+        rotation = "daily"
+      }
+      error_log {
+        enabled = true
+        path = "/var/lib/vaelway/logs/error.log"
+        format = "text"
+        rotation = "hourly"
+      }
+    }
+    """
+
+    let cfg = load_ucl_config(ucl) catch {
+        _ => {
+            assert false
+            return
+        }
+    }
+
+    // Offline validate passes before env expansion
+    let val_issues = cfg.validate()
+    assert val_issues.is_empty()
+
+    // Check routes.health.respond, redirect, and file_server
+    if cfg.routes.get_view("health") is .Some(hr) {
+        if hr.respond is .Some(resp) {
+            assert resp.status == 200u16
+            assert resp.content_type == "application/json"
+            assert resp.body == "{\"status\":\"ok\",\"proxy\":\"vaelway\"}"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    if cfg.routes.get_view("redir") is .Some(rr) {
+        if rr.redirect is .Some(rd) {
+            assert rd.status == 301u16
+            assert rd.location == "https://vway.hyprx.cloud/"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+    if cfg.routes.get_view("assets") is .Some(ar) {
+        if ar.file_server is .Some(fs) {
+            assert fs.root == "/var/www/assets"
+            assert (fs.fallback ?? "") == "index.html"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // Check tls.store & tls.dev_ca
+    assert cfg.tls.store.kind == .File
+    assert cfg.tls.store.dir == "/var/lib/vaelway/certs"
+    assert cfg.tls.dev_ca.enabled
+
+    // Check docker.network & poll_fallback_interval
+    assert (cfg.docker.network ?? "") == "vaelway-proxy"
+    assert cfg.docker.poll_fallback_interval.as_millis() == 45_000u64
+
+    // Check observability.access_log & error_log
+    assert cfg.observability.access_log.enabled
+    assert cfg.observability.access_log.path == "/var/lib/vaelway/logs/access.log"
+    assert cfg.observability.access_log.format == .Json
+    assert cfg.observability.access_log.rotation == .Daily
+    assert cfg.observability.error_log.enabled
+    assert cfg.observability.error_log.path == "/var/lib/vaelway/logs/error.log"
+    assert cfg.observability.error_log.format == .Text
+    assert cfg.observability.error_log.rotation == .Hourly
+
+    // Check acme.dns before secret resolution
+    if cfg.acme.dns is .Some(dns) {
+        assert dns.propagation_delay.as_millis() == 20_000u64
+        assert dns.ttl == 120u32
+        if dns.provider is .Cloudflare { api_token, .. } {
+            assert api_token.expose() == "$${CF_API_TOKEN}"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+
+    // Missing CF_API_TOKEN fails resolve_secret_envs when acme.enabled = true
+    let cfg_missing = cfg.clone()
+    let missing_issues = cfg_missing.resolve_secret_envs({ _ => .None })
+    assert missing_issues.len() == 1u64
+
+    // Providing CF_API_TOKEN resolves acme.dns.api_token cleanly
+    let ok_issues = cfg.resolve_secret_envs({ k =>
+        if k == "CF_API_TOKEN" { .Some("cf-live-secret-123") } else { .None }
+    })
+    assert ok_issues.is_empty()
+    if cfg.acme.dns is .Some(dns) {
+        if dns.provider is .Cloudflare { api_token, .. } {
+            assert api_token.expose() == "cf-live-secret-123"
+        } else {
+            assert false
+        }
+    } else {
+        assert false
+    }
+}

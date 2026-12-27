@@ -1,10 +1,11 @@
 namespace vaelway.runtime
 
 /// Parses Docker Engine `/containers/json` response bytes into `DiscoveredContainer` records,
-/// honoring `vaelway.network` multi-network selection via `select_container_network_ip`.
-pub fn parse_docker_containers_json(
+/// honoring `vaelway.network` multi-network selection and an optional `default_network` fallback.
+pub fn parse_docker_containers_json_with_network(
     body: [u8],
     label_prefix: str,
+    default_network: Option<str>,
 ) -> Vec<vaelway.docker.DiscoveredContainer> fails { vaelway.core.VaelwayError } {
     let out: Vec<vaelway.docker.DiscoveredContainer> = []
     let cur = std.json.Cursor.new(body)
@@ -64,7 +65,12 @@ pub fn parse_docker_containers_json(
             }
         }
 
-        if vaelway.docker.select_container_network_ip(label_prefix, labels, networks) is .Some(ip) {
+        if vaelway.docker.select_container_network_ip_with_default(
+            label_prefix,
+            labels,
+            networks,
+            default_network,
+        ) is .Some(ip) {
             out.push(vaelway.docker.DiscoveredContainer {
                 name: cname,
                 ip,
@@ -73,6 +79,15 @@ pub fn parse_docker_containers_json(
         }
     }
     out
+}
+
+/// Parses Docker Engine `/containers/json` response bytes into `DiscoveredContainer` records,
+/// honoring `vaelway.network` multi-network selection via `select_container_network_ip`.
+pub fn parse_docker_containers_json(
+    body: [u8],
+    label_prefix: str,
+) -> Vec<vaelway.docker.DiscoveredContainer> fails { vaelway.core.VaelwayError } {
+    parse_docker_containers_json_with_network(body, label_prefix, .None)?
 }
 
 priv fn trim_trailing_slash(s: str) -> str {
@@ -84,11 +99,13 @@ priv fn trim_trailing_slash(s: str) -> str {
     }
 }
 
-/// Fetches running containers from a Docker HTTP API endpoint (e.g. `http://socket-proxy:2375`).
-pub fn fetch_docker_containers(
+/// Fetches running containers from a Docker HTTP API endpoint (e.g. `http://socket-proxy:2375`),
+/// preferring `default_network` when containers do not set `<label_prefix>.network`.
+pub fn fetch_docker_containers_with_network(
     endpoint: str,
     label_prefix: str,
     _exposed_by_default: bool,
+    default_network: Option<str>,
 ) -> Vec<vaelway.docker.DiscoveredContainer> needs { http.Client } fails { vaelway.core.VaelwayError } {
     let base = trim_trailing_slash(endpoint)
     let url = "${base}/containers/json?filters=%7B%22status%22%3A%5B%22running%22%5D%7D"
@@ -98,7 +115,16 @@ pub fn fetch_docker_containers(
     if resp.status < 200u16 || resp.status >= 300u16 {
         fail vaelway.core.VaelwayError.Io("Docker endpoint returned HTTP ${resp.status}")
     }
-    parse_docker_containers_json(resp.body.view_of(), label_prefix)?
+    parse_docker_containers_json_with_network(resp.body.view_of(), label_prefix, default_network)?
+}
+
+/// Fetches running containers from a Docker HTTP API endpoint (e.g. `http://socket-proxy:2375`).
+pub fn fetch_docker_containers(
+    endpoint: str,
+    label_prefix: str,
+    exposed_by_default: bool,
+) -> Vec<vaelway.docker.DiscoveredContainer> needs { http.Client } fails { vaelway.core.VaelwayError } {
+    fetch_docker_containers_with_network(endpoint, label_prefix, exposed_by_default, .None)?
 }
 
 /// Fetches running containers from Docker, builds a priority-200 `ConfigPatch`, preserves
@@ -108,7 +134,12 @@ pub fn sync_docker_once(
     rt: SharedRuntime,
     cfg: vaelway.core.DockerProviderConfig,
 ) -> u64 needs { http.Client } fails { vaelway.core.VaelwayError } {
-    let containers = fetch_docker_containers(cfg.endpoint, cfg.label_prefix, cfg.exposed_by_default)?
+    let containers = fetch_docker_containers_with_network(
+        cfg.endpoint,
+        cfg.label_prefix,
+        cfg.exposed_by_default,
+        cfg.network,
+    )?
     let patch = vaelway.docker.reconcile_containers(cfg.label_prefix, cfg.exposed_by_default, containers)
 
     let res: Result<u64, vaelway.core.VaelwayError> = rt.state.with_mutex(

@@ -475,6 +475,7 @@ pub struct DockerProviderConfig {
     pub endpoint: str = "unix:///var/run/docker.sock"
     pub label_prefix: str = "vaelway"
     pub exposed_by_default: bool = false
+    pub network: Option<str> = .None
     pub poll_fallback_interval: ConfigDuration = ConfigDuration { millis: 30_000 }
 }
 

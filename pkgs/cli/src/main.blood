@@ -506,6 +506,12 @@ priv fn cmd_serve(args: Vec<str>) -> u8 needs {
     }
     let env_overrides = collect_vaelway_env_overrides()
     vaelway.config.apply_vaelway_env_overrides(mut cfg, { k => std.sys.Env.var(k) })
+    let secret_issues = cfg.resolve_secret_envs({ k => std.sys.Env.var(k) })
+    if !secret_issues.is_empty() {
+        let msg = vaelway.core.format_validation_issues(secret_issues.view_of())
+        std.sys.Stdio.eprintln("serve: secret resolution failed: ${msg}")
+        return 1
+    }
     if dry_run {
         let rt = vaelway.runtime.VaelwayRuntime.new()
         let gen = rt.apply_config("boot", move cfg, []) catch {

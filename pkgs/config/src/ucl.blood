@@ -399,6 +399,39 @@ priv fn decode_root(root: Map<str, UclValue>) -> vaelway.core.VaelwayConfig {
                     cfg.tls.min_version = .Tls13
                 }
             }
+            if to_obj.get_view("store") is .Some(sv) {
+                if sv is .Object(so) {
+                    if get_str(so, "type") is .Some(t) {
+                        let lower = vaelway.core.ascii_lower(t.trim())
+                        if lower == "memory" {
+                            cfg.tls.store.kind = .Memory
+                        } else if lower == "vaelguard" {
+                            cfg.tls.store.kind = .Vaelguard
+                        } else {
+                            cfg.tls.store.kind = .File
+                        }
+                    }
+                    if get_str(so, "dir") is .Some(d) {
+                        cfg.tls.store.dir = d
+                    }
+                    if get_bool(so, "age_encrypt") is .Some(b) {
+                        cfg.tls.store.age_encrypt = b
+                    }
+                    if get_str(so, "age_recipient") is .Some(r) {
+                        cfg.tls.store.age_recipient = .Some(r)
+                    }
+                    if get_str(so, "age_identity_file") is .Some(f) {
+                        cfg.tls.store.age_identity_file = .Some(f)
+                    }
+                }
+            }
+            if to_obj.get_view("dev_ca") is .Some(dv) {
+                if dv is .Object(dco) {
+                    if get_bool(dco, "enabled") is .Some(b) {
+                        cfg.tls.dev_ca.enabled = b
+                    }
+                }
+            }
         }
     }
 
@@ -419,6 +452,11 @@ priv fn decode_root(root: Map<str, UclValue>) -> vaelway.core.VaelwayConfig {
             cfg.acme.domains = get_str_vec(ao, "domains")
             if get_int(ao, "renew_before_days") is .Some(d) {
                 cfg.acme.renew_before_days = d.to_u32()
+            }
+            if ao.get_view("dns") is .Some(dv) {
+                if dv is .Object(do_obj) {
+                    cfg.acme.dns = decode_acme_dns(do_obj)
+                }
             }
         }
     }
@@ -457,6 +495,10 @@ priv fn decode_root(root: Map<str, UclValue>) -> vaelway.core.VaelwayConfig {
             if get_bool(do_obj, "exposed_by_default") is .Some(b) {
                 cfg.docker.exposed_by_default = b
             }
+            if get_str(do_obj, "network") is .Some(s) { cfg.docker.network = .Some(s) }
+            if get_duration(do_obj, "poll_fallback_interval") is .Some(d) {
+                cfg.docker.poll_fallback_interval = d
+            }
         }
     }
 
@@ -466,6 +508,16 @@ priv fn decode_root(root: Map<str, UclValue>) -> vaelway.core.VaelwayConfig {
             if get_str(oo, "log_level") is .Some(s) { cfg.observability.log_level = s }
             if get_bool(oo, "prometheus_enabled") is .Some(b) {
                 cfg.observability.prometheus_enabled = b
+            }
+            if oo.get_view("access_log") is .Some(av) {
+                if av is .Object(ao) {
+                    cfg.observability.access_log = decode_log_sink(ao)
+                }
+            }
+            if oo.get_view("error_log") is .Some(ev) {
+                if ev is .Object(eo) {
+                    cfg.observability.error_log = decode_log_sink(eo)
+                }
             }
         }
     }
@@ -602,6 +654,55 @@ priv fn decode_route(o: Map<str, UclValue>) -> vaelway.core.HttpRouteConfig {
         .Some(n) => n.to_i32()
         .None => 0
     }
+    let respond: Option<vaelway.core.StaticResponseConfig> = if o.get_view("respond") is .Some(rv) {
+        if rv is .Object(ro) {
+            let status: u16 = match get_int(ro, "status") {
+                .Some(n) => n.to_u16()
+                .None => 200u16
+            }
+            .Some(vaelway.core.StaticResponseConfig {
+                status,
+                body: get_str(ro, "body") ?? "",
+                content_type: get_str(ro, "content_type") ?? "text/plain; charset=utf-8",
+            })
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let redirect: Option<vaelway.core.StaticRedirectConfig> = if o.get_view("redirect") is .Some(rdv) {
+        if rdv is .Object(rdo) {
+            let status: u16 = match get_int(rdo, "status") {
+                .Some(n) => n.to_u16()
+                .None => 308u16
+            }
+            let loc = match get_str(rdo, "location") {
+                .Some(s) => s
+                .None => get_str(rdo, "to") ?? ""
+            }
+            .Some(vaelway.core.StaticRedirectConfig {
+                status,
+                location: loc,
+            })
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
+    let file_server: Option<vaelway.core.FileServerConfig> = if o.get_view("file_server") is .Some(fsv) {
+        if fsv is .Object(fso) {
+            .Some(vaelway.core.FileServerConfig {
+                root: get_str(fso, "root") ?? "",
+                fallback: get_str(fso, "fallback"),
+            })
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
     let ip_filter: Option<vaelway.core.IpFilterConfig> = if o.get_view("ip_filter") is .Some(fv) {
         if fv is .Object(fo) {
             .Some(vaelway.core.IpFilterConfig {
@@ -634,9 +735,109 @@ priv fn decode_route(o: Map<str, UclValue>) -> vaelway.core.HttpRouteConfig {
         paths: get_str_vec(o, "paths"),
         methods: get_str_vec(o, "methods"),
         service: get_str(o, "service") ?? "",
+        respond,
+        redirect,
+        file_server,
         rewrite,
         ip_filter,
         websocket: get_bool(o, "websocket") ?? false,
+    }
+}
+
+priv fn decode_acme_dns(o: Map<str, UclValue>) -> Option<vaelway.core.AcmeDnsConfig> {
+    let propagation_delay = get_duration(o, "propagation_delay")
+        ?? vaelway.core.ConfigDuration { millis: 5_000 }
+    let ttl: u32 = match get_int(o, "ttl") {
+        .Some(n) => if n >= 0 { n.to_u32() } else { 60u32 }
+        .None => 60u32
+    }
+    let pname = vaelway.core.ascii_lower((get_str(o, "provider") ?? "").trim())
+    let provider: Option<vaelway.core.DnsProviderConfig> = match pname {
+        "cloudflare" => .Some(.Cloudflare {
+            api_token: vaelway.core.SecretString.new(get_str(o, "api_token") ?? ""),
+            zone_id: get_str(o, "zone_id"),
+            api_base_url: get_str(o, "api_base_url"),
+        })
+        "porkbun" => .Some(.Porkbun {
+            api_key: vaelway.core.SecretString.new(get_str(o, "api_key") ?? ""),
+            secret_api_key: vaelway.core.SecretString.new(get_str(o, "secret_api_key") ?? ""),
+            zone: get_str(o, "zone"),
+            api_base_url: get_str(o, "api_base_url"),
+        })
+        "route53" => .Some(.Route53 {
+            access_key_id: vaelway.core.SecretString.new(get_str(o, "access_key_id") ?? ""),
+            secret_access_key: vaelway.core.SecretString.new(get_str(o, "secret_access_key") ?? ""),
+            session_token: get_opt_secret(o, "session_token"),
+            hosted_zone_id: get_str(o, "hosted_zone_id"),
+            r#region: get_str(o, "region") ?? "us-east-1",
+            api_base_url: get_str(o, "api_base_url"),
+        })
+        "httpreq" => .Some(.Httpreq {
+            endpoint: get_str(o, "endpoint") ?? "",
+            present_url: get_str(o, "present_url"),
+            cleanup_url: get_str(o, "cleanup_url"),
+            auth_header: get_str(o, "auth_header"),
+            auth_token: get_opt_secret(o, "auth_token"),
+            username: get_str(o, "username"),
+            password: get_opt_secret(o, "password"),
+            allow_insecure_http: get_bool(o, "allow_insecure_http") ?? false,
+            allow_private_ips: get_bool(o, "allow_private_ips") ?? true,
+        })
+        "exec" => .Some(.Exec {
+            program: get_str(o, "program") ?? "",
+            args: get_str_vec(o, "args"),
+        })
+        _ => .None
+    }
+    if move provider is .Some(p) {
+        .Some(vaelway.core.AcmeDnsConfig {
+            propagation_delay,
+            ttl,
+            provider: move p,
+        })
+    } else {
+        .None
+    }
+}
+
+priv fn decode_log_sink(o: Map<str, UclValue>) -> vaelway.core.LogSinkConfig {
+    let format: vaelway.core.LogFormat = match vaelway.core.ascii_lower((get_str(o, "format") ?? "json").trim()) {
+        "text" => .Text
+        _ => .Json
+    }
+    let rotation: vaelway.core.LogRotation = match vaelway.core.ascii_lower((get_str(o, "rotation") ?? "daily").trim()) {
+        "never" => .Never
+        "hourly" => .Hourly
+        _ => .Daily
+    }
+    vaelway.core.LogSinkConfig {
+        enabled: get_bool(o, "enabled") ?? false,
+        path: get_str(o, "path") ?? "",
+        format,
+        rotation,
+    }
+}
+
+priv fn get_duration(o: Map<str, UclValue>, key: str) -> Option<vaelway.core.ConfigDuration> {
+    if o.get_view(key) is .Some(v) {
+        if v is .Str(s) {
+            let parsed: Option<vaelway.core.ConfigDuration> =
+                try vaelway.core.ConfigDuration.parse(s)
+            return parsed
+        } else if v is .Int(n) {
+            if n >= 0 {
+                return .Some(vaelway.core.ConfigDuration.from_millis(n.to_u64()))
+            }
+        }
+    }
+    .None
+}
+
+priv fn get_opt_secret(o: Map<str, UclValue>, key: str) -> Option<vaelway.core.SecretString> {
+    if get_str(o, key) is .Some(s) {
+        .Some(vaelway.core.SecretString.new(s))
+    } else {
+        .None
     }
 }
 
