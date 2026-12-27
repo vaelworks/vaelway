@@ -49,3 +49,8 @@ Reproducible apples-to-apples comparison between the archived Rust implementatio
 - **Why Rust is 14.3x faster here:** The cert is ECDSA P-256 (`prime256v1`). Rust's `ring` uses hand-written x86-64 ADX/BMI2 assembly for X25519 + P-256 (~0.4 ms/handshake), whereas Blood's `pkg/tls` executes pure-Blood constant-time field arithmetic compiled with `BLOOD_CPU=generic` (~5.7 ms/handshake).
 - **Practical impact:** Negligible for normal web/API/HTTP2 traffic (browsers and HTTP/2 clients reuse connections and pay the ~6 ms handshake once per session; steady-state TLS traffic runs at **11,901 RPS** with **0.59 ms** p50). Relevant only under extreme cold-connection churn (>175 new TLS sessions/sec per core) or TLS-handshake floods without session resumption.
 - **Future levers:** (1) TLS 1.3 session ticket resumption in `pkg/tls` (avoids ECDSA signing on reconnects), (2) upstream `blood-lang/pkg/tls` P-256/X25519 optimization or optional `BLOOD_CPU=x86-64-v3` builds, (3) scaling container `cpus` linearly increases handshake capacity (`~176/s` per vCPU).
+
+## 4. Follow-Up TODOs
+
+- [ ] **TODO (TLS Handshake Assembly / Fast ECC):** Evaluate adding hardware-accelerated x86-64 (ADX/BMI2/AVX2) and ARM64 assembly (or FFI/intrinsics) for P-256, X25519, and AES-GCM in upstream `blood-lang/pkg/tls` to close the 14.3x cold TLS 1.3 handshake gap (`~5.7 ms` pure-Blood vs `~0.4 ms` `ring` assembly).
+
