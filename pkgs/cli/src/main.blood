@@ -65,6 +65,9 @@ pub fn run_cli(args: Vec<str>) -> u8 needs {
     if cmd == "config" {
         return cmd_config(args)
     }
+    if cmd == "healthcheck" {
+        return cmd_healthcheck(args)
+    }
     if cmd == "serve" {
         return cmd_serve(args)
     }
@@ -445,6 +448,54 @@ priv fn cmd_config(args: Vec<str>) -> u8 needs {
     2
 }
 
+priv fn cmd_healthcheck(args: Vec<str>) -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+    std.sys.Stdio,
+} {
+    let url = match find_flag_value(args, "--url") {
+        .Some(u) => u
+        .None => {
+            let explicit = find_flag_value(args, "--config")
+            let derived = "http://127.0.0.1:9090/healthz"
+            if vaelway.config.resolve_config_path(explicit) is .Some(path) {
+                let raw_opt: Option<str> = try std.sys.Fs.read_text(path)
+                if raw_opt is .Some(raw) {
+                    if (try vaelway.config.load_ucl_config(raw)) is .Ok(cfg) {
+                        let bind = cfg.admin.bind.trim()
+                        if !bind.is_empty() {
+                            let host_bind = if bind.starts_with("0.0.0.0:") {
+                                "127.0.0.1:${bind[8u64..bind.len()]}"
+                            } else {
+                                bind
+                            }
+                            derived = "http://${host_bind}/healthz"
+                        }
+                    }
+                }
+            }
+            derived
+        }
+    }
+    let (status, _body) = vaelway.runtime.probe_healthcheck_url(url) catch {
+        err => {
+            std.sys.Stdio.eprintln("healthcheck: ${err.message()}")
+            return 1
+        }
+    }
+    if status == 200u16 {
+        return 0
+    }
+    std.sys.Stdio.eprintln("healthcheck failed: HTTP ${status} from ${url}")
+    1
+}
+
 priv fn collect_vaelway_env_overrides() -> Map<str, str> needs { std.sys.Env } {
     let out: Map<str, str> = Map.new()
     let keys: [str; 10] = [
@@ -559,7 +610,8 @@ priv fn usage_text() -> str {
       vaelway serve    [--config <path>] [--dry-run]
       vaelway validate [--config <path>] [--json]
       vaelway explain  [--config <path>] --host <host> --path <path> [--method <method>]
-      vaelway doctor   [--config <path>] [--json]
+      vaelway doctor      [--config <path>] [--json]
+      vaelway healthcheck [--url <url>] [--config <path>]
       vaelway config dump   [--config <path>]
       vaelway config reload [--config <path>] [--admin-url <url>]
       vaelway auth set-user <username> --hash <hash> [--role <role>] [--config <path>]

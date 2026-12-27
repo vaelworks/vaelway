@@ -127,9 +127,84 @@ pub fn fetch_docker_containers(
     fetch_docker_containers_with_network(endpoint, label_prefix, exposed_by_default, .None)?
 }
 
+priv fn sort_strings(mut xs: Vec<str>) {
+    let n = xs.len()
+    let i: u64 = 1u64
+    while i < n {
+        let j = i
+        while j > 0u64 && xs[j] < xs[j - 1u64] {
+            let tmp = xs[j].clone()
+            xs[j] = xs[j - 1u64].clone()
+            xs[j - 1u64] = move tmp
+            j -= 1u64
+        }
+        i += 1u64
+    }
+}
+
+priv fn docker_hex_encode(bytes: [u8]) -> str {
+    let hex_chars: [u8; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ]
+    let out = std.bytes.Bytes.with_capacity(bytes.len * 2u64)
+    for i in 0u64..bytes.len {
+        let b = bytes[i]
+        out.push_byte(hex_chars[((b >> 4u8) & 0x0fu8).to_u64()])
+        out.push_byte(hex_chars[(b & 0x0fu8).to_u64()])
+    }
+    if (try out.to_str()) is .Ok(s) { s } else { "" }
+}
+
+/// Computes a canonical SHA-256 digest over discovered containers (sorted by name, IP, and
+/// sorted labels) plus authoritative deployment generations, so unchanged Docker polls are
+/// skipped without incrementing config generation or audit churn.
+priv fn compute_docker_sync_digest(
+    containers: Vec<vaelway.docker.DiscoveredContainer>,
+    deploy_gens: Map<str, u64>,
+) -> str {
+    let c_lines: Vec<str> = []
+    for i in 0u64..containers.len() {
+        let c = containers[i]
+        let lkeys: Vec<str> = []
+        let lv = c.labels.keys_view()
+        for j in 0u64..lv.len() {
+            lkeys.push(lv[j].clone())
+        }
+        sort_strings(mut lkeys)
+        let lparts: Vec<str> = []
+        for j in 0u64..lkeys.len() {
+            let k = lkeys[j]
+            let v = c.labels.lookup(k) ?? ""
+            lparts.push("${k}=${v}")
+        }
+        let ljoined = std.text.join(lparts, "\u{1f}")
+        c_lines.push("${c.name}\u{1e}${c.ip}\u{1e}${ljoined}")
+    }
+    sort_strings(mut c_lines)
+
+    let dkeys: Vec<str> = []
+    let dv = deploy_gens.keys_view()
+    for i in 0u64..dv.len() {
+        dkeys.push(dv[i].clone())
+    }
+    sort_strings(mut dkeys)
+    let dparts: Vec<str> = []
+    for i in 0u64..dkeys.len() {
+        let k = dkeys[i]
+        let g = deploy_gens.lookup(k) ?? 0u64
+        dparts.push("${k}=${g}")
+    }
+
+    let payload = "c:${std.text.join(c_lines, "\n")}\nd:${std.text.join(dparts, "\u{1f}")}"
+    let digest = std.crypto.sha256(std.bytes.of_str(payload).view_of())
+    docker_hex_encode(digest)
+}
+
 /// Fetches running containers from Docker, builds a priority-200 `ConfigPatch`, preserves
 /// last endpoints of any active managed slot removed by discovery, stores the patch on
 /// `SharedRuntime`, and atomically reconciles config (preserving authoritative weights).
+/// Skips `apply_config` when the canonical container + deployment digest is unchanged.
 pub fn sync_docker_once(
     rt: SharedRuntime,
     cfg: vaelway.core.DockerProviderConfig,
@@ -140,10 +215,19 @@ pub fn sync_docker_once(
         cfg.exposed_by_default,
         cfg.network,
     )?
-    let patch = vaelway.docker.reconcile_containers(cfg.label_prefix, cfg.exposed_by_default, containers)
 
     let res: Result<u64, vaelway.core.VaelwayError> = rt.state.with_mutex(
         |mut st: RuntimeState| -> Result<u64, vaelway.core.VaelwayError> {
+            let digest = compute_docker_sync_digest(containers, st.runtime.deploy.generations)
+            if st.docker_patch is .Some(_) {
+                if st.last_docker_digest is .Some(prev_digest) {
+                    if prev_digest == digest {
+                        return .Ok(st.runtime.engine.current_generation())
+                    }
+                }
+            }
+
+            let patch = vaelway.docker.reconcile_containers(cfg.label_prefix, cfg.exposed_by_default, containers)
             let base = match st.base_config {
                 .Some(b) => b.clone()
                 .None => if st.runtime.engine.active is .Some(ag) {
@@ -223,7 +307,11 @@ pub fn sync_docker_once(
             }
 
             st.docker_patch = .Some(patch.clone())
-            try st.runtime.apply_config("docker-sync", move base, [move patch])
+            let applied = try st.runtime.apply_config("docker-sync", move base, [move patch])
+            if applied is .Ok(_) {
+                st.last_docker_digest = .Some(compute_docker_sync_digest(containers, st.runtime.deploy.generations))
+            }
+            applied
         },
     )
     match res {

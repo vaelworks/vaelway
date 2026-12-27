@@ -343,3 +343,148 @@ test "live_admin_probes_auth_reload_put_deploy_audit_and_ui" {
         let _ = try std.r#test.TempDir.close(move tmp)
     }
 }
+
+priv fn read_one_h1_response(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<(str, str)> needs { std.sys.Net } {
+    let hdr_end: u64 = loop {
+        let view = rx.view_of()
+        let found: Option<u64> = .None
+        if view.len >= 4u64 {
+            let lim = view.len - 3u64
+            let i: u64 = 0u64
+            while i < lim {
+                if view[i] == 13u8 && view[i + 1u64] == 10u8 && view[i + 2u64] == 13u8 && view[i + 3u64] == 10u8 {
+                    found = .Some(i)
+                    break
+                }
+                i += 1u64
+            }
+        }
+        if found is .Some(p) {
+            break p
+        }
+        let n_res = try std.sys.Net.recv_upto(fd, mut rx, 4096u64)
+        match n_res {
+            .Ok(0u64) | .Err(_) => return .None
+            .Ok(_) => ()
+        }
+    }
+    let .Ok(hdr_text) = (try std.text.from_utf8(rx.view_range(0u64, hdr_end).to_vec())) else {
+        return .None
+    }
+    let cl: u64 = 0u64
+    let status_line = ""
+    let first = true
+    for line in hdr_text.split("\r\n") {
+        if first {
+            first = false
+            status_line = line.clone()
+            continue
+        }
+        if (try line.find(":")) is .Ok(col) {
+            let k = vaelway.core.ascii_lower(line[0u64..col].trim())
+            if k == "content-length" {
+                let v = line[(col + 1u64)..line.len()].trim()
+                let parsed: Option<u64> = try std.num.parse_u64(v)
+                if parsed is .Some(n) { cl = n }
+            }
+        }
+    }
+    let body_start = hdr_end + 4u64
+    let total = body_start + cl
+    while rx.len() < total {
+        let n_res = try std.sys.Net.recv_upto(fd, mut rx, 4096u64)
+        match n_res {
+            .Ok(0u64) | .Err(_) => return .None
+            .Ok(_) => ()
+        }
+    }
+    let .Ok(body_text) = (try std.text.from_utf8(rx.view_range(body_start, total).to_vec())) else {
+        return .None
+    }
+    let leftover = if rx.len() > total {
+        rx.view_range(total, rx.len()).to_vec()
+    } else {
+        []
+    }
+    rx.clear()
+    if !leftover.is_empty() {
+        rx.push_bytes(leftover.view_of())
+    }
+    .Some((status_line, body_text))
+}
+
+test "live_admin_http1_keepalive_five_requests_single_tcp_conn" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+    } {
+        let rt = SharedRuntime.new(VaelwayRuntime.new())
+        let cfg = vaelway.core.VaelwayConfig.default()
+        cfg.admin.enabled = true
+        cfg.admin.allow_insecure_no_auth = true
+        let _ = try rt.apply_config("boot", move cfg, [])
+        rt.set_ready(true)
+
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+        let handle_slot = std.sync.Shared.new_mutex<Option<http.ServerHandle>>(Option<http.ServerHandle>.None)
+        let rt_state = rt.state.share()
+        let rt_tls = rt.tls_server.share()
+        let rt_ready = rt.ready.share()
+        let rt_shut = rt.shutting_down.share()
+        let rt_rr = rt.rr_counter.share()
+
+        scope {
+            let t_admin = fork {
+                run_admin_listener_bg(
+                    port_ch,
+                    handle_slot,
+                    rt_state,
+                    rt_tls,
+                    rt_ready,
+                    rt_shut,
+                    rt_rr,
+                    .None,
+                )
+            }
+            let port = if (try port_ch.recv()) is .Ok(p) { p } else { 0u16 }
+            assert port > 0u16
+
+            let conn_res = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option<std.os.Timespec>.None)
+            assert conn_res is .Ok(_)
+            if move conn_res is .Ok(fd) {
+                let rx = std.bytes.Bytes.with_capacity(4096u64)
+                let req_wire = std.bytes.of_str("GET /healthz HTTP/1.1\r\nHost: 127.0.0.1:${port}\r\nConnection: keep-alive\r\n\r\n")
+
+                for _ in 0..5 {
+                    let sres = try std.sys.Net.send(fd, req_wire.view_of())
+                    assert sres is .Ok(())
+                    let resp = read_one_h1_response(fd, mut rx)
+                    assert resp is .Some(_)
+                    if resp is .Some((status_line, body_text)) {
+                        assert status_line.starts_with("HTTP/1.1 200")
+                        assert body_text == "{\"status\":\"ok\"}"
+                    }
+                }
+                std.sys.Net.close_quiet(move fd)
+            }
+
+            shutdown_server_slot(handle_slot)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_admin)
+        }
+
+        SharedRuntime {
+            state: move rt_state,
+            tls_server: move rt_tls,
+            ready: move rt_ready,
+            shutting_down: move rt_shut,
+            rr_counter: move rt_rr,
+        }.release()
+        rt.release()
+        std.sync.Channel.release<u16>(move port_ch)
+        std.sync.Shared.release_mutex_with<Option<http.ServerHandle>>(move handle_slot, |move opt: Option<http.ServerHandle>| {
+            if move opt is .Some(h) { h.release() }
+        })
+    }
+}

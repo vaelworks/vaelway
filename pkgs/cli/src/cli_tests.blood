@@ -31,3 +31,61 @@ test "generate_random_salt_hex_produces_distinct_32_char_hex_salts" {
         assert s1 != s2
     }
 }
+
+priv fn serve_one_healthz(port_ch: std.sync.Channel<u16>) needs { std.sys.Net } {
+    let listen_res = try std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0u16),
+        std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 },
+    )
+    let .Ok(lfd) = move listen_res else {
+        let _ = port_ch.send(0u16)
+        return
+    }
+    defer std.sys.Net.close_quiet(move lfd)
+    let port = if (try std.sys.Net.local_port(lfd)) is .Ok(p) { p } else { 0u16 }
+    let _ = port_ch.send(port)
+    if port == 0u16 {
+        return
+    }
+    if (try std.sys.Net.accept(lfd)) is .Ok(conn) {
+        let rx = std.bytes.Bytes.with_capacity(1024u64)
+        let _ = try std.sys.Net.recv_upto(conn, mut rx, 1024u64)
+        let resp = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 15\r\nConnection: close\r\n\r\n{\"status\":\"ok\"}")
+        let _ = try std.sys.Net.send(conn, resp.view_of())
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+test "cli_healthcheck_returns_0_on_200_and_1_on_unreachable" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        // 1. Live loopback 200 OK endpoint returns exit code 0
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+        scope {
+            let srv = fork {
+                serve_one_healthz(port_ch)
+            }
+            let port = if (try port_ch.recv()) is .Ok(p) { p } else { 0u16 }
+            assert port > 0u16
+
+            let code_ok = run_cli(["healthcheck", "--url", "http://127.0.0.1:${port}/healthz"])
+            assert code_ok == 0u8
+            let _ = srv.join()
+        }
+        std.sync.Channel.release<u16>(move port_ch)
+
+        // 2. Unreachable port (closed after bind/release) returns exit code 1
+        let dead_res = try std.sys.Net.listen(
+            std.sys.SocketAddr.localhost(0u16),
+            std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1 },
+        )
+        let dead_port: u16 = if move dead_res is .Ok(dfd) {
+            let p = if (try std.sys.Net.local_port(dfd)) is .Ok(lp) { lp } else { 1u16 }
+            std.sys.Net.close_quiet(move dfd)
+            p
+        } else {
+            1u16
+        }
+        let code_fail = run_cli(["healthcheck", "--url", "http://127.0.0.1:${dead_port}/healthz"])
+        assert code_fail == 1u8
+    }
+}

@@ -393,10 +393,12 @@ pub fn plan_l7_request(
 }
 
 /// Executes a `LiveDispatchPlan` outside any runtime mutex, performing static file reads
-/// or upstream HTTP forwarding via `http.Client`.
-pub fn execute_l7_plan(
+/// or upstream HTTP forwarding (using `forward_http1_upstream` with optional keep-alive pool
+/// for `http://` upstreams and `http.Client` fallback for `https://` upstreams).
+pub fn execute_l7_plan_with_pool(
     move plan: LiveDispatchPlan,
-) -> LiveDispatchOutcome needs { std.sys.Fs, http.Client } {
+    pool: Option<std.sync.Shared<std.sync.Mutex<UpstreamPoolState>>>,
+) -> LiveDispatchOutcome needs { std.sys.Fs, std.sys.Net, std.sys.Dns, http.Client } {
     match move plan {
         .Immediate(resp) => LiveDispatchOutcome { response: resp }
         .StaticFile { fs_path, content_type, route_name, response_headers, cors_headers, request_id } => {
@@ -438,6 +440,51 @@ pub fn execute_l7_plan(
             connect_timeout_ms,
             request_timeout_ms,
         } => {
+            if upstream_url.starts_with("http://") {
+                match forward_http1_upstream(
+                    upstream_url,
+                    method,
+                    headers,
+                    body,
+                    connect_timeout_ms,
+                    pool,
+                ) {
+                    .Some(up_resp) => {
+                        let out_headers: Map<str, str> = Map.new()
+                        let hkeys = up_resp.headers.keys_view()
+                        for i in 0..hkeys.len() {
+                            let k = hkeys[i]
+                            let ename = vaelway.core.ascii_lower(k)
+                            if is_hop_by_hop_header(ename) || ename == "content-length" {
+                                continue
+                            }
+                            if up_resp.headers.get_view(k) is .Some(val_str) {
+                                out_headers.insert(move ename, val_str.to_owned())
+                            }
+                        }
+                        merge_headers_into(mut out_headers, cors_headers)
+                        apply_header_mutations(mut out_headers, response_headers)
+                        if !request_id.is_empty() {
+                            out_headers.insert("x-request-id", request_id)
+                        }
+                        return LiveDispatchOutcome {
+                            response: LiveHttpResponse {
+                                status: up_resp.status,
+                                headers: out_headers,
+                                body: up_resp.body,
+                                route_name,
+                                service_name,
+                            },
+                            health_update: .Some((upstream_addr, true)),
+                        }
+                    }
+                    .None => return LiveDispatchOutcome {
+                        response: make_error_response(502u16, "Bad Gateway", request_id, route_name, service_name),
+                        health_update: .Some((upstream_addr, false)),
+                    }
+                }
+            }
+
             let client_req = http.ClientRequest.new(parse_http_method(method), upstream_url)
             client_req.timeout = http.ClientTimeout {
                 connect_ms: connect_timeout_ms,
@@ -498,6 +545,18 @@ pub fn execute_l7_plan(
     }
 }
 
+/// Executes a `LiveDispatchPlan` outside any runtime mutex without a persistent upstream pool.
+pub fn execute_l7_plan(
+    move plan: LiveDispatchPlan,
+) -> LiveDispatchOutcome needs { std.sys.Fs, std.sys.Net, std.sys.Dns, http.Client } {
+    let no_pool: Option<std.sync.Shared<std.sync.Mutex<UpstreamPoolState>>> = Option.None
+    let out = execute_l7_plan_with_pool(move plan, no_pool)
+    if move no_pool is .Some(p) {
+        UpstreamPool.release_shared(move p)
+    }
+    out
+}
+
 /// Convenience all-in-one L7 dispatcher combining `plan_l7_request`, `execute_l7_plan`,
 /// and passive health updates on `engine`.
 pub fn dispatch_l7_request(
@@ -508,7 +567,7 @@ pub fn dispatch_l7_request(
     request_id: str,
     mut rate_limiters: Map<str, GcraLimiter>,
     now_ms: u64,
-) -> LiveHttpResponse needs { std.sys.Fs, http.Client } {
+) -> LiveHttpResponse needs { std.sys.Fs, std.sys.Net, std.sys.Dns, http.Client } {
     let plan = plan_l7_request(engine, listener, req, rr_index, request_id, mut rate_limiters, now_ms)
     let outcome = execute_l7_plan(move plan)
     if outcome.health_update is .Some((addr, ok)) {

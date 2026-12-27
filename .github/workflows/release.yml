@@ -67,7 +67,7 @@ jobs:
           blood test pkgs
           blood lint pkgs
 
-  # Build all 6 release archives (+ prebuilt vaelway-e2e) on ubuntu-24.04.
+  # Build all 8 release archives (+ prebuilt vaelway-e2e) on ubuntu-24.04.
   build:
     name: build (${{ matrix.slug }})
     needs: gate
@@ -79,6 +79,12 @@ jobs:
             linker: zig
             ext: ""
           - slug: linux-arm64
+            linker: zig
+            ext: ""
+          - slug: linux-amd64-musl
+            linker: zig
+            ext: ""
+          - slug: linux-arm64-musl
             linker: zig
             ext: ""
           - slug: macos-arm64
@@ -223,6 +229,10 @@ jobs:
             runner: ubuntu-24.04
           - slug: linux-arm64
             runner: ubuntu-24.04-arm
+          - slug: linux-amd64-musl
+            runner: ubuntu-24.04
+          - slug: linux-arm64-musl
+            runner: ubuntu-24.04-arm
           - slug: macos-arm64
             runner: macos-26
           - slug: macos-amd64
@@ -264,6 +274,12 @@ jobs:
             codesign --force --sign - "$bin"
             codesign --force --sign - "$e2e"
           fi
+          case "$SLUG" in
+            *-musl)
+              file "$bin" | grep -qi "statically linked"
+              docker run --rm -v "$RUNNER_TEMP/dist/$bundle:/bin-test:ro" alpine:3.21 /bin-test/vaelway version
+              ;;
+          esac
           mkdir -p "$RUNNER_TEMP/e2e-work"
           VAELWAY_E2E_WORK_DIR="$RUNNER_TEMP/e2e-work" "$e2e"
           "$bin" version
@@ -308,7 +324,7 @@ jobs:
           set -euo pipefail
           cd dist
           rm -f e2e-*.tar.gz vaelway-e2e.exe
-          test "$(find . -maxdepth 1 -name '*.sha256' | wc -l)" -eq 6
+          test "$(find . -maxdepth 1 -name '*.sha256' | wc -l)" -eq 8
           cat ./*.sha256 | sort -k2 > SHA256SUMS
           sha256sum --check SHA256SUMS
           args=(--verify-tag --title "$RELEASE_TAG" --generate-notes)

@@ -622,7 +622,7 @@ priv fn decode_service(o: Map<str, UclValue>) -> vaelway.core.ServiceConfig {
     vaelway.core.ServiceConfig {
         protocol: proto,
         lb,
-        preserve_host: get_bool(o, "preserve_host") ?? false,
+        preserve_host: get_bool(o, "preserve_host") ?? true,
         upstream_host: get_str(o, "upstream_host"),
         slots,
     }

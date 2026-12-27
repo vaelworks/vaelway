@@ -12,9 +12,7 @@ priv layer MockDockerExchange(payload: std.sync.Shared<std.sync.Mutex<str>>): ht
         _body: http.CompletedBody,
     ) -> http.Outcome {
         let wire = req.wire()
-        let taken = std.mem.replace(mut req, http.Request.from_wire(wire, std.bytes.Bytes.new()))
-        let rx = taken.into_rx()
-        let live_req = live_request_from_wire(wire, rx.view_of(), "127.0.0.1", false)
+        let live_req = live_request_from_wire(wire, req.rx.view_of(), "127.0.0.1", false)
         if live_req.target.starts_with("/containers/json") {
             let body = payload.with_mutex(|mut p: str| -> str { p.clone() })
             let resp = http.Response.bytes(200u16, std.bytes.of_str(body))
@@ -220,6 +218,67 @@ test "live_docker_sync_multi_network_authoritative_weights_and_slot_retention" {
         drop_handle_slot(move handle_slot)
         std.sync.Shared.release_mutex(move payload)
         rt.release()
+        }
+    }
+}
+
+test "docker_sync_identical_containers_does_not_increment_generation" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let initial_json = "[{\"Id\":\"aaa111222333\",\"Names\":[\"/whoami\"],\"Labels\":{\"vaelway.enable\":\"true\",\"vaelway.host\":\"whoami.test\",\"vaelway.port\":\"8080\"},\"NetworkSettings\":{\"Networks\":{\"edge\":{\"IPAddress\":\"172.20.0.10\"}}}}]"
+        let payload = std.sync.Shared.new(std.sync.Mutex.new(initial_json))
+        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new(1u64)
+        let handle_slot: std.sync.Shared<std.sync.Mutex<Option<http.ServerHandle>>> =
+            std.sync.Shared.new(std.sync.Mutex.new(Option<http.ServerHandle>.None))
+
+        scope {
+            let task = fork {
+                run_mock_docker_bg(port_ch, handle_slot.share(), payload.share())
+            }
+            let port = match (try port_ch.recv()) {
+                .Ok(p) => p
+                .Err(_) => 0u16
+            }
+            assert port > 0u16
+
+            let rt = SharedRuntime.new(VaelwayRuntime.new())
+            let _ = try rt.apply_config("boot", vaelway.core.VaelwayConfig.default(), [])
+
+            let dcfg = vaelway.core.DockerProviderConfig {
+                enabled: true,
+                endpoint: "http://127.0.0.1:${port}",
+                label_prefix: "vaelway",
+                exposed_by_default: false,
+            }
+
+            // First sync applies Docker patch and bumps generation
+            let g1 = if (try sync_docker_once(rt, dcfg)) is .Ok(g) { g } else { 0u64 }
+            assert g1 == 2u64
+
+            // Second identical sync must be a no-op (generation does NOT increment)
+            let g2 = if (try sync_docker_once(rt, dcfg)) is .Ok(g) { g } else { 0u64 }
+            assert g2 == g1
+
+            // Third sync after container IP change MUST increment generation
+            let updated_json = "[{\"Id\":\"aaa111222333\",\"Names\":[\"/whoami\"],\"Labels\":{\"vaelway.enable\":\"true\",\"vaelway.host\":\"whoami.test\",\"vaelway.port\":\"8080\"},\"NetworkSettings\":{\"Networks\":{\"edge\":{\"IPAddress\":\"172.20.0.11\"}}}}]"
+            payload.with_mutex(|mut p: str| {
+                p = updated_json.clone()
+            })
+            let g3 = if (try sync_docker_once(rt, dcfg)) is .Ok(g) { g } else { 0u64 }
+            assert g3 == g2 + 1u64
+
+            release_docker_server_handle(handle_slot)
+            let _ = task.join()
+            port_ch.release()
+            drop_handle_slot(move handle_slot)
+            std.sync.Shared.release_mutex(move payload)
+            rt.release()
         }
     }
 }

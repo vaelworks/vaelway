@@ -745,6 +745,7 @@ pub fn serve_runtime(
     release_shared_parts(move rt_state, move rt_tls, move rt_ready, move rt_shut, move rt_rr)
     let _ = try watcher.close()
     stop.release()
+    rt.close_io_resources()
     rt.release()
     0u8
 }
@@ -788,6 +789,39 @@ pub fn trigger_admin_config_reload(
         }
         let resp = http.Client.execute(req) catch {
             err => fail vaelway.core.VaelwayError.Io("reload request to '${url}' failed: ${err.describe()}")
+        }
+        let body_str = if (try std.text.from_utf8(resp.body)) is .Ok(s) { s } else { "" }
+        (resp.status, body_str)
+    }
+}
+
+/// Performs a lightweight HTTP GET healthcheck probe against `url` (3s timeout, allowing
+/// localhost/private IPs, without following redirects) and returns `(http_status, response_body)`.
+pub fn probe_healthcheck_url(
+    url: str,
+) -> (u16, str) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+} fails { vaelway.core.VaelwayError } {
+    let target = url.trim()
+    let client_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide {
+        http.DnsLookup,
+        http.ClientFetch(client_cfg),
+    } {
+        let req = http.ClientRequest.get(target)
+        req.timeout = http.ClientTimeout {
+            connect_ms: 2_000u64,
+            headers_ms: 3_000u64,
+            idle_ms: 3_000u64,
+            total_ms: 3_000u64,
+        }
+        let resp = http.Client.execute(req) catch {
+            err => fail vaelway.core.VaelwayError.Io("healthcheck request to '${target}' failed: ${err.describe()}")
         }
         let body_str = if (try std.text.from_utf8(resp.body)) is .Ok(s) { s } else { "" }
         (resp.status, body_str)

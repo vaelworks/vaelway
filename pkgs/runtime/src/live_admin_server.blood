@@ -640,9 +640,7 @@ pub layer VaelwayAdminExchange(
         _body: http.CompletedBody,
     ) -> http.Outcome {
         let wire = req.wire()
-        let taken = std.mem.replace(mut req, http.Request.from_wire(wire, std.bytes.Bytes.new()))
-        let rx = taken.into_rx()
-        let live_req = live_request_from_wire(wire, rx.view_of(), "127.0.0.1", false)
+        let live_req = live_request_from_wire(wire, req.rx.view_of(), "127.0.0.1", false)
         let resp = dispatch_admin_http(
             rt,
             config_path,

@@ -1,6 +1,8 @@
-# Multi-stage non-root image for Vaelway (Blood).
+# Multi-stage non-root Debian (trixie-slim) image for Vaelway (Blood).
 # Build from the repo root:
-#   docker build -f examples/Dockerfile -t vaelway:0.0.0-alpha.1 .
+#   docker build -f examples/Dockerfile -t vaelway:0.0.0-alpha.1-debian .
+#
+# For the smaller Alpine (musl) image, use examples/Dockerfile.alpine instead.
 #
 # Privileged ports are bound by file capability cap_net_bind_service on the
 # binary. Do not set no-new-privileges if you rely on that file capability.
@@ -41,7 +43,7 @@ WORKDIR /var/lib/vaelway
 EXPOSE 80 443 5432 3306 6379 9090
 
 HEALTHCHECK --interval=30s --timeout=3s --start-period=10s --retries=3 \
-    CMD curl -fsS http://127.0.0.1:9090/healthz || exit 1
+    CMD ["vaelway", "healthcheck"]
 
 ENTRYPOINT ["vaelway"]
 CMD ["serve", "--config", "/etc/vaelway/vaelway.ucl"]

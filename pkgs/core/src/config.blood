@@ -201,7 +201,7 @@ pub struct UpstreamTlsConfig {
 pub struct ServiceConfig {
     pub protocol: UpstreamProtocol = .Http1
     pub lb: LbAlgorithm = .RoundRobin
-    pub preserve_host: bool = false
+    pub preserve_host: bool = true
     pub upstream_host: Option<str> = .None
     pub connect_timeout: ConfigDuration = ConfigDuration { millis: 5_000 }
     pub request_timeout: ConfigDuration = ConfigDuration { millis: 30_000 }

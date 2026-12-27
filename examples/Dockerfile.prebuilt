@@ -1,6 +1,7 @@
-# Release-only runtime image. The workflow verifies and extracts the static
-# ARMv7 musl release artifact to prebuilt/vaelway; no Rust compilation in QEMU.
-# For standalone source builds, use examples/Dockerfile instead.
+# Release-only Debian (trixie-slim) runtime image for a prebuilt Vaelway binary.
+# The workflow verifies and extracts the release artifact to prebuilt/vaelway.
+# For standalone source builds, use examples/Dockerfile (Debian) or
+# examples/Dockerfile.alpine (Alpine/musl) instead.
 FROM debian:trixie-slim AS runtime
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl libcap2-bin \

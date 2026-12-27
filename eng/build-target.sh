@@ -1,13 +1,15 @@
 #!/usr/bin/env bash
 # Unified, hardened Linux cross-compiler for Blood v0.0.19 binaries.
 #
-# Supports all 6 release targets from a single Linux (x86_64) build host:
-#   linux-amd64   -> x86_64-unknown-linux-gnu   (parallel clang -c + zig cc -target x86_64-linux-gnu.2.28 -pie -s)
-#   linux-arm64   -> aarch64-unknown-linux-gnu  (parallel clang -c + zig cc -target aarch64-linux-gnu.2.28 -pie -s)
-#   macos-arm64   -> aarch64-apple-darwin       (llvm-link + clang -c + zig cc -target aarch64-macos)
-#   macos-amd64   -> x86_64-apple-darwin        (llvm-link + clang -c + zig cc -target x86_64-macos)
-#   windows-amd64 -> x86_64-pc-windows-msvc     (parallel clang -c + lld-link + xwin)
-#   windows-arm64 -> aarch64-pc-windows-msvc    (parallel clang -c + lld-link + xwin)
+# Supports all 8 release targets from a single Linux (x86_64) build host:
+#   linux-amd64      -> x86_64-unknown-linux-gnu   (parallel clang -c + zig cc -target x86_64-linux-gnu.2.28 -pie -s)
+#   linux-arm64      -> aarch64-unknown-linux-gnu  (parallel clang -c + zig cc -target aarch64-linux-gnu.2.28 -pie -s)
+#   linux-amd64-musl -> x86_64-unknown-linux-musl  (parallel clang -c + zig cc -target x86_64-linux-musl -static -s)
+#   linux-arm64-musl -> aarch64-unknown-linux-musl (parallel clang -c + zig cc -target aarch64-linux-musl -static -s)
+#   macos-arm64      -> aarch64-apple-darwin       (llvm-link + clang -c + zig cc -target aarch64-macos)
+#   macos-amd64      -> x86_64-apple-darwin        (llvm-link + clang -c + zig cc -target x86_64-macos)
+#   windows-amd64    -> x86_64-pc-windows-msvc     (parallel clang -c + lld-link + xwin)
+#   windows-arm64    -> aarch64-pc-windows-msvc    (parallel clang -c + lld-link + xwin)
 #
 # Usage:
 #   ./eng/build-target.sh <slug> <entry> <output-path>
@@ -18,7 +20,7 @@
 set -euo pipefail
 
 if [ "$#" -ne 3 ]; then
-  echo "usage: $0 <linux-amd64|linux-arm64|macos-arm64|macos-amd64|windows-amd64|windows-arm64> <entry> <output-path>" >&2
+  echo "usage: $0 <linux-amd64|linux-arm64|linux-amd64-musl|linux-arm64-musl|macos-arm64|macos-amd64|windows-amd64|windows-arm64> <entry> <output-path>" >&2
   exit 2
 fi
 
@@ -28,7 +30,7 @@ OUT="$3"
 GLIBC_FLOOR="${GLIBC_FLOOR:-2.28}"
 MACOS_MIN_VERSION="${MACOS_MIN_VERSION:-14.0}"
 
-# Portable ISA baseline across all 6 targets (avoids host-specific AVX2 / v8.2a / apple-m1).
+# Portable ISA baseline across all 8 targets (avoids host-specific AVX2 / v8.2a / apple-m1).
 export BLOOD_CPU=generic
 
 case "$SLUG" in
@@ -43,6 +45,18 @@ case "$SLUG" in
     OS_KIND="linux"
     ZIG_TARGET="aarch64-linux-gnu.${GLIBC_FLOOR}"
     EXPECT_FILE="ELF 64-bit LSB pie executable, ARM aarch64"
+    ;;
+  linux-amd64-musl)
+    TRIPLE="x86_64-unknown-linux-musl"
+    OS_KIND="linux-musl"
+    ZIG_TARGET="x86_64-linux-musl"
+    EXPECT_FILE="ELF 64-bit LSB executable, x86-64"
+    ;;
+  linux-arm64-musl)
+    TRIPLE="aarch64-unknown-linux-musl"
+    OS_KIND="linux-musl"
+    ZIG_TARGET="aarch64-linux-musl"
+    EXPECT_FILE="ELF 64-bit LSB executable, ARM aarch64"
     ;;
   macos-arm64)
     TRIPLE="aarch64-apple-darwin"
@@ -163,6 +177,15 @@ elif [ "$OS_KIND" = "linux" ]; then
       exit 1
     fi
   fi
+elif [ "$OS_KIND" = "linux-musl" ]; then
+  # Compile shards in parallel with clang -c (preserving MANIFEST.txt flags) and link statically with musl.
+  export TMPDIR_WORK
+  printf '%s\0' "$TMPDIR_WORK/ir"/*.ll | xargs -0 -I{} -P "$JOBS" \
+    bash -c 'src="$1"; shift; base="$(basename "$src" .ll)"; clang -c "$@" "$src" -o "$TMPDIR_WORK/obj/$base.o"' _ {} "${MANIFEST_CFLAGS[@]}"
+  zig cc -target "$ZIG_TARGET" -static -s -Wl,--gc-sections "$TMPDIR_WORK/obj"/*.o -o "$OUT"
+  file "$OUT" | tee "$TMPDIR_WORK/file.txt"
+  grep -qi "$EXPECT_FILE" "$TMPDIR_WORK/file.txt"
+  grep -qi "statically linked" "$TMPDIR_WORK/file.txt"
 elif [ "$OS_KIND" = "windows" ]; then
   # Compile shards in parallel with clang -c (preserving MANIFEST.txt flags including -fms-runtime-lib=dll).
   export TMPDIR_WORK

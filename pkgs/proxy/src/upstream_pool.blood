@@ -1,0 +1,793 @@
+namespace vaelway.proxy
+
+/// Default maximum idle keep-alive sockets retained per upstream `host:port`.
+pub const DEFAULT_POOL_MAX_PER_KEY: u64 = 32u64
+
+/// Default global cap on idle keep-alive sockets retained across all upstreams.
+pub const DEFAULT_POOL_MAX_TOTAL: u64 = 128u64
+
+/// Maximum HTTP/1.1 upstream response header block size (64 KiB).
+priv const MAX_UPSTREAM_HEADER_BYTES: u64 = 65_536u64
+
+/// Maximum HTTP/1.1 upstream response body size (64 MiB safety bound).
+priv const MAX_UPSTREAM_BODY_BYTES: u64 = 67_108_864u64
+
+/// Mutex-guarded idle socket table for HTTP/1.1 upstream keep-alive reuse.
+/// Stores raw OS descriptor numbers (`std.os.into_raw`/`std.os.from_raw`) keyed by
+/// normalized `host:port` so pop/push are O(1) LIFO under a brief mutex.
+pub struct UpstreamPoolState {
+    priv buckets: Map<str, Vec<i32>>
+    priv total: u64
+    priv max_per_key: u64
+    priv max_total: u64
+}
+
+/// Thread-safe HTTP/1.1 upstream keep-alive connection pool.
+/// Mutexes are held only during pop/push, never across network I/O.
+pub linear struct UpstreamPool {
+    pub inner: std.sync.Shared<std.sync.Mutex<UpstreamPoolState>>
+}
+
+/// Creates a new `UpstreamPool` with per-key and global idle caps.
+pub fn UpstreamPool.new(
+    max_per_key: u64 = DEFAULT_POOL_MAX_PER_KEY,
+    max_total: u64 = DEFAULT_POOL_MAX_TOTAL,
+) -> UpstreamPool {
+    let st = UpstreamPoolState {
+        buckets: Map.new(),
+        total: 0u64,
+        max_per_key,
+        max_total,
+    }
+    UpstreamPool {
+        inner: std.sync.Shared.new_mutex<UpstreamPoolState>(move st),
+    }
+}
+
+/// Clones the reference-counted handle for sharing across listener/worker tasks.
+pub fn UpstreamPool.share(p: UpstreamPool) -> UpstreamPool {
+    UpstreamPool {
+        inner: std.sync.Shared.share<std.sync.Mutex<UpstreamPoolState>>(p.inner),
+    }
+}
+
+/// Reconstructs an `UpstreamPool` from its shared mutex handle.
+pub fn UpstreamPool.from_shared(
+    inner: std.sync.Shared<std.sync.Mutex<UpstreamPoolState>>,
+) -> UpstreamPool {
+    UpstreamPool {
+        inner: std.sync.Shared.share<std.sync.Mutex<UpstreamPoolState>>(inner),
+    }
+}
+
+/// Consumes `p` and returns its underlying shared mutex handle.
+pub fn UpstreamPool.into_shared(
+    move p: UpstreamPool,
+) -> std.sync.Shared<std.sync.Mutex<UpstreamPoolState>> {
+    let UpstreamPool { inner } = move p
+    inner
+}
+
+/// Releases a raw shared pool mutex handle. Call `UpstreamPool.drain` prior to final
+/// shutdown to close any remaining idle descriptors cleanly.
+pub fn UpstreamPool.release_shared(
+    move inner: std.sync.Shared<std.sync.Mutex<UpstreamPoolState>>,
+) {
+    std.sync.Shared.release_mutex<UpstreamPoolState>(move inner)
+}
+
+/// Releases this pool handle.
+pub fn UpstreamPool.release(move p: UpstreamPool) {
+    let UpstreamPool { inner } = move p
+    UpstreamPool.release_shared(move inner)
+}
+
+/// Closes all idle sockets currently retained in the pool without holding the mutex across syscalls.
+pub fn UpstreamPool.drain(p: UpstreamPool) needs { std.sys.Net } {
+    let fds: Vec<i32> = p.inner.with_mutex(|mut st: UpstreamPoolState| -> Vec<i32> {
+        let out: Vec<i32> = []
+        let keys = st.buckets.keys_view()
+        let key_list: Vec<str> = []
+        for i in 0u64..keys.len() {
+            key_list.push(keys[i].clone())
+        }
+        for i in 0u64..key_list.len() {
+            if st.buckets.remove(key_list[i]) is .Some(v) {
+                for j in 0u64..v.len() {
+                    out.push(v[j])
+                }
+            }
+        }
+        st.total = 0u64
+        out
+    })
+    for i in 0u64..fds.len() {
+        std.sys.Net.close_quiet(std.os.from_raw(fds[i]))
+    }
+}
+
+/// Returns the total number of idle sockets currently retained in the pool.
+pub fn UpstreamPool.idle_count(p: UpstreamPool) -> u64 {
+    p.inner.with_mutex(|mut st: UpstreamPoolState| -> u64 {
+        st.total
+    })
+}
+
+/// Pops the most-recently-used idle socket for `key` (LIFO) without holding the lock across I/O.
+pub fn UpstreamPool.pop(p: UpstreamPool, key: str) -> Option<std.os.Fd> {
+    let raw_opt: Option<i32> = p.inner.with_mutex(|mut st: UpstreamPoolState| -> Option<i32> {
+        let .Some(bucket) = st.buckets.remove(key) else {
+            return .None
+        }
+        if bucket.is_empty() {
+            return .None
+        }
+        let popped = bucket[bucket.len() - 1u64]
+        let _ = try bucket.pop()
+        if st.total > 0u64 {
+            st.total -= 1u64
+        }
+        if !bucket.is_empty() {
+            st.buckets.insert(key.clone(), move bucket)
+        }
+        .Some(popped)
+    })
+    match raw_opt {
+        .Some(raw) => Option<std.os.Fd>.Some(std.os.from_raw(raw))
+        .None => Option<std.os.Fd>.None
+    }
+}
+
+/// Returns an idle keep-alive socket for `key` to the pool, closing it (outside the mutex)
+/// if the per-key or global cap is already reached.
+pub fn UpstreamPool.push(p: UpstreamPool, key: str, move fd: std.os.Fd) needs { std.sys.Net } {
+    let raw = std.os.into_raw(move fd)
+    let accepted: bool = p.inner.with_mutex(|mut st: UpstreamPoolState| -> bool {
+        if st.max_per_key == 0u64 || st.max_total == 0u64 || st.total >= st.max_total {
+            return false
+        }
+        let bucket = st.buckets.remove(key) ?? []
+        if bucket.len() >= st.max_per_key {
+            st.buckets.insert(key.clone(), move bucket)
+            return false
+        }
+        bucket.push(raw)
+        st.buckets.insert(key.clone(), move bucket)
+        st.total += 1u64
+        true
+    })
+    if !accepted {
+        std.sys.Net.close_quiet(std.os.from_raw(raw))
+    }
+}
+
+/// Parsed HTTP/1.1 response from an upstream backend.
+pub struct UpstreamHttpResponse {
+    pub status: u16
+    pub headers: Map<str, str>
+    pub body: Vec<u8>
+}
+
+/// Splits an `http://authority/path?query` URL into `(authority, request_target)`.
+priv fn parse_http_url_parts(url: str) -> Option<(str, str)> {
+    if !url.starts_with("http://") {
+        return .None
+    }
+    let rest = url[7u64..url.len()]
+    if rest.is_empty() {
+        return .None
+    }
+    let slash_pos = try rest.find("/")
+    let q_pos = try rest.find("?")
+    match (slash_pos, q_pos) {
+        (.Ok(si), .Ok(qi)) => if si < qi {
+            .Some((rest[0u64..si].clone(), rest[si..rest.len()].clone()))
+        } else {
+            .Some((rest[0u64..qi].clone(), "/${rest[qi..rest.len()]}"))
+        }
+        (.Ok(si), .Err(_)) => .Some((rest[0u64..si].clone(), rest[si..rest.len()].clone()))
+        (.Err(_), .Ok(qi)) => .Some((rest[0u64..qi].clone(), "/${rest[qi..rest.len()]}"))
+        (.Err(_), .Err(_)) => .Some((rest.clone(), "/"))
+    }
+}
+
+/// Splits `authority` (`host:port`, `[::1]:port`, or `host`) into `(host, port, normalized_addr)`.
+priv fn split_authority_host_port(authority: str) -> Option<(str, u16, str)> {
+    let trimmed = authority.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    if trimmed.starts_with("[") {
+        let .Ok(rb) = (try trimmed.find("]")) else { return .None }
+        let host = trimmed[1u64..rb].clone()
+        if rb + 1u64 < trimmed.len() && trimmed.byte(rb + 1u64) == ':' {
+            let port_str = trimmed[(rb + 2u64)..trimmed.len()]
+            let p_opt: Option<u64> = try std.num.parse_u64(port_str)
+            let .Some(p) = p_opt else { return .None }
+            if p == 0u64 || p > 65535u64 { return .None }
+            return .Some((host, p.to_u16(), trimmed.clone()))
+        }
+        return .Some((host, 80u16, "${trimmed}:80"))
+    }
+    if (try trimmed.find(":")) is .Ok(col) {
+        let host = trimmed[0u64..col].clone()
+        let port_str = trimmed[(col + 1u64)..trimmed.len()]
+        let p_opt: Option<u64> = try std.num.parse_u64(port_str)
+        let .Some(p) = p_opt else { return .None }
+        if p == 0u64 || p > 65535u64 { return .None }
+        return .Some((host, p.to_u16(), trimmed.clone()))
+    }
+    .Some((trimmed.clone(), 80u16, "${trimmed}:80"))
+}
+
+/// Resolves `normalized_addr` (`host:port`) to a `SocketAddr`, taking a zero-DNS fast path
+/// for IPv4/IPv6 literals and falling back to `std.sys.Dns.resolve` for hostnames.
+priv fn resolve_upstream_socket_addr(
+    normalized_addr: str,
+    host: str,
+    port: u16,
+) -> Option<std.sys.SocketAddr> needs { std.sys.Dns } {
+    if (try std.sys.SocketAddr.parse(normalized_addr)) is .Ok(sa) {
+        return .Some(sa)
+    }
+    let .Ok(ips) = (try std.sys.Dns.resolve(host)) else {
+        return .None
+    }
+    for i in 0u64..ips.len() {
+        let ip = ips[i]
+        let candidate = if ip.contains(":") { "[${ip}]:${port}" } else { "${ip}:${port}" }
+        if (try std.sys.SocketAddr.parse(candidate)) is .Ok(sa) {
+            return .Some(sa)
+        }
+    }
+    .None
+}
+
+/// Dials a fresh TCP connection to `sock_addr` with `connect_timeout_ms`.
+priv fn dial_upstream_tcp(
+    sock_addr: std.sys.SocketAddr,
+    connect_timeout_ms: u64,
+) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let ms = if connect_timeout_ms == 0u64 { 5_000u64 } else { connect_timeout_ms }
+    let ts = std.os.Timespec {
+        sec: (ms / 1_000u64).to_i64(),
+        nsec: ((ms % 1_000u64) * 1_000_000u64).to_i64(),
+    }
+    match (try std.sys.Net.connect(sock_addr, Option<std.os.Timespec>.Some(ts))) {
+        .Ok(fd) => Option<std.os.Fd>.Some(move fd)
+        .Err(_) => Option<std.os.Fd>.None
+    }
+}
+
+/// Rejects CR/LF/NUL characters in wire header names or values to prevent header smuggling.
+priv fn wire_safe_str(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\r' || b == '\n' || b == 0u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Serializes an HTTP/1.1 upstream request with exact `Host`, `Connection`, headers, and body.
+priv fn build_h1_upstream_request(
+    method_upper: str,
+    target: str,
+    out_host: str,
+    headers: Map<str, str>,
+    body: Vec<u8>,
+    keep_alive: bool,
+) -> Option<std.bytes.Bytes> {
+    if !wire_safe_str(method_upper) || !wire_safe_str(target) || !wire_safe_str(out_host) {
+        return .None
+    }
+    let out = std.bytes.Bytes.with_capacity(256u64 + body.len())
+    out.push_str(method_upper)
+    out.push_str(" ")
+    out.push_str(target)
+    out.push_str(" HTTP/1.1\r\nHost: ")
+    out.push_str(out_host)
+    out.push_str("\r\nConnection: ")
+    out.push_str(if keep_alive { "keep-alive\r\n" } else { "close\r\n" })
+
+    let keys = headers.keys_view()
+    for i in 0u64..keys.len() {
+        let k = keys[i]
+        let lk = vaelway.core.ascii_lower(k)
+        if lk == "host"
+            || lk == "connection"
+            || lk == "content-length"
+            || lk == "transfer-encoding"
+            || is_hop_by_hop_header(lk)
+        {
+            continue
+        }
+        if headers.get_view(k) is .Some(v) {
+            if wire_safe_str(k) && wire_safe_str(v) {
+                out.push_str(k)
+                out.push_str(": ")
+                out.push_str(v)
+                out.push_str("\r\n")
+            }
+        }
+    }
+
+    if !body.is_empty() || method_upper == "POST" || method_upper == "PUT" || method_upper == "PATCH" {
+        out.push_str("Content-Length: ${body.len()}\r\n")
+    }
+    out.push_str("\r\n")
+    if !body.is_empty() {
+        out.push_bytes(body.view_of())
+    }
+    .Some(move out)
+}
+
+/// Finds the first occurrence of `\r\n\r\n` starting at or after `from` in `buf`.
+priv fn find_crlf_crlf(buf: [u8], from: u64) -> Option<u64> {
+    if buf.len < from + 4u64 {
+        return .None
+    }
+    let limit = buf.len - 3u64
+    let i = from
+    while i < limit {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 && buf[i + 2u64] == 13u8 && buf[i + 3u64] == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds the first occurrence of `\r\n` starting at or after `from` in `buf`.
+priv fn find_crlf(buf: [u8], from: u64) -> Option<u64> {
+    if buf.len < from + 2u64 {
+        return .None
+    }
+    let limit = buf.len - 1u64
+    let i = from
+    while i < limit {
+        if buf[i] == 13u8 && buf[i + 1u64] == 10u8 {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Parses an HTTP/1.x status line into `(minor_version, status_code)`.
+priv fn parse_status_line(line: str) -> Option<(u8, u16)> {
+    // Expected: "HTTP/1.1 200 OK" or "HTTP/1.0 200"
+    if line.len() < 12u64 || !line.starts_with("HTTP/1.") {
+        return .None
+    }
+    let minor_b = line.byte(7u64)
+    let minor: u8 = if minor_b == '0' {
+        0u8
+    } else if minor_b == '1' {
+        1u8
+    } else {
+        return .None
+    }
+    if line.byte(8u64) != ' ' {
+        return .None
+    }
+    let code_str = line[9u64..12u64]
+    let code_opt: Option<u64> = try std.num.parse_u64(code_str)
+    let .Some(code_u64) = code_opt else {
+        return .None
+    }
+    if code_u64 < 100u64 || code_u64 > 599u64 {
+        return .None
+    }
+    .Some((minor, code_u64.to_u16()))
+}
+
+/// Parses a hex chunk-size line (ignoring optional `;chunk-ext` parameters).
+priv fn parse_hex_chunk_size(line: str) -> Option<u64> {
+    let raw = if (try line.find(";")) is .Ok(semi) {
+        line[0u64..semi].trim()
+    } else {
+        line.trim()
+    }
+    if raw.is_empty() || raw.len() > 16u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b = raw.byte(i)
+        let digit: u64 = if b >= '0' && b <= '9' {
+            (b - '0').to_u64()
+        } else if b >= 'a' && b <= 'f' {
+            (b - 'a' + 10u8).to_u64()
+        } else if b >= 'A' && b <= 'F' {
+            (b - 'A' + 10u8).to_u64()
+        } else {
+            return .None
+        }
+        acc = (acc << 4u64) | digit
+        i += 1u64
+    }
+    .Some(acc)
+}
+
+priv fn header_has_token(val: str, needle_lower: str) -> bool {
+    for part in val.split(",") {
+        if vaelway.core.ascii_lower(part.trim()) == needle_lower {
+            return true
+        }
+    }
+    false
+}
+
+/// Outcome of reading one HTTP/1.1 response from `fd`.
+priv enum H1ReadResult {
+    Ok {
+        response: UpstreamHttpResponse
+        reusable: bool
+    }
+    /// Peer closed or failed before sending any response bytes (safe to retry if pooled).
+    EmptyOrStale
+    /// Framing, protocol, or mid-stream I/O error (do not reuse socket).
+    Failed
+}
+
+/// Reads and parses one HTTP/1.1 response from `fd`.
+priv fn read_h1_upstream_response(
+    fd: std.os.Fd,
+    is_head_method: bool,
+) -> H1ReadResult needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.with_capacity(4096u64)
+    let cursor: u64 = 0u64
+
+    // Loop to skip any 1xx interim responses (except 101 Switching Protocols)
+    loop {
+        // 1. Read until `\r\n\r\n`
+        let hdr_end_opt: Option<u64> = loop {
+            if find_crlf_crlf(buf.view_of(), cursor) is .Some(pos) {
+                break .Some(pos)
+            }
+            if buf.len() - cursor > MAX_UPSTREAM_HEADER_BYTES {
+                return .Failed
+            }
+            let n_res = try std.sys.Net.recv_upto(fd, mut buf, 16_384u64)
+            match n_res {
+                .Ok(0u64) => {
+                    if buf.len() == 0u64 {
+                        return .EmptyOrStale
+                    }
+                    return .Failed
+                }
+                .Ok(_) => ()
+                .Err(_) => {
+                    if buf.len() == 0u64 {
+                        return .EmptyOrStale
+                    }
+                    return .Failed
+                }
+            }
+        }
+        let .Some(hdr_end) = hdr_end_opt else { return .Failed }
+        let body_start = hdr_end + 4u64
+
+        // 2. Decode header block
+        let hdr_slice = buf.view_range(cursor, hdr_end)
+        let .Ok(hdr_text) = (try std.text.from_utf8(hdr_slice.to_vec())) else {
+            return .Failed
+        }
+        let first_line = ""
+        let got_first = false
+        let headers: Map<str, str> = Map.new()
+        let is_chunked = false
+        let content_length: Option<u64> = .None
+        let saw_conn_close = false
+        let saw_conn_keepalive = false
+
+        for line in hdr_text.split("\r\n") {
+            if !got_first {
+                first_line = line.clone()
+                got_first = true
+                continue
+            }
+            if line.is_empty() {
+                continue
+            }
+            if (try line.find(":")) is .Ok(col) {
+                let k = vaelway.core.ascii_lower(line[0u64..col].trim())
+                let v = line[(col + 1u64)..line.len()].trim()
+                if k.is_empty() {
+                    continue
+                }
+                if k == "transfer-encoding" {
+                    if vaelway.core.ascii_lower(v).contains("chunked") {
+                        is_chunked = true
+                    }
+                } else if k == "content-length" {
+                    let cl_opt: Option<u64> = try std.num.parse_u64(v)
+                    if cl_opt is .Some(cl) {
+                        content_length = .Some(cl)
+                    } else {
+                        return .Failed
+                    }
+                } else if k == "connection" {
+                    if header_has_token(v, "close") {
+                        saw_conn_close = true
+                    }
+                    if header_has_token(v, "keep-alive") {
+                        saw_conn_keepalive = true
+                    }
+                }
+                headers.insert(move k, move v)
+            }
+        }
+
+        let .Some((minor, status)) = parse_status_line(first_line) else {
+            return .Failed
+        }
+
+        // Skip interim 1xx responses (100, 102, 103, ...)
+        if status >= 100u16 && status < 200u16 && status != 101u16 {
+            cursor = body_start
+            continue
+        }
+
+        let conn_close = if minor == 0u8 {
+            !saw_conn_keepalive
+        } else {
+            saw_conn_close
+        }
+
+        // 3. Read response body according to RFC 9112 framing rules
+        let no_body = is_head_method
+            || (status >= 100u16 && status < 200u16)
+            || status == 204u16
+            || status == 304u16
+
+        if no_body {
+            let clean = buf.len() == body_start
+            return .Ok {
+                response: UpstreamHttpResponse { status, headers, body: [] },
+                reusable: !conn_close && clean,
+            }
+        }
+
+        if is_chunked {
+            let decoded = std.bytes.Bytes.new()
+            let pos = body_start
+            loop {
+                // Ensure chunk-size line ending in `\r\n` is buffered
+                let line_end: u64 = loop {
+                    if find_crlf(buf.view_of(), pos) is .Some(le) {
+                        break le
+                    }
+                    if buf.len() - pos > MAX_UPSTREAM_HEADER_BYTES {
+                        return .Failed
+                    }
+                    let n_res = try std.sys.Net.recv_upto(fd, mut buf, 16_384u64)
+                    match n_res {
+                        .Ok(0u64) | .Err(_) => return .Failed
+                        .Ok(_) => ()
+                    }
+                }
+                let .Ok(size_line) = (try std.text.from_utf8(buf.view_range(pos, line_end).to_vec())) else {
+                    return .Failed
+                }
+                let .Some(chunk_len) = parse_hex_chunk_size(size_line) else {
+                    return .Failed
+                }
+                pos = line_end + 2u64
+
+                if chunk_len == 0u64 {
+                    // Consume trailers (either immediate `\r\n` or trailer headers ending in `\r\n\r\n`)
+                    loop {
+                        if pos + 2u64 <= buf.len() {
+                            if buf.view_of()[pos] == 13u8 && buf.view_of()[pos + 1u64] == 10u8 {
+                                pos += 2u64
+                                break
+                            }
+                            if find_crlf_crlf(buf.view_of(), pos) is .Some(tr_end) {
+                                pos = tr_end + 4u64
+                                break
+                            }
+                        }
+                        if buf.len() - pos > MAX_UPSTREAM_HEADER_BYTES {
+                            return .Failed
+                        }
+                        let n_res = try std.sys.Net.recv_upto(fd, mut buf, 16_384u64)
+                        match n_res {
+                            .Ok(0u64) | .Err(_) => return .Failed
+                            .Ok(_) => ()
+                        }
+                    }
+                    let clean = buf.len() == pos
+                    return .Ok {
+                        response: UpstreamHttpResponse {
+                            status,
+                            headers,
+                            body: decoded.view_of().to_vec(),
+                        },
+                        reusable: !conn_close && clean,
+                    }
+                }
+
+                if decoded.len() + chunk_len > MAX_UPSTREAM_BODY_BYTES {
+                    return .Failed
+                }
+                let need_end = pos + chunk_len + 2u64
+                while buf.len() < need_end {
+                    let rem = need_end - buf.len()
+                    let cap = if rem < 16_384u64 { 16_384u64 } else { rem }
+                    let n_res = try std.sys.Net.recv_upto(fd, mut buf, cap)
+                    match n_res {
+                        .Ok(0u64) | .Err(_) => return .Failed
+                        .Ok(_) => ()
+                    }
+                }
+                let view = buf.view_of()
+                if view[pos + chunk_len] != 13u8 || view[pos + chunk_len + 1u64] != 10u8 {
+                    return .Failed
+                }
+                decoded.push_bytes(buf.view_range(pos, pos + chunk_len))
+                pos = need_end
+            }
+        }
+
+        if content_length is .Some(cl) {
+            if cl > MAX_UPSTREAM_BODY_BYTES {
+                return .Failed
+            }
+            let total_needed = body_start + cl
+            while buf.len() < total_needed {
+                let rem = total_needed - buf.len()
+                let cap = if rem < 16_384u64 { 16_384u64 } else { rem }
+                let n_res = try std.sys.Net.recv_upto(fd, mut buf, cap)
+                match n_res {
+                    .Ok(0u64) | .Err(_) => return .Failed
+                    .Ok(_) => ()
+                }
+            }
+            let body_vec = if cl == 0u64 {
+                []
+            } else {
+                buf.view_range(body_start, total_needed).to_vec()
+            }
+            let clean = buf.len() == total_needed
+            return .Ok {
+                response: UpstreamHttpResponse { status, headers, body: body_vec },
+                reusable: !conn_close && clean,
+            }
+        }
+
+        // EOF-delimited body (not keep-alive reusable)
+        loop {
+            if buf.len() - body_start > MAX_UPSTREAM_BODY_BYTES {
+                return .Failed
+            }
+            let n_res = try std.sys.Net.recv_upto(fd, mut buf, 16_384u64)
+            match n_res {
+                .Ok(0u64) => break
+                .Ok(_) => ()
+                .Err(_) => return .Failed
+            }
+        }
+        let body_vec = if buf.len() > body_start {
+            buf.view_range(body_start, buf.len()).to_vec()
+        } else {
+            []
+        }
+        return .Ok {
+            response: UpstreamHttpResponse { status, headers, body: body_vec },
+            reusable: false,
+        }
+    }
+}
+
+/// Forwards an `http://` request over a pooled (or one-shot) HTTP/1.1 TCP connection,
+/// preserving the exact `Host:` header from `headers` and retrying once if a pooled idle
+/// connection was closed by the upstream before sending any response bytes.
+pub fn forward_http1_upstream(
+    upstream_url: str,
+    method: str,
+    headers: Map<str, str>,
+    body: Vec<u8>,
+    connect_timeout_ms: u64,
+    pool: Option<std.sync.Shared<std.sync.Mutex<UpstreamPoolState>>>,
+) -> Option<UpstreamHttpResponse> needs { std.sys.Net, std.sys.Dns } {
+    let .Some((authority, target)) = parse_http_url_parts(upstream_url) else {
+        return .None
+    }
+    let .Some((host, port, norm_addr)) = split_authority_host_port(authority) else {
+        return .None
+    }
+    let .Some(sock_addr) = resolve_upstream_socket_addr(norm_addr, host, port) else {
+        return .None
+    }
+    let method_upper = vaelway.core.ascii_upper(method.trim())
+    let is_head = method_upper == "HEAD"
+    let out_host = match headers.lookup("host") {
+        .Some(h) if !h.trim().is_empty() => h
+        _ => authority.clone()
+    }
+    let use_pool = pool is .Some(_)
+    let .Some(req_bytes) = build_h1_upstream_request(
+        method_upper,
+        target,
+        out_host,
+        headers,
+        body,
+        use_pool,
+    ) else {
+        return .None
+    }
+
+    // Up to 2 attempts: first attempt may reuse a pooled idle fd; if that pooled fd is stale,
+    // close it and retry once on a fresh TCP connection.
+    let attempt: u8 = 0u8
+    while attempt < 2u8 {
+        let from_pool = false
+        let fd_opt: Option<std.os.Fd> = if attempt == 0u8 {
+            if pool is .Some(ref_inner) {
+                let p = UpstreamPool.from_shared(ref_inner)
+                let popped = p.pop(norm_addr)
+                p.release()
+                if move popped is .Some(pfd) {
+                    from_pool = true
+                    Option<std.os.Fd>.Some(move pfd)
+                } else {
+                    dial_upstream_tcp(sock_addr, connect_timeout_ms)
+                }
+            } else {
+                dial_upstream_tcp(sock_addr, connect_timeout_ms)
+            }
+        } else {
+            dial_upstream_tcp(sock_addr, connect_timeout_ms)
+        }
+
+        let .Some(fd) = move fd_opt else {
+            return .None
+        }
+
+        let send_res = try std.sys.Net.send(fd, req_bytes.view_of())
+        if send_res is .Err(_) {
+            std.sys.Net.close_quiet(move fd)
+            if from_pool {
+                attempt += 1u8
+                continue
+            }
+            return .None
+        }
+
+        match read_h1_upstream_response(fd, is_head) {
+            .Ok { response, reusable } => {
+                if reusable {
+                    if pool is .Some(ref_inner) {
+                        let p = UpstreamPool.from_shared(ref_inner)
+                        p.push(norm_addr, move fd)
+                        p.release()
+                    } else {
+                        std.sys.Net.close_quiet(move fd)
+                    }
+                } else {
+                    std.sys.Net.close_quiet(move fd)
+                }
+                return .Some(response)
+            }
+            .EmptyOrStale => {
+                std.sys.Net.close_quiet(move fd)
+                if from_pool {
+                    attempt += 1u8
+                    continue
+                }
+                return .None
+            }
+            .Failed => {
+                std.sys.Net.close_quiet(move fd)
+                return .None
+            }
+        }
+    }
+    .None
+}

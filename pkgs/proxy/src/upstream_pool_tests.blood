@@ -1,0 +1,347 @@
+namespace vaelway.proxy
+
+/// Raw loopback HTTP/1.1 mock upstream server that binds `127.0.0.1:0`, reports its port on
+/// `port_ch`, counts accepted TCP connections, and serves multiple keep-alive requests per
+/// connection, echoing the received `Host:` header.
+priv fn run_raw_keepalive_upstream(
+    port_ch: std.sync.Channel<u16>,
+    accept_count: std.sync.Shared<std.sync.Atomic<u64>>,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    close_after_first: bool,
+) needs { std.sys.Net, std.sys.Poll } {
+    let listen_res = try std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0u16),
+        std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 },
+    )
+    let .Ok(listener_fd) = move listen_res else {
+        let _ = port_ch.send(0u16)
+        return
+    }
+    defer std.sys.Net.close_quiet(move listener_fd)
+    let _ = try std.sys.Net.set_nonblocking(listener_fd, true)
+    let port = if (try std.sys.Net.local_port(listener_fd)) is .Ok(p) { p } else { 0u16 }
+    let _ = port_ch.send(port)
+    if port == 0u16 {
+        return
+    }
+    let .Ok(poller) = (try std.sys.Poll.open()) else { return }
+    defer { let _ = try std.sys.Poll.close(mut poller) }
+    let _ = try std.sys.Poll.register_fd(
+        mut poller,
+        listener_fd.borrow(),
+        std.sys.Token { raw: 1u64 },
+        std.sys.Interest.of(std.sys.InterestFlag.Readable),
+    )
+    let events: Vec<std.sys.PollEvent> = []
+    let req_seq: u64 = 0u64
+
+    loop {
+        if stop.with(|a: std.sync.Atomic<bool>| -> bool { a.load(std.sync.Ordering.Acquire) }) {
+            break
+        }
+        let _ = try std.sys.Poll.wait(mut poller, mut events, Option<u64>.Some(20_000_000u64))
+        if events.is_empty() {
+            continue
+        }
+        let .Ok(conn) = (try std.sys.Net.accept(listener_fd)) else {
+            continue
+        }
+        let cur_accepts = accept_count.with(|a: std.sync.Atomic<u64>| -> u64 {
+            a.fetch_add(1u64, std.sync.Ordering.AcqRel) + 1u64
+        })
+
+        // Serve persistent keep-alive requests on `conn` until peer closes or `close_after_first`
+        let rx = std.bytes.Bytes.with_capacity(4096u64)
+        let conn_reqs: u64 = 0u64
+        loop {
+            let hdr_end_opt: Option<u64> = loop {
+                if find_crlf_crlf(rx.view_of(), 0u64) is .Some(pos) {
+                    break .Some(pos)
+                }
+                let n_res = try std.sys.Net.recv_upto(conn, mut rx, 4096u64)
+                match n_res {
+                    .Ok(0u64) | .Err(_) => break .None
+                    .Ok(_) => ()
+                }
+            }
+            let .Some(hdr_end) = hdr_end_opt else { break }
+            let .Ok(hdr_text) = (try std.text.from_utf8(rx.view_range(0u64, hdr_end).to_vec())) else { break }
+            let consumed = hdr_end + 4u64
+            let remaining = if rx.len() > consumed {
+                rx.view_range(consumed, rx.len()).to_vec()
+            } else {
+                []
+            }
+            rx.clear()
+            if !remaining.is_empty() {
+                rx.push_bytes(remaining.view_of())
+            }
+
+            let target = "/"
+            let got_host = ""
+            let first = true
+            for line in hdr_text.split("\r\n") {
+                if first {
+                    first = false
+                    let parts = line.split(" ")
+                    let idx: u64 = 0u64
+                    for p in parts {
+                        if idx == 1u64 {
+                            target = p.clone()
+                        }
+                        idx += 1u64
+                    }
+                    continue
+                }
+                if (try line.find(":")) is .Ok(col) {
+                    let k = vaelway.core.ascii_lower(line[0u64..col].trim())
+                    if k == "host" {
+                        got_host = line[(col + 1u64)..line.len()].trim()
+                    }
+                }
+            }
+
+            req_seq += 1u64
+            conn_reqs += 1u64
+
+            let wire_resp = if target == "/chunked" {
+                let c1 = "host=${got_host}|"
+                let c2 = "accepts=${cur_accepts}|chunked"
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\nConnection: keep-alive\r\n\r\n${to_hex_u64(c1.len())}\r\n${c1}\r\n${to_hex_u64(c2.len())}\r\n${c2}\r\n0\r\n\r\n"
+            } else if target == "/no-content" {
+                "HTTP/1.1 204 No Content\r\nX-Seen-Host: ${got_host}\r\nConnection: keep-alive\r\n\r\n"
+            } else {
+                let body = "host=${got_host}|accepts=${cur_accepts}|req=${req_seq}"
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: ${body.len()}\r\nConnection: keep-alive\r\n\r\n${body}"
+            }
+
+            let wb = std.bytes.of_str(wire_resp)
+            if (try std.sys.Net.send(conn, wb.view_of())) is .Err(_) {
+                break
+            }
+            if close_after_first && cur_accepts == 1u64 && conn_reqs >= 1u64 {
+                break
+            }
+        }
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+priv fn to_hex_u64(n: u64) -> str {
+    if n == 0u64 {
+        return "0"
+    }
+    let digits: [u8; 16] = [
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
+    ]
+    let rev: Vec<u8> = []
+    let cur = n
+    while cur > 0u64 {
+        rev.push(digits[(cur & 0x0fu64)])
+        cur = cur >> 4u64
+    }
+    let out = std.bytes.Bytes.with_capacity(rev.len())
+    let i = rev.len()
+    while i > 0u64 {
+        i -= 1u64
+        out.push_byte(rev[i])
+    }
+    if (try out.to_str()) is .Ok(s) { s } else { "0" }
+}
+
+test "upstream_pool_reuses_keepalive_socket_preserves_host_and_decodes_chunked" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+        let accept_count = std.sync.Shared.new_atomic<u64>(0u64)
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        let pool = UpstreamPool.new(8u64, 32u64)
+
+        scope {
+            let srv_task = fork {
+                run_raw_keepalive_upstream(port_ch, accept_count, stop, false)
+            }
+            let port = if (try port_ch.recv()) is .Ok(p) { p } else { 0u16 }
+            assert port > 0u16
+
+            let hdrs: Map<str, str> = Map.new()
+            hdrs.insert("host", "whoami.example.test")
+
+            let p_inner = pool.share().into_shared()
+            let pool_opt: Option<std.sync.Shared<std.sync.Mutex<UpstreamPoolState>>> = Option.Some(move p_inner)
+
+            // 1-3: Content-Length keep-alive reuse on single TCP connection
+            for idx in 1u64..4u64 {
+                let resp_opt = forward_http1_upstream(
+                    "http://127.0.0.1:${port}/ok",
+                    "GET",
+                    hdrs,
+                    [],
+                    2_000u64,
+                    pool_opt,
+                )
+                assert resp_opt is .Some(_)
+                if resp_opt is .Some(resp) {
+                    assert resp.status == 200u16
+                    let text = if (try std.text.from_utf8(resp.body)) is .Ok(s) { s } else { "" }
+                    assert text == "host=whoami.example.test|accepts=1|req=${idx}"
+                }
+            }
+
+            // 4: Chunked transfer-encoding decoding on same pooled socket
+            let chunked_opt = forward_http1_upstream(
+                "http://127.0.0.1:${port}/chunked",
+                "GET",
+                hdrs,
+                [],
+                2_000u64,
+                pool_opt,
+            )
+            assert chunked_opt is .Some(_)
+            if chunked_opt is .Some(resp) {
+                assert resp.status == 200u16
+                let text = if (try std.text.from_utf8(resp.body)) is .Ok(s) { s } else { "" }
+                assert text == "host=whoami.example.test|accepts=1|chunked"
+            }
+
+            // 5: 204 No Content zero-body response on same pooled socket
+            let nc_opt = forward_http1_upstream(
+                "http://127.0.0.1:${port}/no-content",
+                "GET",
+                hdrs,
+                [],
+                2_000u64,
+                pool_opt,
+            )
+            assert nc_opt is .Some(_)
+            if nc_opt is .Some(resp) {
+                assert resp.status == 204u16
+                assert resp.body.is_empty()
+                assert (resp.headers.lookup("x-seen-host") ?? "") == "whoami.example.test"
+            }
+
+            if move pool_opt is .Some(pi) {
+                UpstreamPool.release_shared(move pi)
+            }
+
+            assert pool.idle_count() == 1u64
+            let total_accepts = accept_count.with(|a: std.sync.Atomic<u64>| -> u64 {
+                a.load(std.sync.Ordering.Acquire)
+            })
+            assert total_accepts == 1u64
+
+            pool.drain()
+            assert pool.idle_count() == 0u64
+
+            stop.with(|a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+            let _ = srv_task.join()
+        }
+
+        pool.release()
+        std.sync.Channel.release<u16>(move port_ch)
+        std.sync.Shared.release_atomic<u64>(move accept_count)
+        std.sync.Shared.release_atomic<bool>(move stop)
+    }
+}
+
+test "upstream_pool_retries_once_on_stale_closed_idle_socket" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+        let accept_count = std.sync.Shared.new_atomic<u64>(0u64)
+        let stop = std.sync.Shared.new_atomic<bool>(false)
+        let pool = UpstreamPool.new(8u64, 32u64)
+
+        scope {
+            // Mock upstream closes connection #1 right after answering the 1st request
+            let srv_task = fork {
+                run_raw_keepalive_upstream(port_ch, accept_count, stop, true)
+            }
+            let port = if (try port_ch.recv()) is .Ok(p) { p } else { 0u16 }
+            assert port > 0u16
+
+            let hdrs: Map<str, str> = Map.new()
+            hdrs.insert("host", "retry.example.test")
+
+            let p_inner = pool.share().into_shared()
+            let pool_opt: Option<std.sync.Shared<std.sync.Mutex<UpstreamPoolState>>> = Option.Some(move p_inner)
+
+            // 1st request succeeds on conn #1, socket returned to pool, then server closes conn #1
+            let r1 = forward_http1_upstream("http://127.0.0.1:${port}/one", "GET", hdrs, [], 2_000u64, pool_opt)
+            assert r1 is .Some(_)
+
+            // Brief pause so server FIN arrives on the idle pooled socket
+            if (try std.sys.Poll.open()) is .Ok(p) {
+                let evs: Vec<std.sys.PollEvent> = []
+                let _ = try std.sys.Poll.wait(mut p, mut evs, Option<u64>.Some(20_000_000u64))
+                let _ = try std.sys.Poll.close(mut p)
+            }
+
+            // 2nd request pops stale conn #1, detects EOF/reset, and retries cleanly on conn #2
+            let r2 = forward_http1_upstream("http://127.0.0.1:${port}/two", "GET", hdrs, [], 2_000u64, pool_opt)
+            assert r2 is .Some(_)
+            if r2 is .Some(resp) {
+                assert resp.status == 200u16
+                let text = if (try std.text.from_utf8(resp.body)) is .Ok(s) { s } else { "" }
+                assert text == "host=retry.example.test|accepts=2|req=2"
+            }
+
+            if move pool_opt is .Some(pi) {
+                UpstreamPool.release_shared(move pi)
+            }
+            pool.drain()
+            stop.with(|a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+            let _ = srv_task.join()
+        }
+
+        pool.release()
+        std.sync.Channel.release<u16>(move port_ch)
+        std.sync.Shared.release_atomic<u64>(move accept_count)
+        std.sync.Shared.release_atomic<bool>(move stop)
+    }
+}
+
+test "service_config_preserve_host_defaults_true_in_l7_plan" {
+    let svc_default = vaelway.core.ServiceConfig {}
+    assert svc_default.preserve_host
+
+    let cfg = vaelway.core.VaelwayConfig.default()
+    let slots: Map<str, vaelway.core.SlotConfig> = Map.new()
+    slots.insert("default", vaelway.core.SlotConfig {
+        weight: 100u8,
+        upstreams: [vaelway.core.UpstreamConfig { address: "127.0.0.1:8081" }],
+    })
+    cfg.services.insert("web", vaelway.core.ServiceConfig { slots })
+    cfg.routes.insert("r1", vaelway.core.HttpRouteConfig {
+        hosts: ["app.example.test"],
+        paths: ["/hello"],
+        service: "web",
+    })
+
+    let engine = ProxyEngine.new()
+    let pub_res = try engine.publish("test", 1u64, move cfg, Map.new())
+    assert pub_res is .Ok(_)
+    let listener = vaelway.core.ListenerConfig { bind: "127.0.0.1:80", protocol: .Http, tls: false }
+    let req = LiveHttpRequest {
+        method: "GET",
+        host: "app.example.test",
+        target: "/hello",
+        headers: Map.new(),
+        body: [],
+        peer_ip: "127.0.0.1",
+        is_tls: false,
+    }
+    let rl: Map<str, GcraLimiter> = Map.new()
+    let plan = plan_l7_request(engine, listener, req, 0u64, "req-1", mut rl, 1000u64)
+    match move plan {
+        .Proxy { headers, .. } => {
+            assert (headers.lookup("host") ?? "") == "app.example.test"
+        }
+        _ => assert false
+    }
+}

@@ -20,9 +20,7 @@ priv layer EchoUpstreamEx: http.Exchange {
         _body: http.CompletedBody,
     ) -> http.Outcome {
         let wire = req.wire()
-        let taken = std.mem.replace(mut req, http.Request.from_wire(wire, std.bytes.Bytes.new()))
-        let rx = taken.into_rx()
-        let live = live_request_from_wire(wire, rx.view_of(), "127.0.0.1", false)
+        let live = live_request_from_wire(wire, req.rx.view_of(), "127.0.0.1", false)
         let proto = live.headers.lookup("x-forwarded-proto") ?? ""
         let xff = live.headers.lookup("x-forwarded-for") ?? ""
         let payload = "target=${live.target}|proto=${proto}|xff=${xff}"
@@ -690,5 +688,107 @@ test "live_l7_tls_https_h1_h2_and_live_cert_hotswap" {
         rt.release()
         std.sync.Shared.release_atomic<bool>(move stop)
         std.sync.Channel.release<u16>(move port_ch)
+    }
+}
+
+test "live_l7_plaintext_http_keepalive_five_requests_and_persistent_access_log" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let tmp = std.r#test.TempDir.new() catch { _ => { assert false; return } }
+        let access_path = "${tmp.path()}/logs/access.jsonl"
+
+        let rt = SharedRuntime.new(VaelwayRuntime.new())
+        let cfg = vaelway.core.VaelwayConfig.default()
+        cfg.routes.insert("ping", vaelway.core.HttpRouteConfig {
+            hosts: ["keepalive.test"],
+            paths: ["/ping"],
+            respond: .Some(vaelway.core.StaticResponseConfig {
+                status: 200u16,
+                body: "pong-keepalive",
+                content_type: "text/plain",
+            }),
+        })
+        let _ = try rt.apply_config("boot", move cfg, [])
+        rt.set_access_log_path(.Some(access_path.clone()))
+
+        let listener = vaelway.core.ListenerConfig { bind: "127.0.0.1:0", protocol: .Http, tls: false }
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+        let handle_slot = std.sync.Shared.new_mutex<Option<http.ServerHandle>>(Option<http.ServerHandle>.None)
+        let rt_state = rt.state.share()
+        let rt_tls = rt.tls_server.share()
+        let rt_ready = rt.ready.share()
+        let rt_shut = rt.shutting_down.share()
+        let rt_rr = rt.rr_counter.share()
+
+        scope {
+            let t_http = fork {
+                run_http_listener_bg(
+                    port_ch,
+                    handle_slot,
+                    rt_state,
+                    rt_tls,
+                    rt_ready,
+                    rt_shut,
+                    rt_rr,
+                    listener,
+                )
+            }
+            let port = if (try port_ch.recv()) is .Ok(p) { p } else { 0u16 }
+            assert port > 0u16
+
+            let conn_res = try std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option<std.os.Timespec>.None)
+            assert conn_res is .Ok(_)
+            if move conn_res is .Ok(fd) {
+                let rx = std.bytes.Bytes.with_capacity(4096u64)
+                let req_wire = std.bytes.of_str("GET /ping HTTP/1.1\r\nHost: keepalive.test\r\nConnection: keep-alive\r\n\r\n")
+
+                for _ in 0..5 {
+                    let sres = try std.sys.Net.send(fd, req_wire.view_of())
+                    assert sres is .Ok(())
+                    let resp = read_one_h1_response(fd, mut rx)
+                    assert resp is .Some(_)
+                    if resp is .Some((status_line, body_text)) {
+                        assert status_line.starts_with("HTTP/1.1 200")
+                        assert body_text == "pong-keepalive"
+                    }
+                }
+                std.sys.Net.close_quiet(move fd)
+            }
+
+            shutdown_server_slot(handle_slot)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_http)
+        }
+
+        // Verify all 5 requests were appended via the persistent access-log fd
+        rt.close_io_resources()
+        let log_opt: Option<str> = try std.sys.Fs.read_text(access_path)
+        let log_text = log_opt ?? ""
+        let line_count: u64 = 0u64
+        for line in log_text.split("\n") {
+            if !line.trim().is_empty() {
+                line_count += 1u64
+            }
+        }
+        assert line_count == 5u64
+
+        SharedRuntime {
+            state: move rt_state,
+            tls_server: move rt_tls,
+            ready: move rt_ready,
+            shutting_down: move rt_shut,
+            rr_counter: move rt_rr,
+        }.release()
+        rt.release()
+        std.sync.Channel.release<u16>(move port_ch)
+        std.sync.Shared.release_mutex_with<Option<http.ServerHandle>>(move handle_slot, |move opt: Option<http.ServerHandle>| {
+            if move opt is .Some(h) { h.release() }
+        })
+        let _ = try std.r#test.TempDir.close(move tmp)
     }
 }

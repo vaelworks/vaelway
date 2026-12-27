@@ -7,14 +7,24 @@ pub struct RuntimeState {
     pub audit_log_path: Option<str> = .None
     pub access_log_path: Option<str> = .None
     pub docker_patch: Option<vaelway.core.ConfigPatch> = .None
+    pub last_docker_digest: Option<str> = .None
     pub rate_limiters: Map<str, vaelway.proxy.GcraLimiter> = Map.new()
 }
 
-/// Guarded TLS server slot supporting lock-free handshake checkout and atomic cert hot-swap.
+/// Persistent append-only access log file descriptor avoiding per-request `stat`/`open`/`close`.
+pub struct AccessLogSlot {
+    pub path: Option<str> = .None
+    pub raw_fd: Option<i32> = .None
+}
+
+/// Guarded TLS server slot supporting lock-free handshake checkout, atomic cert hot-swap,
+/// and shared handles to the runtime's HTTP/1.1 upstream keep-alive pool and persistent access log.
 pub linear struct TlsServerSlot {
     pub server: Option<tls.TlsServer>
     pub generation: u64
     pub checked_out: bool
+    pub upstream_pool: std.sync.Shared<std.sync.Mutex<vaelway.proxy.UpstreamPoolState>>
+    pub access_log: std.sync.Shared<std.sync.Mutex<AccessLogSlot>>
 }
 
 /// Result of attempting to check out the active `tls.TlsServer` for a handshake.
@@ -37,10 +47,17 @@ pub linear struct SharedRuntime {
 /// Wraps an owned `VaelwayRuntime` in a thread-safe `SharedRuntime`.
 pub fn SharedRuntime.new(move rt: VaelwayRuntime) -> SharedRuntime {
     let st = RuntimeState { runtime: move rt }
+    let pool_inner = vaelway.proxy.UpstreamPool.new().into_shared()
+    let alog = AccessLogSlot {
+        path: Option<str>.None,
+        raw_fd: Option<i32>.None,
+    }
     let tls_slot = TlsServerSlot {
         server: Option<tls.TlsServer>.None,
         generation: 0u64,
         checked_out: false,
+        upstream_pool: move pool_inner,
+        access_log: std.sync.Shared.new_mutex<AccessLogSlot>(move alog),
     }
     SharedRuntime {
         state: std.sync.Shared.new_mutex<RuntimeState>(move st),
@@ -79,19 +96,21 @@ pub fn SharedRuntime.from_shared_parts(
     }
 }
 
-/// Releases this `SharedRuntime` handle, wiping any active `tls.TlsServer` keys when the
-/// last reference drops.
+/// Releases this `SharedRuntime` handle, wiping any active `tls.TlsServer` keys and
+/// closing pooled upstream sockets and the persistent access-log fd when the last reference drops.
 pub fn SharedRuntime.release(move s: SharedRuntime) {
     let SharedRuntime { state, tls_server, ready, shutting_down, rr_counter } = s
     std.sync.Shared.release_mutex<RuntimeState>(move state)
     std.sync.Shared.release_mutex_with<TlsServerSlot>(
         move tls_server,
         |move slot: TlsServerSlot| {
-            let TlsServerSlot { server, .. } = move slot
+            let TlsServerSlot { server, upstream_pool, access_log, .. } = move slot
             match move server {
                 .Some(srv) => srv.close()
                 .None => ()
             }
+            vaelway.proxy.UpstreamPool.release_shared(move upstream_pool)
+            std.sync.Shared.release_mutex<AccessLogSlot>(move access_log)
         },
     )
     std.sync.Shared.release_atomic<bool>(move ready)
@@ -239,11 +258,68 @@ pub fn SharedRuntime.set_audit_log_path(s: SharedRuntime, move path: Option<str>
     })
 }
 
-/// Configures the access log file path stored on `RuntimeState`.
-pub fn SharedRuntime.set_access_log_path(s: SharedRuntime, move path: Option<str>) {
+/// Configures the access log file path stored on `RuntimeState` and resets any previously
+/// opened persistent append descriptor so the next write opens the new path.
+pub fn SharedRuntime.set_access_log_path(s: SharedRuntime, move path: Option<str>) needs { std.sys.Fs } {
+    let path_copy: Option<str> = match path {
+        .Some(p) => .Some(p.clone())
+        .None => .None
+    }
     s.state.with_mutex(|mut st: RuntimeState| -> () {
         st.access_log_path = move path
     })
+    let alog_shared = s.tls_server.with_mutex(
+        |mut slot: TlsServerSlot| -> std.sync.Shared<std.sync.Mutex<AccessLogSlot>> {
+            std.sync.Shared.share<std.sync.Mutex<AccessLogSlot>>(slot.access_log)
+        },
+    )
+    let prev_raw: Option<i32> = alog_shared.with_mutex(
+        |mut aslot: AccessLogSlot| -> Option<i32> {
+            aslot.path = move path_copy
+            let old = aslot.raw_fd
+            aslot.raw_fd = Option<i32>.None
+            old
+        },
+    )
+    if prev_raw is .Some(old_raw) {
+        std.sys.Fs.close_quiet(std.os.from_raw(old_raw))
+    }
+    std.sync.Shared.release_mutex<AccessLogSlot>(move alog_shared)
+}
+
+/// Drains idle upstream sockets and closes any persistent access-log file descriptor.
+pub fn SharedRuntime.close_io_resources(s: SharedRuntime) needs { std.sys.Net, std.sys.Fs } {
+    let pool = s.upstream_pool()
+    pool.drain()
+    pool.release()
+    let alog_shared = s.tls_server.with_mutex(
+        |mut slot: TlsServerSlot| -> std.sync.Shared<std.sync.Mutex<AccessLogSlot>> {
+            std.sync.Shared.share<std.sync.Mutex<AccessLogSlot>>(slot.access_log)
+        },
+    )
+    let prev_raw: Option<i32> = alog_shared.with_mutex(
+        |mut aslot: AccessLogSlot| -> Option<i32> {
+            let old = aslot.raw_fd
+            aslot.raw_fd = Option<i32>.None
+            old
+        },
+    )
+    if prev_raw is .Some(old_raw) {
+        std.sys.Fs.close_quiet(std.os.from_raw(old_raw))
+    }
+    std.sync.Shared.release_mutex<AccessLogSlot>(move alog_shared)
+}
+
+/// Returns a shared handle to the runtime's HTTP/1.1 upstream keep-alive connection pool.
+pub fn SharedRuntime.upstream_pool(s: SharedRuntime) -> vaelway.proxy.UpstreamPool {
+    let inner = s.tls_server.with_mutex(
+        |mut slot: TlsServerSlot| -> std.sync.Shared<std.sync.Mutex<vaelway.proxy.UpstreamPoolState>> {
+            std.sync.Shared.share<std.sync.Mutex<vaelway.proxy.UpstreamPoolState>>(slot.upstream_pool)
+        },
+    )
+    let p = vaelway.proxy.UpstreamPool.from_shared(inner)
+    vaelway.proxy.UpstreamPool.release_shared(move inner)
+    p
 }
 
 /// Verifies the in-memory tamper-evident `AuditChain`.
@@ -317,7 +393,7 @@ pub fn SharedRuntime.dispatch_l7(
     s: SharedRuntime,
     listener: vaelway.core.ListenerConfig,
     req: vaelway.proxy.LiveHttpRequest,
-) -> vaelway.proxy.LiveHttpResponse needs { std.sys.Fs, std.sys.Clock, http.Client } {
+) -> vaelway.proxy.LiveHttpResponse needs { std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Clock, http.Client } {
     let start_ns = std.sys.Clock.now()
     let now_ms = start_ns / 1_000_000u64
     let seq = s.next_request_seq()
@@ -345,17 +421,27 @@ pub fn SharedRuntime.dispatch_l7(
         )
     })
 
-    // Phase 2: Execute I/O (static file or upstream reverse proxy) completely lock-free.
-    let outcome = vaelway.proxy.execute_l7_plan(move plan)
+    // Phase 2: Execute I/O (static file or pooled HTTP/1.1 upstream proxy) completely lock-free.
+    let pool_inner = s.tls_server.with_mutex(
+        |mut slot: TlsServerSlot| -> std.sync.Shared<std.sync.Mutex<vaelway.proxy.UpstreamPoolState>> {
+            std.sync.Shared.share<std.sync.Mutex<vaelway.proxy.UpstreamPoolState>>(slot.upstream_pool)
+        },
+    )
+    let pool_opt: Option<std.sync.Shared<std.sync.Mutex<vaelway.proxy.UpstreamPoolState>>> =
+        Option.Some(move pool_inner)
+    let outcome = vaelway.proxy.execute_l7_plan_with_pool(move plan, pool_opt)
+    if move pool_opt is .Some(p_inner) {
+        vaelway.proxy.UpstreamPool.release_shared(move p_inner)
+    }
     let resp = outcome.response
     let status = resp.status
     let route_name = resp.route_name.clone()
     let service_name = resp.service_name.clone()
     let duration_ms = (std.sys.Clock.now() - start_ns) / 1_000_000u64
 
-    // Phase 3: Update passive health + Prometheus counters and grab access_log_path.
+    // Phase 3: Update passive health + Prometheus counters and check whether access logging is active.
     let status_class = status / 100u16
-    let access_path: Option<str> = s.state.with_mutex(|mut st: RuntimeState| -> Option<str> {
+    let has_access_log: bool = s.state.with_mutex(|mut st: RuntimeState| -> bool {
         if outcome.health_update is .Some((addr, ok)) {
             let cur = std.mem.replace(mut st.runtime.engine.active, .None)
             if cur is .Some(ag) {
@@ -369,36 +455,35 @@ pub fn SharedRuntime.dispatch_l7(
         }
         st.runtime.metrics.inc_counter("vaelway_http_requests_total", 1u64)
         st.runtime.metrics.inc_counter("vaelway_http_responses_${status_class}xx_total", 1u64)
-        match st.access_log_path {
-            .Some(p) => .Some(p.clone())
-            .None => .None
+        if st.access_log_path is .Some(p) {
+            !p.trim().is_empty()
+        } else {
+            false
         }
     })
 
-    // Phase 4: Append JSON access log outside lock if configured.
-    if access_path is .Some(ap) {
-        if !ap.trim().is_empty() {
-            let entry = vaelway.observability.AccessLogEntry {
-                timestamp: "${now_ms}",
-                request_id: req_id,
-                method: req_method,
-                host: req_host,
-                path: req_target,
-                status,
-                duration_ms,
-                client_ip: req_peer_ip,
-                route: route_name,
-                service: service_name,
-            }
-            let line = "${entry.format(.Json)}\n"
-            append_line_best_effort(ap, line)
+    // Phase 4: Append JSON access log via persistent append fd (zero per-request stat/open/close).
+    if has_access_log {
+        let entry = vaelway.observability.AccessLogEntry {
+            timestamp: "${now_ms}",
+            request_id: req_id,
+            method: req_method,
+            host: req_host,
+            path: req_target,
+            status,
+            duration_ms,
+            client_ip: req_peer_ip,
+            route: route_name,
+            service: service_name,
         }
+        let line = "${entry.format(.Json)}\n"
+        write_access_log_line(s, line)
     }
 
     resp
 }
 
-priv fn append_line_best_effort(path: str, line: str) needs { std.sys.Fs } {
+priv fn open_access_log_append(path: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
     if (try std.path.parent(path)) is .Ok(parent) {
         if !parent.is_empty() {
             let exists = std.sys.Fs.exists(parent) catch { std.sys.IoError { .. } => false }
@@ -407,9 +492,40 @@ priv fn append_line_best_effort(path: str, line: str) needs { std.sys.Fs } {
             }
         }
     }
-    if (try std.sys.Fs.open(path, std.sys.OpenHow.Append)) is .Ok(fd) {
-        let bytes = std.bytes.of_str(line)
-        let _ = try std.sys.Fs.write_all(fd, bytes.view_of())
-        std.sys.Fs.close_quiet(move fd)
+    match (try std.sys.Fs.open(path, std.sys.OpenHow.Append)) {
+        .Ok(fd) => Option<std.os.Fd>.Some(move fd)
+        .Err(_) => Option<std.os.Fd>.None
     }
+}
+
+priv fn write_access_log_line(s: SharedRuntime, line: str) needs { std.sys.Fs } {
+    let alog_shared = s.tls_server.with_mutex(
+        |mut slot: TlsServerSlot| -> std.sync.Shared<std.sync.Mutex<AccessLogSlot>> {
+            std.sync.Shared.share<std.sync.Mutex<AccessLogSlot>>(slot.access_log)
+        },
+    )
+    let bytes = std.bytes.of_str(line)
+    alog_shared.with_mutex(|mut aslot: AccessLogSlot| {
+        if aslot.raw_fd is .Some(cur_raw) {
+            let cur_fd = std.os.from_raw(cur_raw)
+            if (try std.sys.Fs.write_all(cur_fd, bytes.view_of())) is .Ok(()) {
+                let _ = std.os.into_raw(move cur_fd)
+                return
+            }
+            aslot.raw_fd = Option<i32>.None
+            std.sys.Fs.close_quiet(move cur_fd)
+        }
+        if aslot.path is .Some(p) {
+            if !p.trim().is_empty() {
+                if open_access_log_append(p) is .Some(new_fd) {
+                    if (try std.sys.Fs.write_all(new_fd, bytes.view_of())) is .Ok(()) {
+                        aslot.raw_fd = Option<i32>.Some(std.os.into_raw(move new_fd))
+                    } else {
+                        std.sys.Fs.close_quiet(move new_fd)
+                    }
+                }
+            }
+        }
+    })
+    std.sync.Shared.release_mutex<AccessLogSlot>(move alog_shared)
 }
