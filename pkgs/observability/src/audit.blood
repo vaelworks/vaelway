@@ -18,6 +18,7 @@ pub struct AuditEntry {
 /// Append-only tamper-evident audit hash chain.
 pub struct AuditChain {
     pub entries: Vec<AuditEntry> = []
+    pub anchor_hash: str = AUDIT_GENESIS_HASH
     pub last_hash: str = AUDIT_GENESIS_HASH
 }
 
@@ -66,9 +67,9 @@ pub fn AuditChain.append(
     })
 }
 
-/// Verifies every link in the audit hash chain from genesis to head.
+/// Verifies every link in the audit hash chain from anchor (genesis or resumed head) to head.
 pub fn AuditChain.verify(chain: AuditChain) -> bool {
-    let expected_prev = AUDIT_GENESIS_HASH.clone()
+    let expected_prev = chain.anchor_hash.clone()
     for i in 0..chain.entries.len() {
         let e = chain.entries[i]
         if e.seq != i + 1 {
@@ -119,7 +120,7 @@ pub fn AuditChain.verify_against_anchor(chain: AuditChain, expected: AuditAnchor
         return false
     }
     if expected.seq == 0 {
-        return expected.head_hash == AUDIT_GENESIS_HASH
+        return expected.head_hash == chain.anchor_hash
     }
     let anchor_entry = chain.entries[expected.seq - 1]
     anchor_entry.hash == expected.head_hash

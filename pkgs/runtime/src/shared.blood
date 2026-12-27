@@ -325,6 +325,7 @@ pub fn SharedRuntime.set_audit_log_path(s: SharedRuntime, move path: Option<str>
                     if h.len() == 64u64 {
                         s.state.with_mutex(|mut st: RuntimeState| {
                             if st.runtime.audit.entries.is_empty() {
+                                st.runtime.audit.anchor_hash = h.clone()
                                 st.runtime.audit.last_hash = h.clone()
                             }
                         })

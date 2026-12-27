@@ -288,6 +288,16 @@ test "audit_head_anchor_sync_and_daily_access_log_rotation" {
             st.runtime.audit.last_hash.clone()
         })
         assert loaded_head == expected_head
+        assert rt2.verify_audit()
+        let _ = try rt2.append_audit_entry("2026-12-27T00:00:02Z", "admin", "config.reload", "gen/2", "ok")
+        let _ = try rt2.append_audit_entry("2026-12-27T00:00:03Z", "admin", "tls.reload", "cert/edge", "ok")
+        assert rt2.verify_audit()
+        let resumed_head = rt2.state.with_mutex(|mut st: RuntimeState| -> str {
+            st.runtime.audit.last_hash.clone()
+        })
+        assert resumed_head != expected_head
+        let saved_head_after_opt: Option<str> = try std.sys.Fs.read_text(head_path)
+        assert (saved_head_after_opt ?? "").trim() == resumed_head
         rt2.release()
 
         // Daily log rotation: day 100 -> day 101 rotates access.jsonl to access.jsonl.100
@@ -424,6 +434,7 @@ test "prometheus_metrics_series_and_live_otlp_http_trace_export" {
             assert mtext.contains("vaelway_audit_chain_valid 1")
             assert mtext.contains("vaelway_uptime_seconds ")
             assert mtext.contains("vaelway_active_connections 0")
+            assert mtext.ends_with("\n")
 
             // Flush OTLP batch to live loopback collector
             let flushed = flush_otel_once(rt)

@@ -606,7 +606,8 @@ pub fn dispatch_admin_http(
             st.runtime.metrics.set_gauge("vaelway_active_connections", st.active_conns)
             st.runtime.metrics.render_prometheus()
         })
-        return http.Response.bytes(200u16, std.bytes.of_str(prom))
+        let body_prom = if prom.ends_with("\n") { prom } else { "${prom}\n" }
+        return http.Response.bytes(200u16, std.bytes.of_str(body_prom))
             .with_content_type("text/plain; version=0.0.4")
     }
 
