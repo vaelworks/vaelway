@@ -52,5 +52,5 @@ Reproducible apples-to-apples comparison between the archived Rust implementatio
 
 ## 4. Follow-Up TODOs
 
-- [ ] **TODO (TLS Handshake Assembly / Fast ECC):** Evaluate adding hardware-accelerated x86-64 (ADX/BMI2/AVX2) and ARM64 assembly (or FFI/intrinsics) for P-256, X25519, and AES-GCM in upstream `blood-lang/pkg/tls` to close the 14.3x cold TLS 1.3 handshake gap (`~5.7 ms` pure-Blood vs `~0.4 ms` `ring` assembly).
+- [ ] **TODO (TLS Handshake Assembly / Fast ECC):** Evaluate adding hardware-accelerated x86-64 (ADX/BMI2/AVX2) and ARM64 assembly (or an optional `aws-lc` `CryptoProvider` FFI backend — see `docs/tls-crypto-provider.md`) for P-256, X25519, and AES-GCM in upstream `blood-lang/pkg/tls` to close the 14.3x cold TLS 1.3 handshake gap (`~5.7 ms` pure-Blood vs `~0.4 ms` `ring` assembly).
 

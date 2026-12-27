@@ -641,7 +641,7 @@ priv fn handle_tls_connection(
                     std.sys.Net.close_quiet(move fd)
                     break Option<http.Negotiated>.None
                 }
-                wait_briefly(2_000_000u64)
+                wait_briefly(250_000u64)
             }
             .Unconfigured => {
                 std.sys.Net.close_quiet(move fd)
@@ -743,7 +743,7 @@ pub fn run_tls_listener(
         .Some(c) => if c > 0u64 && c < DEFAULT_TLS_MAX_CONNS { c } else { DEFAULT_TLS_MAX_CONNS }
         .None => DEFAULT_TLS_MAX_CONNS
     }
-    let worker_count: u64 = if max_conns < 8u64 { max_conns } else { 8u64 }
+    let worker_count: u64 = if max_conns < 32u64 { max_conns } else { 32u64 }
     let poller = std.sys.Poll.open() catch {
         std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("failed to open poller for TLS listener")
     }

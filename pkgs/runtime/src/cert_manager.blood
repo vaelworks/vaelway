@@ -112,8 +112,20 @@ pub fn rebuild_and_swap_tls_server(
         return
     }
     let alpn = build_alpn_list(cfg)
-    let srv = vaelway.tls.build_live_tls_server(certs, fallback, alpn)?
-    rt.swap_tls_server(move srv)
+    let pool = Vec.new_linear<tls.TlsServer>()
+    for _ in 0u64..DEFAULT_TLS_SERVER_POOL_SIZE {
+        let built = try vaelway.tls.build_live_tls_server(certs, fallback, alpn)
+        match move built {
+            .Ok(srv) => pool.push_linear(move srv)
+            .Err(err) => {
+                for existing in move pool {
+                    existing.close()
+                }
+                fail err
+            }
+        }
+    }
+    rt.swap_tls_server_pool(move pool)
 }
 
 /// Loads all existing certificates from `cfg.tls.store.dir` (including Rust's

@@ -792,3 +792,139 @@ test "live_l7_plaintext_http_keepalive_five_requests_and_persistent_access_log" 
         let _ = try std.r#test.TempDir.close(move tmp)
     }
 }
+
+priv fn build_test_tls_pool(
+    certs: Vec<vaelway.tls.CertificateRecord>,
+    count: u64,
+) -> Vec<tls.TlsServer> fails { vaelway.core.VaelwayError } {
+    let pool = Vec.new_linear<tls.TlsServer>()
+    for _ in 0u64..count {
+        let built = try vaelway.tls.build_live_tls_server(certs, .None, ["h2", "http/1.1"])
+        match move built {
+            .Ok(s) => pool.push_linear(move s)
+            .Err(err) => {
+                for existing in move pool { existing.close() }
+                fail err
+            }
+        }
+    }
+    pool
+}
+
+test "tls_server_pool_concurrent_checkout_checkin_and_hotswap" {
+    provide { std.sys.Host } {
+        let rt = SharedRuntime.new(VaelwayRuntime.new())
+        assert !rt.has_tls_server()
+        let c0 = rt.checkout_tls_server()
+        assert c0 is .Unconfigured
+        match move c0 {
+            .Ready { server, .. } => server.close()
+            .Busy | .Unconfigured => ()
+        }
+
+        let ca = vaelway.tls.DevCa.generate("Vaelway Pool Test CA") catch {
+            _ => {
+                assert false
+                rt.release()
+                return
+            }
+        }
+        let leaf1 = ca.issue_leaf("pool-v1.local.test") catch {
+            _ => {
+                assert false
+                rt.release()
+                return
+            }
+        }
+        let leaf2 = ca.issue_leaf("pool-v2.local.test") catch {
+            _ => {
+                assert false
+                rt.release()
+                return
+            }
+        }
+
+        // Build a 3-slot pool of TlsServer instances
+        let certs1: Vec<vaelway.tls.CertificateRecord> = [leaf1]
+        let pool1 = build_test_tls_pool(certs1, 3u64) catch {
+            _ => {
+                assert false
+                rt.release()
+                return
+            }
+        }
+        rt.swap_tls_server_pool(move pool1)
+        assert rt.has_tls_server()
+
+        // Three concurrent checkouts all succeed without .Busy
+        let c1 = rt.checkout_tls_server()
+        let c2 = rt.checkout_tls_server()
+        let c3 = rt.checkout_tls_server()
+        // Fourth checkout reports .Busy while all 3 are checked out
+        let c4 = rt.checkout_tls_server()
+        assert c4 is .Busy
+        match move c4 {
+            .Ready { server, .. } => server.close()
+            .Busy | .Unconfigured => ()
+        }
+
+        // Check in c1 and c2 cleanly while holding c3 across a hot-swap
+        match move c1 {
+            .Ready { server, generation } => {
+                assert generation == 1u64
+                rt.checkin_tls_server(move server, generation)
+            }
+            .Busy | .Unconfigured => assert false
+        }
+        match move c2 {
+            .Ready { server, generation } => {
+                assert generation == 1u64
+                rt.checkin_tls_server(move server, generation)
+            }
+            .Busy | .Unconfigured => assert false
+        }
+
+        // Hot-swap to a new 2-slot pool (generation 2); old idle servers are closed cleanly
+        let certs2: Vec<vaelway.tls.CertificateRecord> = [leaf2]
+        let pool2_res = try build_test_tls_pool(certs2, 2u64)
+        match move pool2_res {
+            .Ok(pool2) => rt.swap_tls_server_pool(move pool2)
+            .Err(_) => assert false
+        }
+
+        // Checking in stale c3 (generation 1) closes it instead of returning it to generation 2 pool
+        match move c3 {
+            .Ready { server, generation } => {
+                assert generation == 1u64
+                rt.checkin_tls_server(move server, generation)
+            }
+            .Busy | .Unconfigured => assert false
+        }
+
+        // New checkouts observe generation 2 and exactly 2 slots (3rd is .Busy)
+        let n1 = rt.checkout_tls_server()
+        let n2 = rt.checkout_tls_server()
+        let n3 = rt.checkout_tls_server()
+        assert n3 is .Busy
+        match move n3 {
+            .Ready { server, .. } => server.close()
+            .Busy | .Unconfigured => ()
+        }
+        match move n1 {
+            .Ready { server, generation } => {
+                assert generation == 2u64
+                rt.checkin_tls_server(move server, generation)
+            }
+            .Busy | .Unconfigured => assert false
+        }
+        match move n2 {
+            .Ready { server, generation } => {
+                assert generation == 2u64
+                rt.checkin_tls_server(move server, generation)
+            }
+            .Busy | .Unconfigured => assert false
+        }
+
+        rt.release()
+    }
+}

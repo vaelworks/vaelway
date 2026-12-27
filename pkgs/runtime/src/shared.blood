@@ -17,12 +17,16 @@ pub struct AccessLogSlot {
     pub raw_fd: Option<i32> = .None
 }
 
-/// Guarded TLS server slot supporting lock-free handshake checkout, atomic cert hot-swap,
-/// and shared handles to the runtime's HTTP/1.1 upstream keep-alive pool and persistent access log.
+/// Default number of `tls.TlsServer` instances kept in `SharedRuntime` for parallel TLS handshakes.
+pub const DEFAULT_TLS_SERVER_POOL_SIZE: u64 = 16u64
+
+/// Guarded TLS server pool supporting concurrent lock-free handshake checkouts, atomic cert
+/// hot-swap, and shared handles to the runtime's HTTP/1.1 upstream keep-alive pool and
+/// persistent access log.
 pub linear struct TlsServerSlot {
-    pub server: Option<tls.TlsServer>
+    pub servers: Vec<tls.TlsServer>
     pub generation: u64
-    pub checked_out: bool
+    pub in_flight: u64
     pub upstream_pool: std.sync.Shared<std.sync.Mutex<vaelway.proxy.UpstreamPoolState>>
     pub access_log: std.sync.Shared<std.sync.Mutex<AccessLogSlot>>
 }
@@ -53,9 +57,9 @@ pub fn SharedRuntime.new(move rt: VaelwayRuntime) -> SharedRuntime {
         raw_fd: Option<i32>.None,
     }
     let tls_slot = TlsServerSlot {
-        server: Option<tls.TlsServer>.None,
+        servers: Vec.new_linear<tls.TlsServer>(),
         generation: 0u64,
-        checked_out: false,
+        in_flight: 0u64,
         upstream_pool: move pool_inner,
         access_log: std.sync.Shared.new_mutex<AccessLogSlot>(move alog),
     }
@@ -104,10 +108,9 @@ pub fn SharedRuntime.release(move s: SharedRuntime) {
     std.sync.Shared.release_mutex_with<TlsServerSlot>(
         move tls_server,
         |move slot: TlsServerSlot| {
-            let TlsServerSlot { server, upstream_pool, access_log, .. } = move slot
-            match move server {
-                .Some(srv) => srv.close()
-                .None => ()
+            let TlsServerSlot { servers, upstream_pool, access_log, .. } = move slot
+            for srv in move servers {
+                srv.close()
             }
             vaelway.proxy.UpstreamPool.release_shared(move upstream_pool)
             std.sync.Shared.release_mutex<AccessLogSlot>(move access_log)
@@ -140,49 +143,59 @@ pub fn SharedRuntime.apply_config(
     }
 }
 
-/// Atomically installs a new live `tls.TlsServer`, closing any previous server outside
-/// the mutex critical section.
-pub fn SharedRuntime.swap_tls_server(s: SharedRuntime, move server: tls.TlsServer) {
-    let prev: Option<tls.TlsServer> = s.tls_server.with_mutex(
-        |mut slot: TlsServerSlot| -> Option<tls.TlsServer> {
+/// Atomically installs a pool of live `tls.TlsServer` instances for concurrent handshakes,
+/// closing all previous servers outside the mutex critical section.
+pub fn SharedRuntime.swap_tls_server_pool(s: SharedRuntime, move servers: Vec<tls.TlsServer>) {
+    let prev: Vec<tls.TlsServer> = s.tls_server.with_mutex(
+        |mut slot: TlsServerSlot| -> Vec<tls.TlsServer> {
             slot.generation += 1u64
-            slot.checked_out = false
-            std.mem.replace(mut slot.server, Option<tls.TlsServer>.Some(move server))
+            slot.in_flight = 0u64
+            std.mem.replace(mut slot.servers, move servers)
         },
     )
-    match move prev {
-        .Some(old) => old.close()
-        .None => ()
+    for old in move prev {
+        old.close()
     }
 }
 
-/// Temporarily checks out the active `tls.TlsServer` for a handshake without holding any
-/// mutex across network I/O. Always pair with `checkin_tls_server`.
+/// Atomically installs a single live `tls.TlsServer`, closing any previous server(s) outside
+/// the mutex critical section.
+pub fn SharedRuntime.swap_tls_server(s: SharedRuntime, move server: tls.TlsServer) {
+    let pool = Vec.new_linear<tls.TlsServer>()
+    pool.push_linear(move server)
+    s.swap_tls_server_pool(move pool)
+}
+
+/// Temporarily checks out an idle `tls.TlsServer` from the pool for a handshake without holding
+/// any mutex across network I/O. Always pair with `checkin_tls_server`.
 pub fn SharedRuntime.checkout_tls_server(s: SharedRuntime) -> TlsCheckout {
     s.tls_server.with_mutex(|mut slot: TlsServerSlot| -> TlsCheckout {
-        let taken = std.mem.replace(mut slot.server, Option<tls.TlsServer>.None)
-        match move taken {
-            .Some(srv) => {
-                slot.checked_out = true
-                TlsCheckout.Ready { server: move srv, generation: slot.generation }
+        if slot.servers.len_linear() > 0u64 {
+            let popped = try slot.servers.pop_linear()
+            if move popped is .Ok(srv) {
+                slot.in_flight += 1u64
+                return TlsCheckout.Ready { server: move srv, generation: slot.generation }
             }
-            .None => if slot.checked_out {
-                TlsCheckout.Busy
-            } else {
-                TlsCheckout.Unconfigured
-            }
+        }
+        if slot.in_flight > 0u64 {
+            TlsCheckout.Busy
+        } else {
+            TlsCheckout.Unconfigured
         }
     })
 }
 
-/// Returns a checked-out `tls.TlsServer` to the slot if no newer certificate swap occurred
+/// Returns a checked-out `tls.TlsServer` to the pool if no newer certificate swap occurred
 /// during the handshake; otherwise closes the superseded `tls.TlsServer` outside the lock.
 pub fn SharedRuntime.checkin_tls_server(s: SharedRuntime, move server: tls.TlsServer, generation: u64) {
     let discarded: Option<tls.TlsServer> = s.tls_server.with_mutex(
         |mut slot: TlsServerSlot| -> Option<tls.TlsServer> {
-            if slot.generation == generation && slot.server is .None {
-                slot.checked_out = false
-                std.mem.replace(mut slot.server, Option<tls.TlsServer>.Some(move server))
+            if slot.generation == generation {
+                if slot.in_flight > 0u64 {
+                    slot.in_flight -= 1u64
+                }
+                slot.servers.push_linear(move server)
+                Option<tls.TlsServer>.None
             } else {
                 Option<tls.TlsServer>.Some(move server)
             }
@@ -194,22 +207,23 @@ pub fn SharedRuntime.checkin_tls_server(s: SharedRuntime, move server: tls.TlsSe
     }
 }
 
-/// Returns `true` if a live `tls.TlsServer` is currently installed (or checked out for a handshake).
+/// Returns `true` if at least one live `tls.TlsServer` is currently installed (or checked out).
 pub fn SharedRuntime.has_tls_server(s: SharedRuntime) -> bool {
     s.tls_server.with_mutex(|mut slot: TlsServerSlot| -> bool {
-        slot.server is .Some(_) || slot.checked_out
+        slot.servers.len_linear() > 0u64 || slot.in_flight > 0u64
     })
 }
 
-/// Starts a new `tls.ServerHandshake` using the currently installed `tls.TlsServer`,
+/// Starts a new `tls.ServerHandshake` using an idle `tls.TlsServer` in the pool,
 /// holding the lock only long enough to bump the internal shared config reference count.
 pub fn SharedRuntime.start_tls_handshake(
     s: SharedRuntime,
     seed: [u8; 32],
 ) -> Option<tls.ServerHandshake> {
     s.tls_server.with_mutex(|mut slot: TlsServerSlot| -> Option<tls.ServerHandshake> {
-        if slot.server is .Some(srv) {
-            .Some(srv.handshake(seed))
+        if slot.servers.len_linear() > 0u64 {
+            let items = slot.servers.view_linear()
+            .Some(items[0u64].handshake(seed))
         } else {
             .None
         }
