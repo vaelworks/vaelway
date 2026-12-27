@@ -516,3 +516,285 @@ test "live_acme_dns01_cloudflare_cleans_up_txt_on_invalid_challenge" {
         }
     }
 }
+
+priv struct MockDnsProviderLog {
+    pub porkbun_created_ttl_600: bool = false
+    pub porkbun_deleted: bool = false
+    pub route53_upserted_sigv4: bool = false
+    pub route53_deleted_sigv4: bool = false
+    pub azure_put: bool = false
+    pub azure_deleted: bool = false
+    pub gcp_added: bool = false
+    pub gcp_deleted: bool = false
+    pub httpreq_presented: bool = false
+    pub httpreq_cleaned: bool = false
+}
+
+priv layer MockDnsProvidersExchange(
+    log: std.sync.Shared<std.sync.Mutex<MockDnsProviderLog>>,
+): http.Exchange {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Post, "/*rest", 1u32)?
+        b.add(http.Method.Put, "/*rest", 2u32)?
+        b.add(http.Method.Delete, "/*rest", 3u32)?
+    }
+
+    fn handle(
+        _meta: http.RequestMeta,
+        mut req: http.Request,
+        _body: http.CompletedBody,
+    ) -> http.Outcome {
+        let wire = req.wire()
+        let rx = req.rx.view_of()
+        let tstart = wire.head.target.off.to_u64()
+        let tend = tstart + wire.head.target.len.to_u64()
+        let target = if tend <= rx.len && tstart < tend {
+            if (try std.text.from_utf8(rx[tstart..tend].to_vec())) is .Ok(s) { s } else { "" }
+        } else {
+            ""
+        }
+        let hstart = wire.head.headers.off.to_u64()
+        let hend = hstart + wire.head.headers.len.to_u64()
+        let hdr_raw = if hend <= rx.len && hstart < hend {
+            if (try std.text.from_utf8(rx[hstart..hend].to_vec())) is .Ok(s) { s } else { "" }
+        } else {
+            ""
+        }
+        let bstart = wire.body.off.to_u64()
+        let bend = bstart + wire.body.len.to_u64()
+        let body_txt = if bend <= rx.len && bstart < bend {
+            if (try std.text.from_utf8(rx[bstart..bend].to_vec())) is .Ok(s) { s } else { "" }
+        } else {
+            ""
+        }
+        let method = http.method_name(wire.head.method)
+        let hdr_lower = vaelway.core.ascii_lower(hdr_raw)
+
+        // 1. Porkbun
+        if method == "POST" && target == "/porkbun/dns/create/example.test" {
+            if body_txt.contains("\"ttl\":\"600\"") && body_txt.contains("\"type\":\"TXT\"") {
+                log.with_mutex(|mut l: MockDnsProviderLog| { l.porkbun_created_ttl_600 = true })
+            }
+            let r = http.Response.bytes(200u16, std.bytes.of_str("{\"status\":\"SUCCESS\",\"id\":\"99901\"}"))
+                .with_content_type("application/json")
+            return http.Outcome.Reply(move r)
+        }
+        if method == "POST" && target == "/porkbun/dns/delete/example.test/99901" {
+            log.with_mutex(|mut l: MockDnsProviderLog| { l.porkbun_deleted = true })
+            let r = http.Response.bytes(200u16, std.bytes.of_str("{\"status\":\"SUCCESS\"}"))
+                .with_content_type("application/json")
+            return http.Outcome.Reply(move r)
+        }
+
+        // 2. Route53
+        if method == "POST" && target == "/r53/2013-04-01/hostedzone/Z12345/rrset/" {
+            let has_sigv4 = hdr_lower.contains("aws4-hmac-sha256 credential=akia-test/")
+                && hdr_lower.contains("/us-east-1/route53/aws4_request")
+                && hdr_lower.contains("x-amz-date:")
+            if has_sigv4 && body_txt.contains("<Action>UPSERT</Action>") {
+                log.with_mutex(|mut l: MockDnsProviderLog| { l.route53_upserted_sigv4 = true })
+            } else if has_sigv4 && body_txt.contains("<Action>DELETE</Action>") {
+                log.with_mutex(|mut l: MockDnsProviderLog| { l.route53_deleted_sigv4 = true })
+            }
+            let r = http.Response.bytes(200u16, std.bytes.of_str("<ChangeResourceRecordSetsResponse/>"))
+                .with_content_type("application/xml")
+            return http.Outcome.Reply(move r)
+        }
+
+        // 3. Azure DNS
+        if target.starts_with("/azure/subscriptions/sub1/resourceGroups/rg1/providers/Microsoft.Network/dnsZones/example.test/TXT/_acme-challenge.app") {
+            let has_bearer = hdr_lower.contains("bearer azure-tok")
+            if method == "PUT" && has_bearer && body_txt.contains("TXTRecords") {
+                log.with_mutex(|mut l: MockDnsProviderLog| { l.azure_put = true })
+            } else if method == "DELETE" && has_bearer {
+                log.with_mutex(|mut l: MockDnsProviderLog| { l.azure_deleted = true })
+            }
+            let r = http.Response.bytes(200u16, std.bytes.of_str("{}"))
+                .with_content_type("application/json")
+            return http.Outcome.Reply(move r)
+        }
+
+        // 4. Google Cloud DNS
+        if method == "POST" && target == "/gcp/projects/proj1/managedZones/mz1/changes" {
+            let has_bearer = hdr_lower.contains("bearer gcp-tok")
+            if has_bearer && body_txt.contains("\"additions\"") {
+                log.with_mutex(|mut l: MockDnsProviderLog| { l.gcp_added = true })
+            } else if has_bearer && body_txt.contains("\"deletions\"") {
+                log.with_mutex(|mut l: MockDnsProviderLog| { l.gcp_deleted = true })
+            }
+            let r = http.Response.bytes(200u16, std.bytes.of_str("{\"status\":\"done\"}"))
+                .with_content_type("application/json")
+            return http.Outcome.Reply(move r)
+        }
+
+        // 5. Httpreq
+        if method == "POST" && target == "/httpreq/present" {
+            if hdr_lower.contains("x-api-key: secret-httpreq-tok") && body_txt.contains("_acme-challenge.app.example.test.") {
+                log.with_mutex(|mut l: MockDnsProviderLog| { l.httpreq_presented = true })
+            }
+            let r = http.Response.bytes(200u16, std.bytes.of_str("{\"ok\":true}"))
+                .with_content_type("application/json")
+            return http.Outcome.Reply(move r)
+        }
+        if method == "POST" && target == "/httpreq/cleanup" {
+            if hdr_lower.contains("x-api-key: secret-httpreq-tok") {
+                log.with_mutex(|mut l: MockDnsProviderLog| { l.httpreq_cleaned = true })
+            }
+            let r = http.Response.bytes(200u16, std.bytes.of_str("{\"ok\":true}"))
+                .with_content_type("application/json")
+            return http.Outcome.Reply(move r)
+        }
+
+        let not_found = http.Response.bytes(404u16, std.bytes.of_str("not found"))
+        http.Outcome.Reply(move not_found)
+    }
+}
+
+priv fn run_mock_dns_providers_bg(
+    port_ch: std.sync.Channel<u16>,
+    move handle_slot: std.sync.Shared<std.sync.Mutex<Option<http.ServerHandle>>>,
+    move log: std.sync.Shared<std.sync.Mutex<MockDnsProviderLog>>,
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, http.WorkerLane, http.PipeLane } {
+    let bound_res = try http.BoundServer.bind(http.ServerConfig { drain_ms: 200u64 })
+    let .Ok((srv, handle)) = move bound_res else {
+        let _ = port_ch.send(0u16)
+        drop_acme_handle_slot(move handle_slot)
+        std.sync.Shared.release_mutex(move log)
+        return
+    }
+    let port = srv.port()
+    let h_share = handle.share()
+    handle_slot.with_mutex(|mut slot: Option<http.ServerHandle>| {
+        let prev = std.mem.replace(mut slot, Option<http.ServerHandle>.Some(move h_share))
+        if move prev is .Some(old) { old.release() }
+    })
+    let _ = port_ch.send(port)
+    provide { http.SseHub.None, http.Ticker.None, MockDnsProvidersExchange(log) } {
+        let _: Option<()> = try srv.run()
+    }
+    handle.release()
+    drop_acme_handle_slot(move handle_slot)
+    std.sync.Shared.release_mutex(move log)
+}
+
+test "dns01_porkbun_route53_azure_gcp_httpreq_present_and_cleanup" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let log = std.sync.Shared.new(std.sync.Mutex.new(MockDnsProviderLog {}))
+        let port_ch: std.sync.Channel<u16> = std.sync.Channel.new(1u64)
+        let handle_slot: std.sync.Shared<std.sync.Mutex<Option<http.ServerHandle>>> =
+            std.sync.Shared.new(std.sync.Mutex.new(Option<http.ServerHandle>.None))
+
+        scope {
+            let task = fork {
+                run_mock_dns_providers_bg(port_ch, handle_slot.share(), log.share())
+            }
+            let port = if (try port_ch.recv()) is .Ok(p) { p } else { 0u16 }
+            assert port > 0u16
+            let base = "http://127.0.0.1:${port}"
+            let domain = "app.example.test"
+            let fqdn = "_acme-challenge.app.example.test"
+            let txt = "challenge-txt-digest-123"
+
+            // 1. Porkbun (TTL 60 must be clamped to 600)
+            let pb = vaelway.core.DnsProviderConfig.Porkbun {
+                api_key: vaelway.core.SecretString.new("pk1_test"),
+                secret_api_key: vaelway.core.SecretString.new("sk1_test"),
+                zone: .Some("example.test"),
+                api_base_url: .Some("${base}/porkbun"),
+            }
+            let pb_tok = try dns01_present_record(pb, domain, fqdn, txt, 60u32)
+            assert pb_tok is .Ok(_)
+            if pb_tok is .Ok(t) {
+                assert t.ttl == 600u32
+                let cl = try dns01_cleanup_record(pb, t)
+                assert cl is .Ok(())
+            }
+
+            // 2. Route53 (AWS SigV4 + XML UPSERT/DELETE)
+            let r53 = vaelway.core.DnsProviderConfig.Route53 {
+                access_key_id: vaelway.core.SecretString.new("AKIA-TEST"),
+                secret_access_key: vaelway.core.SecretString.new("r53-secret"),
+                hosted_zone_id: .Some("Z12345"),
+                r#region: "us-east-1",
+                api_base_url: .Some("${base}/r53"),
+            }
+            let r53_tok = try dns01_present_record(r53, domain, fqdn, txt, 60u32)
+            assert r53_tok is .Ok(_)
+            if r53_tok is .Ok(t) {
+                let cl = try dns01_cleanup_record(r53, t)
+                assert cl is .Ok(())
+            }
+
+            // 3. Azure DNS (PUT / DELETE)
+            let az = vaelway.core.DnsProviderConfig.AzureDns {
+                subscription_id: "sub1",
+                resource_group: "rg1",
+                zone_name: "example.test",
+                access_token: .Some(vaelway.core.SecretString.new("azure-tok")),
+                api_base_url: .Some("${base}/azure"),
+            }
+            let az_tok = try dns01_present_record(az, domain, fqdn, txt, 60u32)
+            assert az_tok is .Ok(_)
+            if az_tok is .Ok(t) {
+                let cl = try dns01_cleanup_record(az, t)
+                assert cl is .Ok(())
+            }
+
+            // 4. Google Cloud DNS (additions / deletions)
+            let gcp = vaelway.core.DnsProviderConfig.GoogleCloudDns {
+                project: "proj1",
+                managed_zone: "mz1",
+                access_token: .Some(vaelway.core.SecretString.new("gcp-tok")),
+                api_base_url: .Some("${base}/gcp"),
+            }
+            let gcp_tok = try dns01_present_record(gcp, domain, fqdn, txt, 60u32)
+            assert gcp_tok is .Ok(_)
+            if gcp_tok is .Ok(t) {
+                let cl = try dns01_cleanup_record(gcp, t)
+                assert cl is .Ok(())
+            }
+
+            // 5. Httpreq (present / cleanup + custom auth header)
+            let hreq = vaelway.core.DnsProviderConfig.Httpreq {
+                endpoint: "${base}/httpreq",
+                auth_header: .Some("X-Api-Key"),
+                auth_token: .Some(vaelway.core.SecretString.new("secret-httpreq-tok")),
+                allow_insecure_http: true,
+                allow_private_ips: true,
+            }
+            let hr_tok = try dns01_present_record(hreq, domain, fqdn, txt, 60u32)
+            assert hr_tok is .Ok(_)
+            if hr_tok is .Ok(t) {
+                let cl = try dns01_cleanup_record(hreq, t)
+                assert cl is .Ok(())
+            }
+
+            let all_ok = log.with_mutex(|mut l: MockDnsProviderLog| -> bool {
+                l.porkbun_created_ttl_600
+                    && l.porkbun_deleted
+                    && l.route53_upserted_sigv4
+                    && l.route53_deleted_sigv4
+                    && l.azure_put
+                    && l.azure_deleted
+                    && l.gcp_added
+                    && l.gcp_deleted
+                    && l.httpreq_presented
+                    && l.httpreq_cleaned
+            })
+            assert all_ok
+
+            release_acme_server_handle(handle_slot)
+            let _ = task.join()
+            port_ch.release()
+            drop_acme_handle_slot(move handle_slot)
+            std.sync.Shared.release_mutex(move log)
+        }
+    }
+}

@@ -1,0 +1,765 @@
+namespace vaelway.tls
+
+/// State returned by `dns01_present_record` and passed to `dns01_cleanup_record`
+/// to guarantee deterministic cleanup of the created `_acme-challenge` TXT record.
+pub struct Dns01PresentToken {
+    pub domain: str
+    pub fqdn: str
+    pub txt_value: str
+    pub ttl: u32
+    pub zone: str = ""
+    pub record_id: str = ""
+    pub bearer_token: str = ""
+}
+
+priv fn hex_lower_bytes(bytes: [u8]) -> str {
+    let hex_chars = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(bytes.len * 2u64)
+    for i in 0u64..bytes.len {
+        let b = bytes[i]
+        out.push_byte(hex_chars.byte((b >> 4u8).to_u64()))
+        out.push_byte(hex_chars.byte((b & 0x0fu8).to_u64()))
+    }
+    if (try out.to_str()) is .Ok(s) { s } else { "" }
+}
+
+priv fn base64_std_encode(input: [u8]) -> str {
+    let alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+    let out = std.bytes.Bytes.with_capacity(((input.len + 2u64) / 3u64) * 4u64)
+    let i: u64 = 0u64
+    while i < input.len {
+        let b0 = input[i]
+        let has1 = i + 1u64 < input.len
+        let has2 = i + 2u64 < input.len
+        let b1: u8 = if has1 { input[i + 1u64] } else { 0u8 }
+        let b2: u8 = if has2 { input[i + 2u64] } else { 0u8 }
+        out.push_byte(alphabet.byte((b0 >> 2u8).to_u64()))
+        out.push_byte(alphabet.byte((((b0 & 0x03u8) << 4u8) | (b1 >> 4u8)).to_u64()))
+        if has1 {
+            out.push_byte(alphabet.byte((((b1 & 0x0fu8) << 2u8) | (b2 >> 6u8)).to_u64()))
+        } else {
+            out.push_byte('=')
+        }
+        if has2 {
+            out.push_byte(alphabet.byte((b2 & 0x3fu8).to_u64()))
+        } else {
+            out.push_byte('=')
+        }
+        i += 3u64
+    }
+    if (try out.to_str()) is .Ok(s) { s } else { "" }
+}
+
+priv fn strip_trailing_dot(s: str) -> str {
+    let t = s.trim()
+    if t.ends_with(".") && t.len() > 1u64 {
+        t[0u64..(t.len() - 1u64)].clone()
+    } else {
+        t
+    }
+}
+
+/// Computes the relative DNS record name of `fqdn` inside `zone` (e.g.
+/// `relative_record_name("_acme-challenge.sub.example.com", "example.com") == "_acme-challenge.sub"`).
+priv fn relative_record_name(fqdn: str, zone: str) -> str {
+    let f = vaelway.core.ascii_lower(strip_trailing_dot(fqdn))
+    let z = vaelway.core.ascii_lower(strip_trailing_dot(zone))
+    let suffix = ".${z}"
+    if f.ends_with(suffix) && f.len() > suffix.len() {
+        f[0u64..(f.len() - suffix.len())].clone()
+    } else if f == z {
+        "@"
+    } else {
+        f
+    }
+}
+
+/// Infers a 2-label apex zone (e.g. `example.com`) from `domain` when no explicit zone is configured.
+priv fn infer_apex_zone(domain: str) -> str {
+    let d = normalize_acme_domain(domain)
+    let parts = d.split(".")
+    if parts.len() >= 2u64 {
+        "${parts[parts.len() - 2u64]}.${parts[parts.len() - 1u64]}"
+    } else {
+        d
+    }
+}
+
+priv fn xml_escape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len() + 8u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '&' {
+            out.push_str("&amp;")
+        } else if b == '<' {
+            out.push_str("&lt;")
+        } else if b == '>' {
+            out.push_str("&gt;")
+        } else if b == '"' {
+            out.push_str("&quot;")
+        } else {
+            out.push_byte(b)
+        }
+        i += 1u64
+    }
+    if (try out.to_str()) is .Ok(res) { res } else { s.clone() }
+}
+
+priv fn amz_pad2(n: i64) -> str {
+    if n < 10i64 { "0${n}" } else { "${n}" }
+}
+
+priv fn amz_pad4(n: i64) -> str {
+    if n < 10i64 { "000${n}" }
+    else if n < 100i64 { "00${n}" }
+    else if n < 1000i64 { "0${n}" }
+    else { "${n}" }
+}
+
+/// Formats a Unix epoch timestamp into AWS SigV4 `(amz_date, date_stamp)`
+/// (`YYYYMMDDTHHMMSSZ`, `YYYYMMDD`).
+priv fn format_amz_timestamps(unix_secs: i64) -> (str, str) {
+    let secs = if unix_secs < 0i64 { 0i64 } else { unix_secs }
+    let days = secs / 86_400i64
+    let rem = secs % 86_400i64
+    let hour = rem / 3_600i64
+    let minute = (rem % 3_600i64) / 60i64
+    let second = rem % 60i64
+    // Howard Hinnant civil-from-days algorithm
+    let z = days + 719_468i64
+    let era = if z >= 0i64 { z / 146_097i64 } else { (z - 146_096i64) / 146_097i64 }
+    let doe = z - era * 146_097i64
+    let yoe = (doe - doe / 1_460i64 + doe / 36_524i64 - doe / 146_096i64) / 365i64
+    let y = yoe + era * 400i64
+    let doy = doe - (365i64 * yoe + yoe / 4i64 - yoe / 100i64)
+    let mp = (5i64 * doy + 2i64) / 153i64
+    let d = doy - (153i64 * mp + 2i64) / 5i64 + 1i64
+    let m = if mp < 10i64 { mp + 3i64 } else { mp - 9i64 }
+    let year = if m <= 2i64 { y + 1i64 } else { y }
+    let date_stamp = "${amz_pad4(year)}${amz_pad2(m)}${amz_pad2(d)}"
+    let amz_date = "${date_stamp}T${amz_pad2(hour)}${amz_pad2(minute)}${amz_pad2(second)}Z"
+    (amz_date, date_stamp)
+}
+
+priv fn hmac_sha256_raw(key: [u8], msg: [u8]) -> [u8; 32] {
+    let mac = std.crypto.HmacSha256.new(key)
+    mac.update(msg)
+    mac.finish()
+}
+
+/// Extracts `host[:port]` authority from an `http://` or `https://` URL.
+priv fn url_authority(url: str) -> str {
+    let rest = if url.starts_with("https://") {
+        url[8u64..url.len()].clone()
+    } else if url.starts_with("http://") {
+        url[7u64..url.len()].clone()
+    } else {
+        url.clone()
+    }
+    if (try rest.find("/")) is .Ok(idx) {
+        rest[0u64..idx].clone()
+    } else {
+        rest
+    }
+}
+
+/// Computes AWS Signature Version 4 headers (`Authorization`, `x-amz-date`) for Route53.
+pub fn compute_route53_sigv4_authorization(
+    access_key_id: str,
+    secret_access_key: str,
+    session_token: Option<str>,
+    r#region: str,
+    host: str,
+    canonical_uri: str,
+    payload: str,
+    unix_secs: i64,
+) -> (str, str) {
+    let (amz_date, date_stamp) = format_amz_timestamps(unix_secs)
+    let payload_hash = hex_lower_bytes(std.crypto.sha256(std.bytes.of_str(payload).view_of()))
+    let (canon_hdrs, signed_hdrs) = match session_token {
+        .Some(st) if !st.is_empty() => (
+            "host:${host}\nx-amz-date:${amz_date}\nx-amz-security-token:${st}\n",
+            "host;x-amz-date;x-amz-security-token",
+        )
+        _ => (
+            "host:${host}\nx-amz-date:${amz_date}\n",
+            "host;x-amz-date",
+        )
+    }
+    let canon_req = "POST\n${canonical_uri}\n\n${canon_hdrs}\n${signed_hdrs}\n${payload_hash}"
+    let canon_hash = hex_lower_bytes(std.crypto.sha256(std.bytes.of_str(canon_req).view_of()))
+    let scope = "${date_stamp}/${r#region}/route53/aws4_request"
+    let string_to_sign = "AWS4-HMAC-SHA256\n${amz_date}\n${scope}\n${canon_hash}"
+
+    let k_secret = std.bytes.of_str("AWS4${secret_access_key}")
+    let k_date = hmac_sha256_raw(k_secret.view_of(), std.bytes.of_str(date_stamp).view_of())
+    let k_region = hmac_sha256_raw(k_date, std.bytes.of_str(r#region).view_of())
+    let k_service = hmac_sha256_raw(k_region, std.bytes.of_str("route53").view_of())
+    let k_signing = hmac_sha256_raw(k_service, std.bytes.of_str("aws4_request").view_of())
+    let sig_hex = hex_lower_bytes(hmac_sha256_raw(k_signing, std.bytes.of_str(string_to_sign).view_of()))
+    let auth = "AWS4-HMAC-SHA256 Credential=${access_key_id}/${scope}, SignedHeaders=${signed_hdrs}, Signature=${sig_hex}"
+    (auth, amz_date)
+}
+
+priv fn route53_change_rrset(
+    access_key_id: str,
+    secret_access_key: str,
+    session_token: Option<str>,
+    hosted_zone_id: str,
+    r#region: str,
+    api_base_url: Option<str>,
+    action: str,
+    fqdn: str,
+    txt_value: str,
+    ttl: u32,
+) needs { std.sys.Clock, http.Client } fails { vaelway.core.VaelwayError } {
+    if hosted_zone_id.trim().is_empty() {
+        fail vaelway.core.VaelwayError.Tls("Route53 DNS-01 requires hosted_zone_id")
+    }
+    let base = match api_base_url {
+        .Some(u) if !u.trim().is_empty() => trim_trailing_slash(u)
+        _ => "https://route53.amazonaws.com"
+    }
+    let eff_region = if r#region.trim().is_empty() { "us-east-1" } else { r#region.trim() }
+    let zone_clean = if hosted_zone_id.starts_with("/hostedzone/") {
+        hosted_zone_id[12u64..hosted_zone_id.len()].clone()
+    } else {
+        hosted_zone_id.trim()
+    }
+    let uri = "/2013-04-01/hostedzone/${zone_clean}/rrset/"
+    let url = "${base}${uri}"
+    let host = url_authority(base)
+    let eff_ttl = if ttl == 0u32 { 60u32 } else { ttl }
+    let fqdn_dot = "${strip_trailing_dot(fqdn)}."
+    let xml = "<?xml version=\"1.0\" encoding=\"UTF-8\"?><ChangeResourceRecordSetsRequest xmlns=\"https://route53.amazonaws.com/doc/2013-04-01/\"><ChangeBatch><Changes><Change><Action>${action}</Action><ResourceRecordSet><Name>${xml_escape(fqdn_dot)}</Name><Type>TXT</Type><TTL>${eff_ttl}</TTL><ResourceRecords><ResourceRecord><Value>&quot;${xml_escape(txt_value)}&quot;</Value></ResourceRecord></ResourceRecords></ResourceRecordSet></Change></Changes></ChangeBatch></ChangeResourceRecordSetsRequest>"
+
+    let now_secs = std.sys.Clock.wall().ns / 1_000_000_000i64
+    let (auth_hdr, amz_date) = compute_route53_sigv4_authorization(
+        access_key_id,
+        secret_access_key,
+        session_token,
+        eff_region,
+        host,
+        uri,
+        xml,
+        now_secs,
+    )
+    let req = http.ClientRequest.new(http.Method.Post, url)
+    req.timeout = http.ClientTimeout {
+        connect_ms: 10_000u64,
+        headers_ms: 20_000u64,
+        idle_ms: 20_000u64,
+        total_ms: 30_000u64,
+    }
+    let _ = try req.headers.set("content-type", "application/xml")
+    let _ = try req.headers.set("x-amz-date", amz_date)
+    let _ = try req.headers.set("authorization", auth_hdr)
+    if session_token is .Some(st) {
+        if !st.is_empty() {
+            let _ = try req.headers.set("x-amz-security-token", st)
+        }
+    }
+    req.body = http.ClientBody.Bytes { data: std.bytes.of_str(xml) }
+    let resp = http.Client.execute(req) catch {
+        err => fail vaelway.core.VaelwayError.Tls("Route53 ${action} request failed: ${err.describe()}")
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail vaelway.core.VaelwayError.Tls("Route53 ${action} failed with HTTP ${resp.status}")
+    }
+}
+
+priv fn azure_acquire_token(
+    tenant_id: Option<str>,
+    client_id: Option<str>,
+    client_secret: Option<vaelway.core.SecretString>,
+    access_token: Option<vaelway.core.SecretString>,
+    token_base_url: Option<str>,
+) -> str needs { http.Client } fails { vaelway.core.VaelwayError } {
+    if access_token is .Some(tok) {
+        if !tok.expose().trim().is_empty() {
+            return tok.expose().trim()
+        }
+    }
+    let .Some(tid) = tenant_id else {
+        fail vaelway.core.VaelwayError.Tls("Azure DNS requires access_token or tenant_id+client_id+client_secret")
+    }
+    let .Some(cid) = client_id else {
+        fail vaelway.core.VaelwayError.Tls("Azure DNS requires client_id for OAuth2 token acquisition")
+    }
+    let .Some(csec) = client_secret else {
+        fail vaelway.core.VaelwayError.Tls("Azure DNS requires client_secret for OAuth2 token acquisition")
+    }
+    let tbase = match token_base_url {
+        .Some(u) if !u.trim().is_empty() => trim_trailing_slash(u)
+        _ => "https://login.microsoftonline.com"
+    }
+    let url = "${tbase}/${tid.trim()}/oauth2/v2.0/token"
+    let form = "grant_type=client_credentials&client_id=${cid.trim()}&client_secret=${csec.expose().trim()}&scope=https%3A%2F%2Fmanagement.azure.com%2F.default"
+    let req = http.ClientRequest.new(http.Method.Post, url)
+    req.timeout = http.ClientTimeout {
+        connect_ms: 10_000u64,
+        headers_ms: 15_000u64,
+        idle_ms: 15_000u64,
+        total_ms: 20_000u64,
+    }
+    let _ = try req.headers.set("content-type", "application/x-www-form-urlencoded")
+    req.body = http.ClientBody.Bytes { data: std.bytes.of_str(form) }
+    let resp = http.Client.execute(req) catch {
+        err => fail vaelway.core.VaelwayError.Tls("Azure DNS OAuth2 token request failed: ${err.describe()}")
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail vaelway.core.VaelwayError.Tls("Azure DNS OAuth2 token returned HTTP ${resp.status}")
+    }
+    let cur = std.json.Cursor.new(resp.body.view_of())
+    match (try cur.opt_str("access_token")) {
+        .Ok(.Some(t)) if !t.is_empty() => t
+        _ => fail vaelway.core.VaelwayError.Tls("Azure DNS OAuth2 response missing access_token")
+    }
+}
+
+priv fn httpreq_call(
+    url: str,
+    auth_header: Option<str>,
+    auth_token: Option<vaelway.core.SecretString>,
+    username: Option<str>,
+    password: Option<vaelway.core.SecretString>,
+    headers: Map<str, vaelway.core.SecretString>,
+    allow_insecure_http: bool,
+    timeout_ms: u64,
+    fqdn: str,
+    txt_value: str,
+    ttl: u32,
+) needs { http.Client } fails { vaelway.core.VaelwayError } {
+    if !allow_insecure_http && url.starts_with("http://") {
+        fail vaelway.core.VaelwayError.Tls("Httpreq DNS-01 refuses insecure http:// URL without allow_insecure_http = true")
+    }
+    let t_ms = if timeout_ms == 0u64 { 15_000u64 } else { timeout_ms }
+    let req = http.ClientRequest.new(http.Method.Post, url)
+    req.timeout = http.ClientTimeout {
+        connect_ms: if t_ms < 10_000u64 { t_ms } else { 10_000u64 },
+        headers_ms: t_ms,
+        idle_ms: t_ms,
+        total_ms: t_ms,
+    }
+    let _ = try req.headers.set("content-type", "application/json")
+    if auth_token is .Some(tok) {
+        if !tok.expose().is_empty() {
+            match auth_header {
+                .Some(h) if !h.trim().is_empty() => {
+                    let _ = try req.headers.set(h.trim(), tok.expose())
+                }
+                _ => {
+                    let _ = try req.headers.set("authorization", "Bearer ${tok.expose()}")
+                }
+            }
+        }
+    } else if username is .Some(u) {
+        if password is .Some(p) {
+            let b64 = base64_std_encode(std.bytes.of_str("${u}:${p.expose()}").view_of())
+            let _ = try req.headers.set("authorization", "Basic ${b64}")
+        }
+    }
+    let hkeys = headers.keys_view()
+    for i in 0u64..hkeys.len() {
+        let k = hkeys[i]
+        if headers.get_view(k) is .Some(sv) {
+            let _ = try req.headers.set(k, sv.expose())
+        }
+    }
+    let fqdn_dot = "${strip_trailing_dot(fqdn)}."
+    let body = "{\"fqdn\":\"${json_escape_str(fqdn_dot)}\",\"value\":\"${json_escape_str(txt_value)}\",\"ttl\":${ttl}}"
+    req.body = http.ClientBody.Bytes { data: std.bytes.of_str(body) }
+    let resp = http.Client.execute(req) catch {
+        err => fail vaelway.core.VaelwayError.Tls("Httpreq DNS-01 request to '${url}' failed: ${err.describe()}")
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail vaelway.core.VaelwayError.Tls("Httpreq DNS-01 '${url}' returned HTTP ${resp.status}")
+    }
+}
+
+priv fn exec_dns_hook(
+    program: str,
+    base_args: Vec<str>,
+    timeout_ms: u64,
+    env_allowlist: Vec<str>,
+    extra_env: Map<str, vaelway.core.SecretString>,
+    action: str,
+    fqdn: str,
+    txt_value: str,
+) needs { std.sys.Process } fails { vaelway.core.VaelwayError } {
+    let args: Vec<str> = []
+    for a in base_args {
+        args.push(a.clone())
+    }
+    args.push(action.clone())
+    args.push(fqdn.clone())
+    args.push(txt_value.clone())
+
+    let env_entries: Vec<str> = []
+    let _ = env_allowlist.len()
+    let ekeys = extra_env.keys_view()
+    for i in 0u64..ekeys.len() {
+        let k = ekeys[i]
+        if extra_env.get_view(k) is .Some(sv) {
+            env_entries.push("${k}=${sv.expose()}")
+        }
+    }
+    let t_ns = if timeout_ms == 0u64 { 30_000_000_000u64 } else { timeout_ms * 1_000_000u64 }
+    let cmd = std.sys.Command {
+        program: program.clone(),
+        args,
+        cwd: "",
+        env: .Some(env_entries),
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Capture,
+        timeout_ns: t_ns,
+    }
+    let out = std.sys.Process.run_status(cmd) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("Exec DNS-01 hook '${program}' failed to run")
+    }
+    if out.timed_out {
+        fail vaelway.core.VaelwayError.Tls("Exec DNS-01 hook '${program}' timed out")
+    }
+    match out.status {
+        .Code(0u8) => ()
+        _ => fail vaelway.core.VaelwayError.Tls("Exec DNS-01 hook '${program}' (${action}) exited non-zero")
+    }
+}
+
+/// Presents an ACME DNS-01 `_acme-challenge` TXT record via any configured `DnsProviderConfig`.
+pub fn dns01_present_record(
+    provider: vaelway.core.DnsProviderConfig,
+    domain: str,
+    fqdn: str,
+    txt_value: str,
+    ttl: u32,
+) -> Dns01PresentToken needs { std.sys.Clock, std.sys.Process, http.Client } fails { vaelway.core.VaelwayError } {
+    let eff_ttl = if ttl == 0u32 { 60u32 } else { ttl }
+    match provider {
+        .Cloudflare { api_token, zone_id, api_base_url } => {
+            let client = CloudflareDnsClient.new(api_token.clone_secret(), zone_id.clone(), api_base_url.clone())
+            let zid = client.find_zone_id(domain)?
+            let rid = client.create_txt_record(zid, fqdn, txt_value, eff_ttl)?
+            Dns01PresentToken {
+                domain: domain.clone(),
+                fqdn: fqdn.clone(),
+                txt_value: txt_value.clone(),
+                ttl: eff_ttl,
+                zone: zid,
+                record_id: rid,
+            }
+        }
+        .Porkbun { api_key, secret_api_key, zone, api_base_url } => {
+            let base = match api_base_url {
+                .Some(u) if !u.trim().is_empty() => trim_trailing_slash(u)
+                _ => "https://api.porkbun.com/api/json/v3"
+            }
+            let z = match zone {
+                .Some(zv) if !zv.trim().is_empty() => zv.trim()
+                _ => infer_apex_zone(domain)
+            }
+            // Invariant (AGENTS.md): Porkbun TTL is clamped to 600.
+            let pb_ttl: u32 = if eff_ttl < 600u32 { 600u32 } else { eff_ttl }
+            let rel_name = relative_record_name(fqdn, z)
+            let url = "${base}/dns/create/${z}"
+            let ak = json_escape_str(api_key.expose().to_owned())
+            let sak = json_escape_str(secret_api_key.expose().to_owned())
+            let body = "{\"apikey\":\"${ak}\",\"secretapikey\":\"${sak}\",\"name\":\"${json_escape_str(rel_name)}\",\"type\":\"TXT\",\"content\":\"${json_escape_str(txt_value)}\",\"ttl\":\"${pb_ttl}\"}"
+            let req = http.ClientRequest.new(http.Method.Post, url)
+            req.timeout = http.ClientTimeout { connect_ms: 10_000u64, headers_ms: 20_000u64, idle_ms: 20_000u64, total_ms: 30_000u64 }
+            let _ = try req.headers.set("content-type", "application/json")
+            req.body = http.ClientBody.Bytes { data: std.bytes.of_str(body) }
+            let resp = http.Client.execute(req) catch {
+                err => fail vaelway.core.VaelwayError.Tls("Porkbun create TXT failed: ${err.describe()}")
+            }
+            if resp.status < 200u16 || resp.status >= 300u16 {
+                fail vaelway.core.VaelwayError.Tls("Porkbun create TXT returned HTTP ${resp.status}")
+            }
+            let cur = std.json.Cursor.new(resp.body.view_of())
+            let rid = if (try cur.opt_str("id")) is .Ok(.Some(s)) && !s.is_empty() {
+                s
+            } else {
+                let cur2 = std.json.Cursor.new(resp.body.view_of())
+                if (try cur2.opt_i64("id")) is .Ok(.Some(n)) {
+                    "${n}"
+                } else {
+                    fail vaelway.core.VaelwayError.Tls("Porkbun create TXT response missing record id")
+                }
+            }
+            Dns01PresentToken {
+                domain: domain.clone(),
+                fqdn: fqdn.clone(),
+                txt_value: txt_value.clone(),
+                ttl: pb_ttl,
+                zone: z,
+                record_id: rid,
+            }
+        }
+        .Route53 { access_key_id, secret_access_key, session_token, hosted_zone_id, r#region, api_base_url } => {
+            let hz = match hosted_zone_id {
+                .Some(h) => h.clone()
+                .None => ""
+            }
+            let st_opt: Option<str> = match session_token {
+                .Some(s) => .Some(s.expose().to_owned())
+                .None => .None
+            }
+            route53_change_rrset(
+                access_key_id.expose(),
+                secret_access_key.expose(),
+                st_opt,
+                hz,
+                r#region,
+                api_base_url,
+                "UPSERT",
+                fqdn,
+                txt_value,
+                eff_ttl,
+            )?
+            Dns01PresentToken {
+                domain: domain.clone(),
+                fqdn: fqdn.clone(),
+                txt_value: txt_value.clone(),
+                ttl: eff_ttl,
+                zone: hz,
+            }
+        }
+        .AzureDns { subscription_id, resource_group, zone_name, tenant_id, client_id, client_secret, access_token, api_base_url, token_base_url } => {
+            let bearer = azure_acquire_token(tenant_id, client_id, client_secret, access_token, token_base_url)?
+            let base = match api_base_url {
+                .Some(u) if !u.trim().is_empty() => trim_trailing_slash(u)
+                _ => "https://management.azure.com"
+            }
+            let rel_name = relative_record_name(fqdn, zone_name)
+            let url = "${base}/subscriptions/${subscription_id}/resourceGroups/${resource_group}/providers/Microsoft.Network/dnsZones/${zone_name}/TXT/${rel_name}?api-version=2018-05-01"
+            let body = "{\"properties\":{\"TTL\":${eff_ttl},\"TXTRecords\":[{\"value\":[\"${json_escape_str(txt_value)}\"]}]}}"
+            let req = http.ClientRequest.new(http.Method.Put, url)
+            req.timeout = http.ClientTimeout { connect_ms: 10_000u64, headers_ms: 20_000u64, idle_ms: 20_000u64, total_ms: 30_000u64 }
+            let _ = try req.headers.set("authorization", "Bearer ${bearer}")
+            let _ = try req.headers.set("content-type", "application/json")
+            req.body = http.ClientBody.Bytes { data: std.bytes.of_str(body) }
+            let resp = http.Client.execute(req) catch {
+                err => fail vaelway.core.VaelwayError.Tls("Azure DNS PUT TXT failed: ${err.describe()}")
+            }
+            if resp.status < 200u16 || resp.status >= 300u16 {
+                fail vaelway.core.VaelwayError.Tls("Azure DNS PUT TXT returned HTTP ${resp.status}")
+            }
+            Dns01PresentToken {
+                domain: domain.clone(),
+                fqdn: fqdn.clone(),
+                txt_value: txt_value.clone(),
+                ttl: eff_ttl,
+                zone: zone_name.clone(),
+                record_id: rel_name,
+                bearer_token: bearer,
+            }
+        }
+        .GoogleCloudDns { project, managed_zone, access_token, api_base_url, .. } => {
+            let .Some(tok) = access_token else {
+                fail vaelway.core.VaelwayError.Tls("Google Cloud DNS requires access_token")
+            }
+            let bearer = tok.expose().trim()
+            if bearer.is_empty() {
+                fail vaelway.core.VaelwayError.Tls("Google Cloud DNS access_token must not be empty")
+            }
+            let base = match api_base_url {
+                .Some(u) if !u.trim().is_empty() => trim_trailing_slash(u)
+                _ => "https://dns.googleapis.com/dns/v1"
+            }
+            let url = "${base}/projects/${project}/managedZones/${managed_zone}/changes"
+            let fqdn_dot = "${strip_trailing_dot(fqdn)}."
+            let body = "{\"additions\":[{\"name\":\"${json_escape_str(fqdn_dot)}\",\"type\":\"TXT\",\"ttl\":${eff_ttl},\"rrdatas\":[\"\\\"${json_escape_str(txt_value)}\\\"\"]}]}"
+            let req = http.ClientRequest.new(http.Method.Post, url)
+            req.timeout = http.ClientTimeout { connect_ms: 10_000u64, headers_ms: 20_000u64, idle_ms: 20_000u64, total_ms: 30_000u64 }
+            let _ = try req.headers.set("authorization", "Bearer ${bearer}")
+            let _ = try req.headers.set("content-type", "application/json")
+            req.body = http.ClientBody.Bytes { data: std.bytes.of_str(body) }
+            let resp = http.Client.execute(req) catch {
+                err => fail vaelway.core.VaelwayError.Tls("Google Cloud DNS additions failed: ${err.describe()}")
+            }
+            if resp.status < 200u16 || resp.status >= 300u16 {
+                fail vaelway.core.VaelwayError.Tls("Google Cloud DNS additions returned HTTP ${resp.status}")
+            }
+            Dns01PresentToken {
+                domain: domain.clone(),
+                fqdn: fqdn.clone(),
+                txt_value: txt_value.clone(),
+                ttl: eff_ttl,
+                zone: managed_zone.clone(),
+                bearer_token: bearer,
+            }
+        }
+        .Httpreq { endpoint, present_url, auth_header, auth_token, username, password, headers, allow_insecure_http, timeout, .. } => {
+            let url = match present_url {
+                .Some(u) if !u.trim().is_empty() => u.trim()
+                _ => "${trim_trailing_slash(endpoint)}/present"
+            }
+            httpreq_call(
+                url,
+                auth_header,
+                auth_token,
+                username,
+                password,
+                headers,
+                allow_insecure_http,
+                timeout.millis,
+                fqdn,
+                txt_value,
+                eff_ttl,
+            )?
+            Dns01PresentToken {
+                domain: domain.clone(),
+                fqdn: fqdn.clone(),
+                txt_value: txt_value.clone(),
+                ttl: eff_ttl,
+            }
+        }
+        .Exec { program, args, timeout, env_allowlist, env } => {
+            exec_dns_hook(program, args, timeout.millis, env_allowlist, env, "present", fqdn, txt_value)?
+            Dns01PresentToken {
+                domain: domain.clone(),
+                fqdn: fqdn.clone(),
+                txt_value: txt_value.clone(),
+                ttl: eff_ttl,
+            }
+        }
+    }
+}
+
+/// Cleans up an ACME DNS-01 `_acme-challenge` TXT record previously presented via `dns01_present_record`.
+pub fn dns01_cleanup_record(
+    provider: vaelway.core.DnsProviderConfig,
+    tok: Dns01PresentToken,
+) needs { std.sys.Clock, std.sys.Process, http.Client } fails { vaelway.core.VaelwayError } {
+    match provider {
+        .Cloudflare { api_token, zone_id, api_base_url } => {
+            let client = CloudflareDnsClient.new(api_token.clone_secret(), zone_id.clone(), api_base_url.clone())
+            client.delete_txt_record(tok.zone, tok.record_id)?
+        }
+        .Porkbun { api_key, secret_api_key, api_base_url, .. } => {
+            let base = match api_base_url {
+                .Some(u) if !u.trim().is_empty() => trim_trailing_slash(u)
+                _ => "https://api.porkbun.com/api/json/v3"
+            }
+            let url = "${base}/dns/delete/${tok.zone}/${tok.record_id}"
+            let ak = json_escape_str(api_key.expose().to_owned())
+            let sak = json_escape_str(secret_api_key.expose().to_owned())
+            let body = "{\"apikey\":\"${ak}\",\"secretapikey\":\"${sak}\"}"
+            let req = http.ClientRequest.new(http.Method.Post, url)
+            req.timeout = http.ClientTimeout { connect_ms: 10_000u64, headers_ms: 20_000u64, idle_ms: 20_000u64, total_ms: 30_000u64 }
+            let _ = try req.headers.set("content-type", "application/json")
+            req.body = http.ClientBody.Bytes { data: std.bytes.of_str(body) }
+            let resp = http.Client.execute(req) catch {
+                err => fail vaelway.core.VaelwayError.Tls("Porkbun delete TXT failed: ${err.describe()}")
+            }
+            if resp.status < 200u16 || resp.status >= 300u16 {
+                fail vaelway.core.VaelwayError.Tls("Porkbun delete TXT returned HTTP ${resp.status}")
+            }
+        }
+        .Route53 { access_key_id, secret_access_key, session_token, hosted_zone_id, r#region, api_base_url } => {
+            let hz = if !tok.zone.is_empty() {
+                tok.zone.clone()
+            } else {
+                match hosted_zone_id {
+                    .Some(h) => h.clone()
+                    .None => ""
+                }
+            }
+            let st_opt: Option<str> = match session_token {
+                .Some(s) => .Some(s.expose().to_owned())
+                .None => .None
+            }
+            route53_change_rrset(
+                access_key_id.expose(),
+                secret_access_key.expose(),
+                st_opt,
+                hz,
+                r#region,
+                api_base_url,
+                "DELETE",
+                tok.fqdn,
+                tok.txt_value,
+                tok.ttl,
+            )?
+        }
+        .AzureDns { subscription_id, resource_group, zone_name, api_base_url, .. } => {
+            let base = match api_base_url {
+                .Some(u) if !u.trim().is_empty() => trim_trailing_slash(u)
+                _ => "https://management.azure.com"
+            }
+            let rel_name = if !tok.record_id.is_empty() { tok.record_id } else { relative_record_name(tok.fqdn, zone_name) }
+            let url = "${base}/subscriptions/${subscription_id}/resourceGroups/${resource_group}/providers/Microsoft.Network/dnsZones/${zone_name}/TXT/${rel_name}?api-version=2018-05-01"
+            let req = http.ClientRequest.new(http.Method.Delete, url)
+            req.timeout = http.ClientTimeout { connect_ms: 10_000u64, headers_ms: 20_000u64, idle_ms: 20_000u64, total_ms: 30_000u64 }
+            let _ = try req.headers.set("authorization", "Bearer ${tok.bearer_token}")
+            let resp = http.Client.execute(req) catch {
+                err => fail vaelway.core.VaelwayError.Tls("Azure DNS DELETE TXT failed: ${err.describe()}")
+            }
+            if resp.status < 200u16 || resp.status >= 300u16 {
+                fail vaelway.core.VaelwayError.Tls("Azure DNS DELETE TXT returned HTTP ${resp.status}")
+            }
+        }
+        .GoogleCloudDns { project, managed_zone, api_base_url, .. } => {
+            let base = match api_base_url {
+                .Some(u) if !u.trim().is_empty() => trim_trailing_slash(u)
+                _ => "https://dns.googleapis.com/dns/v1"
+            }
+            let url = "${base}/projects/${project}/managedZones/${managed_zone}/changes"
+            let fqdn_dot = "${strip_trailing_dot(tok.fqdn)}."
+            let body = "{\"deletions\":[{\"name\":\"${json_escape_str(fqdn_dot)}\",\"type\":\"TXT\",\"ttl\":${tok.ttl},\"rrdatas\":[\"\\\"${json_escape_str(tok.txt_value)}\\\"\"]}]}"
+            let req = http.ClientRequest.new(http.Method.Post, url)
+            req.timeout = http.ClientTimeout { connect_ms: 10_000u64, headers_ms: 20_000u64, idle_ms: 20_000u64, total_ms: 30_000u64 }
+            let _ = try req.headers.set("authorization", "Bearer ${tok.bearer_token}")
+            let _ = try req.headers.set("content-type", "application/json")
+            req.body = http.ClientBody.Bytes { data: std.bytes.of_str(body) }
+            let resp = http.Client.execute(req) catch {
+                err => fail vaelway.core.VaelwayError.Tls("Google Cloud DNS deletions failed: ${err.describe()}")
+            }
+            if resp.status < 200u16 || resp.status >= 300u16 {
+                fail vaelway.core.VaelwayError.Tls("Google Cloud DNS deletions returned HTTP ${resp.status}")
+            }
+        }
+        .Httpreq { endpoint, cleanup_url, auth_header, auth_token, username, password, headers, allow_insecure_http, timeout, .. } => {
+            let url = match cleanup_url {
+                .Some(u) if !u.trim().is_empty() => u.trim()
+                _ => "${trim_trailing_slash(endpoint)}/cleanup"
+            }
+            httpreq_call(
+                url,
+                auth_header,
+                auth_token,
+                username,
+                password,
+                headers,
+                allow_insecure_http,
+                timeout.millis,
+                tok.fqdn,
+                tok.txt_value,
+                tok.ttl,
+            )?
+        }
+        .Exec { program, args, timeout, env_allowlist, env } => {
+            exec_dns_hook(program, args, timeout.millis, env_allowlist, env, "cleanup", tok.fqdn, tok.txt_value)?
+        }
+    }
+}
+
+/// Returns `true` when `provider` configures an explicit `http://` endpoint or allows insecure HTTP.
+pub fn dns_provider_uses_local_http(provider: vaelway.core.DnsProviderConfig) -> bool {
+    match provider {
+        .Cloudflare { api_base_url, .. } => (api_base_url ?? "").starts_with("http://")
+        .Porkbun { api_base_url, .. } => (api_base_url ?? "").starts_with("http://")
+        .Route53 { api_base_url, .. } => (api_base_url ?? "").starts_with("http://")
+        .AzureDns { api_base_url, token_base_url, .. } =>
+            (api_base_url ?? "").starts_with("http://") || (token_base_url ?? "").starts_with("http://")
+        .GoogleCloudDns { api_base_url, token_url, .. } =>
+            (api_base_url ?? "").starts_with("http://") || (token_url ?? "").starts_with("http://")
+        .Httpreq { endpoint, present_url, cleanup_url, allow_insecure_http, .. } =>
+            allow_insecure_http
+                || endpoint.starts_with("http://")
+                || (present_url ?? "").starts_with("http://")
+                || (cleanup_url ?? "").starts_with("http://")
+        .Exec { .. } => false
+    }
+}

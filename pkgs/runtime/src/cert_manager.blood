@@ -184,9 +184,11 @@ priv fn find_cert_for_domain(
     })
 }
 
-/// Performs one ACME DNS-01 (Cloudflare) issuance/renewal pass for all configured `acme.domains`
-/// whose certificates are missing or expiring within `acme.renew_before_days`.
-/// Persists issued certs to `FileCertStore` and atomically swaps `TlsServer` in `SharedRuntime`.
+/// Performs one ACME DNS-01 issuance/renewal pass for all configured `acme.domains`
+/// whose certificates are missing or expiring within `acme.renew_before_days`, dispatching
+/// across all 7 built-in DNS-01 providers (Cloudflare, Porkbun, Route53, Azure DNS,
+/// Google Cloud DNS, Httpreq, and Exec).
+/// Persists issued certs to `FileCertStore` and atomically swaps the `TlsServer` pool.
 pub fn sync_acme_once(
     rt: SharedRuntime,
     cfg: vaelway.core.VaelwayConfig,
@@ -195,6 +197,7 @@ pub fn sync_acme_once(
     std.sys.Net,
     std.sys.Clock,
     std.sys.Poll,
+    std.sys.Process,
     std.sys.Random,
     std.sys.TlsRoots,
     http.HostLookup,
@@ -207,14 +210,6 @@ pub fn sync_acme_once(
     }
     let .Some(dns_cfg) = cfg.acme.dns else {
         fail vaelway.core.VaelwayError.Tls("ACME dns-01 enabled without acme.dns configuration")
-    }
-    let cf_client = match dns_cfg.provider {
-        .Cloudflare { api_token, zone_id, api_base_url } => {
-            vaelway.tls.CloudflareDnsClient.new(api_token.clone_secret(), zone_id.clone(), api_base_url.clone())
-        }
-        other => {
-            fail vaelway.core.VaelwayError.Tls("ACME live DNS-01 provider '${other.provider_name()}' is not yet wired in cert_manager")
-        }
     }
 
     let now_secs = std.sys.Clock.wall().ns / 1_000_000_000i64
@@ -229,11 +224,11 @@ pub fn sync_acme_once(
         return 0u64
     }
 
-    let rec = vaelway.tls.issue_acme_dns01_cert_live(
+    let rec = vaelway.tls.issue_acme_dns01_cert_with_provider_live(
         cfg.acme.directory_url,
         cfg.acme.email,
         due_domains,
-        cf_client,
+        dns_cfg.provider,
         dns_cfg.ttl,
         dns_cfg.propagation_delay.millis,
     )?
@@ -267,6 +262,7 @@ pub fn run_acme_renewal_loop(
     std.sys.Net,
     std.sys.Clock,
     std.sys.Poll,
+    std.sys.Process,
     std.sys.Random,
     std.sys.TlsRoots,
     http.HostLookup,

@@ -703,3 +703,294 @@ pub fn issue_acme_dns01_cert_live(
         )?
     }
 }
+
+/// Validates one ACME authorization via any `DnsProviderConfig` with guaranteed TXT record
+/// cleanup on success, `"invalid"` failure, or any error.
+priv fn complete_authz_dns01_provider(
+    acct: AcmeAccountKey,
+    new_nonce_url: str,
+    mut nonce: str,
+    kid: str,
+    authz_url: str,
+    provider: vaelway.core.DnsProviderConfig,
+    ttl: u32,
+    propagation_delay_ms: u64,
+    poll_interval_ms: u64,
+    max_polls: u32,
+) needs { std.sys.Clock, std.sys.Poll, std.sys.Process, http.Client } fails { vaelway.core.VaelwayError } {
+    let authz_resp = acme_post_jws(acct, new_nonce_url, mut nonce, authz_url, "", .Some(kid.clone()))?
+    if authz_resp.status < 200u16 || authz_resp.status >= 300u16 {
+        fail vaelway.core.VaelwayError.Tls("ACME authorization fetch returned HTTP ${authz_resp.status}")
+    }
+    let info = parse_authz_dns01(authz_resp.body.view_of())?
+    if info.authz_status == "valid" {
+        return
+    }
+    if info.challenge_url.is_empty() || info.token.is_empty() {
+        fail vaelway.core.VaelwayError.Tls("ACME dns-01 challenge missing url or token")
+    }
+
+    let key_auth = "${info.token}.${acct.thumbprint}"
+    let txt_value = dns01_txt_value(key_auth)
+    let fqdn = acme_challenge_fqdn(info.domain)
+    let present_tok = dns01_present_record(provider, info.domain, fqdn, txt_value, ttl)?
+
+    // Guaranteed cleanup invariant: ALWAYS delete the TXT record once presented.
+    defer {
+        let _ = try dns01_cleanup_record(provider, present_tok)
+    }
+
+    sleep_ms_quiet(propagation_delay_ms)
+
+    let trig_resp = acme_post_jws(acct, new_nonce_url, mut nonce, info.challenge_url, "{}", .Some(kid.clone()))?
+    if trig_resp.status < 200u16 || trig_resp.status >= 300u16 {
+        fail vaelway.core.VaelwayError.Tls("ACME challenge trigger returned HTTP ${trig_resp.status}")
+    }
+
+    let polls: u32 = 0u32
+    while polls < max_polls {
+        let poll_resp = acme_post_jws(acct, new_nonce_url, mut nonce, authz_url, "", .Some(kid.clone()))?
+        if poll_resp.status < 200u16 || poll_resp.status >= 300u16 {
+            fail vaelway.core.VaelwayError.Tls("ACME authorization poll returned HTTP ${poll_resp.status}")
+        }
+        let cur = std.json.Cursor.new(poll_resp.body.view_of())
+        let status = match (try cur.opt_str("status")) {
+            .Ok(.Some(s)) => s
+            _ => "pending"
+        }
+        if status == "valid" {
+            return
+        }
+        if status == "invalid" || status == "revoked" || status == "deactivated" || status == "expired" {
+            fail vaelway.core.VaelwayError.Tls("ACME dns-01 authorization for '${info.domain}' failed with status '${status}'")
+        }
+        polls += 1u32
+        sleep_ms_quiet(poll_interval_ms)
+    }
+    fail vaelway.core.VaelwayError.Tls("ACME dns-01 authorization for '${info.domain}' timed out")
+}
+
+/// Issues a TLS certificate via RFC 8555 ACME DNS-01 using any configured `DnsProviderConfig`.
+pub fn issue_acme_dns01_cert_with_provider(
+    directory_url: str,
+    email: str,
+    domains: Vec<str>,
+    provider: vaelway.core.DnsProviderConfig,
+    ttl: u32 = 60u32,
+    propagation_delay_ms: u64 = 5_000u64,
+    poll_interval_ms: u64 = 500u64,
+    max_polls: u32 = 30u32,
+) -> CertificateRecord needs { std.sys.Random, std.sys.Clock, std.sys.Poll, std.sys.Process, http.Client } fails { vaelway.core.VaelwayError } {
+    if domains.is_empty() {
+        fail vaelway.core.VaelwayError.Tls("ACME issuance requires at least one domain")
+    }
+    let dir = fetch_acme_directory(directory_url)?
+    let nonce = fetch_acme_nonce(dir.new_nonce)?
+    let acct = AcmeAccountKey.generate()?
+
+    let acct_payload = if email.trim().is_empty() {
+        "{\"termsOfServiceAgreed\":true}"
+    } else {
+        "{\"termsOfServiceAgreed\":true,\"contact\":[\"mailto:${json_escape_str(email.trim())}\"]}"
+    }
+    let acct_resp = acme_post_jws(acct, dir.new_nonce, mut nonce, dir.new_account, acct_payload, .None)?
+    if acct_resp.status < 200u16 || acct_resp.status >= 300u16 {
+        fail vaelway.core.VaelwayError.Tls("ACME newAccount failed with HTTP ${acct_resp.status}")
+    }
+    let kid = match response_header_ci(acct_resp, "location") {
+        .Some(loc) => loc
+        .None => fail vaelway.core.VaelwayError.Tls("ACME newAccount response missing Location header")
+    }
+
+    let ids_buf = std.bytes.Bytes.new()
+    ids_buf.push_str("{\"identifiers\":[")
+    for i in 0..domains.len() {
+        if i > 0u64 {
+            ids_buf.push_str(",")
+        }
+        ids_buf.push_str("{\"type\":\"dns\",\"value\":\"${json_escape_str(domains[i])}\"}")
+    }
+    ids_buf.push_str("]}")
+    let order_payload = ids_buf.to_str() catch { std.Malformed { .. } => "{\"identifiers\":[]}" }
+    let order_resp = acme_post_jws(acct, dir.new_nonce, mut nonce, dir.new_order, order_payload, .Some(kid.clone()))?
+    if order_resp.status < 200u16 || order_resp.status >= 300u16 {
+        fail vaelway.core.VaelwayError.Tls("ACME newOrder failed with HTTP ${order_resp.status}")
+    }
+    let order_url = match response_header_ci(order_resp, "location") {
+        .Some(loc) => loc
+        .None => ""
+    }
+
+    let authz_urls: Vec<str> = []
+    let oc = std.json.Cursor.new(order_resp.body.view_of())
+    if (try oc.get_field("authorizations")) is .Ok(.Some(ac)) {
+        let a_cur = ac
+        loop {
+            let .Ok(.Some(e)) = (try a_cur.next_elem()) else { break }
+            if (try e.as_str()) is .Ok(u) {
+                authz_urls.push(move u)
+            }
+        }
+    }
+    let oc2 = std.json.Cursor.new(order_resp.body.view_of())
+    let finalize_url = match (try oc2.opt_str("finalize")) {
+        .Ok(.Some(f)) => f
+        _ => fail vaelway.core.VaelwayError.Tls("ACME newOrder response missing finalize URL")
+    }
+
+    for i in 0..authz_urls.len() {
+        complete_authz_dns01_provider(
+            acct,
+            dir.new_nonce,
+            mut nonce,
+            kid,
+            authz_urls[i],
+            provider,
+            ttl,
+            propagation_delay_ms,
+            poll_interval_ms,
+            max_polls,
+        )?
+    }
+
+    let leaf_key = neotales.x509.PrivateKey.generate_p256() catch {
+        _ => fail vaelway.core.VaelwayError.Tls("failed to generate ACME leaf P-256 key")
+    }
+    let dn = neotales.x509.DistinguishedName.new().common_name(domains[0])
+    let sans: Vec<neotales.x509.SubjectAltName> = []
+    for i in 0..domains.len() {
+        sans.push(neotales.x509.SubjectAltName.Dns(domains[i].clone()))
+    }
+    let csr = neotales.x509.RequestBuilder.new(dn)
+        .san(sans)
+        .sign(leaf_key) catch {
+            _ => fail vaelway.core.VaelwayError.Tls("failed to sign ACME CSR")
+        }
+    let csr_b64 = base64url_encode(csr.to_der().view_of())
+
+    let fin_payload = "{\"csr\":\"${csr_b64}\"}"
+    let fin_resp = acme_post_jws(acct, dir.new_nonce, mut nonce, finalize_url, fin_payload, .Some(kid.clone()))?
+    if fin_resp.status < 200u16 || fin_resp.status >= 300u16 {
+        fail vaelway.core.VaelwayError.Tls("ACME finalize failed with HTTP ${fin_resp.status}")
+    }
+
+    let cert_url = ""
+    let fc = std.json.Cursor.new(fin_resp.body.view_of())
+    if (try fc.opt_str("certificate")) is .Ok(.Some(cu)) {
+        cert_url = cu
+    }
+    if cert_url.is_empty() && !order_url.is_empty() {
+        let polls: u32 = 0u32
+        while polls < max_polls {
+            let p_resp = acme_post_jws(acct, dir.new_nonce, mut nonce, order_url, "", .Some(kid.clone()))?
+            if p_resp.status < 200u16 || p_resp.status >= 300u16 {
+                fail vaelway.core.VaelwayError.Tls("ACME order poll returned HTTP ${p_resp.status}")
+            }
+            let pc = std.json.Cursor.new(p_resp.body.view_of())
+            let status = match (try pc.opt_str("status")) {
+                .Ok(.Some(s)) => s
+                _ => "processing"
+            }
+            if status == "valid" {
+                let pc2 = std.json.Cursor.new(p_resp.body.view_of())
+                if (try pc2.opt_str("certificate")) is .Ok(.Some(cu)) {
+                    cert_url = cu
+                    break
+                }
+            }
+            if status == "invalid" {
+                fail vaelway.core.VaelwayError.Tls("ACME order became invalid during finalization")
+            }
+            polls += 1u32
+            sleep_ms_quiet(poll_interval_ms)
+        }
+    }
+    if cert_url.is_empty() {
+        fail vaelway.core.VaelwayError.Tls("ACME order finalized without certificate URL")
+    }
+
+    let cert_resp = acme_post_jws(
+        acct,
+        dir.new_nonce,
+        mut nonce,
+        cert_url,
+        "",
+        .Some(kid.clone()),
+        .Some("application/pem-certificate-chain"),
+    )?
+    if cert_resp.status < 200u16 || cert_resp.status >= 300u16 {
+        fail vaelway.core.VaelwayError.Tls("ACME certificate download failed with HTTP ${cert_resp.status}")
+    }
+    let cert_pem = std.text.from_utf8(cert_resp.body.clone()) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("ACME certificate response is not valid UTF-8 PEM")
+    }
+    let key_pem = leaf_key.to_pkcs8_pem() catch {
+        _ => fail vaelway.core.VaelwayError.Tls("failed to encode ACME leaf key as PKCS#8 PEM")
+    }
+
+    let info = inspect_cert_pem(cert_pem)
+    let out_sans: Vec<str> = []
+    let not_after: Option<str> = .None
+    let issuer = "acme"
+    if info is .Some(ci) {
+        for s in ci.sans {
+            out_sans.push(s.clone())
+        }
+        not_after = ci.not_after
+        if ci.issuer_cn is .Some(icn) {
+            issuer = icn
+        }
+    } else {
+        for d in domains {
+            out_sans.push(d.clone())
+        }
+    }
+
+    CertificateRecord {
+        domain: domains[0].clone(),
+        cert_pem,
+        key_pem: vaelway.core.SecretString.new(move key_pem),
+        issuer,
+        sans: out_sans,
+        not_after,
+    }
+}
+
+/// Self-contained live ACME DNS-01 issuance wrapper supporting all 7 `DnsProviderConfig` providers.
+pub fn issue_acme_dns01_cert_with_provider_live(
+    directory_url: str,
+    email: str,
+    domains: Vec<str>,
+    provider: vaelway.core.DnsProviderConfig,
+    ttl: u32 = 60u32,
+    propagation_delay_ms: u64 = 5_000u64,
+    poll_interval_ms: u64 = 500u64,
+    max_polls: u32 = 30u32,
+) -> CertificateRecord needs {
+    std.sys.Net,
+    std.sys.Clock,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Random,
+    std.sys.TlsRoots,
+    http.HostLookup,
+} fails { vaelway.core.VaelwayError } {
+    let allow_local = directory_url.starts_with("http://") || dns_provider_uses_local_http(provider)
+    let fetch_cfg = if allow_local {
+        http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    } else {
+        http.ClientFetchConfig.default()
+    }
+    provide { http.ClientFetch(fetch_cfg) } {
+        issue_acme_dns01_cert_with_provider(
+            directory_url,
+            email,
+            domains,
+            provider,
+            ttl,
+            propagation_delay_ms,
+            poll_interval_ms,
+            max_polls,
+        )?
+    }
+}

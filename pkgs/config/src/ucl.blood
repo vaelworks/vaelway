@@ -866,6 +866,26 @@ priv fn decode_acme_dns(o: Map<str, UclValue>) -> Option<vaelway.core.AcmeDnsCon
             r#region: get_str(o, "region") ?? "us-east-1",
             api_base_url: get_str(o, "api_base_url"),
         })
+        "azure_dns" | "azure" => .Some(.AzureDns {
+            subscription_id: get_str(o, "subscription_id") ?? "",
+            resource_group: get_str(o, "resource_group") ?? "",
+            zone_name: get_str(o, "zone_name") ?? "",
+            tenant_id: get_str(o, "tenant_id"),
+            client_id: get_str(o, "client_id"),
+            client_secret: get_opt_secret(o, "client_secret"),
+            access_token: get_opt_secret(o, "access_token"),
+            api_base_url: get_str(o, "api_base_url"),
+            token_base_url: get_str(o, "token_base_url"),
+        })
+        "google_cloud_dns" | "gcp" | "gcloud" => .Some(.GoogleCloudDns {
+            project: get_str(o, "project") ?? "",
+            managed_zone: get_str(o, "managed_zone") ?? "",
+            service_account_json: get_opt_secret(o, "service_account_json"),
+            service_account_file: get_str(o, "service_account_file"),
+            access_token: get_opt_secret(o, "access_token"),
+            api_base_url: get_str(o, "api_base_url"),
+            token_url: get_str(o, "token_url"),
+        })
         "httpreq" => .Some(.Httpreq {
             endpoint: get_str(o, "endpoint") ?? "",
             present_url: get_str(o, "present_url"),
