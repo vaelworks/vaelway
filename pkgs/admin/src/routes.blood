@@ -62,6 +62,17 @@ pub fn authenticate_trusted_proxy(
     if !trusted {
         return .None
     }
+    if cfg.shared_secret is .Some(sec) {
+        let expected = sec.expose()
+        if !expected.is_empty() {
+            let provided = headers.lookup("x-vaelspire-secret")
+                ?? headers.lookup("x-trusted-proxy-secret")
+                ?? ""
+            if !constant_time_eq(provided.trim(), expected) {
+                return .None
+            }
+        }
+    }
     let user_key = vaelway.core.ascii_lower(cfg.user_header)
     let role_key = vaelway.core.ascii_lower(cfg.role_header)
     let .Some(raw_user) = headers.lookup(user_key) else { return .None }
@@ -164,7 +175,14 @@ pub fn handle_admin_request(
 }
 
 /// Content-Security-Policy header applied to the embedded Admin Web Dashboard.
-pub const DASHBOARD_CSP: str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'"
+pub const DASHBOARD_CSP: str = "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'"
+
+/// Authenticated Admin API principal (username, role, and authentication method).
+pub struct AdminIdentity {
+    pub username: str
+    pub role: str
+    pub method: str
+}
 
 /// Extracts a named cookie value from an HTTP `Cookie` header.
 pub fn extract_cookie_value(cookie_header: str, name: str) -> Option<str> {
@@ -175,6 +193,72 @@ pub fn extract_cookie_value(cookie_header: str, name: str) -> Option<str> {
             return .Some(trimmed[prefix.len()..trimmed.len()].trim())
         }
     }
+    .None
+}
+
+/// Authenticates an Admin API request and returns a structured `AdminIdentity`.
+pub fn authenticate_admin_identity(
+    admin_cfg: vaelway.core.AdminConfig,
+    peer_ip: vaelway.core.IpAddr,
+    headers: Map<str, str>,
+    now_secs: u64,
+    fallback_session_secret: Option<vaelway.core.SecretString>,
+) -> Option<AdminIdentity> {
+    // 1. Bearer token
+    if !admin_cfg.bearer_tokens.is_empty() {
+        if headers.lookup("authorization") is .Some(auth_hdr) {
+            if verify_bearer_auth(admin_cfg, .Some(auth_hdr)) {
+                return .Some(AdminIdentity {
+                    username: "bearer",
+                    role: "admin",
+                    method: "bearer",
+                })
+            }
+        }
+    }
+
+    // 2. Signed session cookie (configured session_secret or process fallback secret)
+    let session_sec: Option<vaelway.core.SecretString> = match admin_cfg.session_secret {
+        .Some(s) if !s.expose().is_empty() => .Some(s.clone_secret())
+        _ => match fallback_session_secret {
+            .Some(fs) if !fs.expose().is_empty() => .Some(fs.clone_secret())
+            _ => .None
+        }
+    }
+    if session_sec is .Some(secret) {
+        if headers.lookup("cookie") is .Some(cookie_hdr) {
+            if extract_cookie_value(cookie_hdr, "vaelway_session") is .Some(tok) {
+                if verify_session_token(secret, tok, now_secs) is .Some(claims) {
+                    return .Some(AdminIdentity {
+                        username: claims.username,
+                        role: claims.role,
+                        method: "session",
+                    })
+                }
+            }
+        }
+    }
+
+    // 3. Trusted proxy (e.g. Vaelspire)
+    if admin_cfg.trusted_proxy is .Some(tp_cfg) {
+        if authenticate_trusted_proxy(tp_cfg, peer_ip, headers) is .Some(ident) {
+            return .Some(AdminIdentity {
+                username: ident.username,
+                role: ident.role,
+                method: "trusted_proxy",
+            })
+        }
+    }
+
+    // 4. Explicit opt-in insecure no-auth mode
+    if admin_cfg.allow_insecure_no_auth {
+        return .Some(AdminIdentity {
+            username: "anonymous",
+            role: "admin",
+            method: "insecure",
+        })
+    }
+
     .None
 }
 
@@ -191,42 +275,22 @@ pub fn authenticate_admin_request(
     headers: Map<str, str>,
     now_secs: u64,
 ) -> Option<str> {
-    // 1. Bearer token
-    if !admin_cfg.bearer_tokens.is_empty() {
-        if headers.lookup("authorization") is .Some(auth_hdr) {
-            if verify_bearer_auth(admin_cfg, .Some(auth_hdr)) {
-                return .Some("bearer")
-            }
-        }
+    let .Some(ident) = authenticate_admin_identity(admin_cfg, peer_ip, headers, now_secs, .None) else {
+        return .None
     }
-
-    // 2. Signed session cookie
-    if admin_cfg.session_secret is .Some(secret) {
-        if headers.lookup("cookie") is .Some(cookie_hdr) {
-            if extract_cookie_value(cookie_hdr, "vaelway_session") is .Some(tok) {
-                if verify_session_token(secret, tok, now_secs) is .Some(claims) {
-                    return .Some("session:${claims.username}")
-                }
-            }
-        }
+    if ident.method == "bearer" {
+        return .Some("bearer")
     }
-
-    // 3. Trusted proxy (e.g. Vaelspire)
-    if admin_cfg.trusted_proxy is .Some(tp_cfg) {
-        if authenticate_trusted_proxy(tp_cfg, peer_ip, headers) is .Some(ident) {
-            return .Some("proxy:${ident.username}")
-        }
+    if ident.method == "session" {
+        return .Some("session:${ident.username}")
     }
-
-    // 4. Explicit opt-in insecure no-auth mode
-    if admin_cfg.allow_insecure_no_auth {
-        return .Some("insecure")
+    if ident.method == "trusted_proxy" {
+        return .Some("proxy:${ident.username}")
     }
-
-    .None
+    .Some("insecure")
 }
 
 /// Returns the OpenAPI 3.1 specification document for the Vaelway Admin API.
 pub fn openapi_spec() -> str {
-    "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"Vaelway Admin API\",\"version\":\"0.0.0-alpha.1\"},\"paths\":{\"/healthz\":{},\"/readyz\":{},\"/metrics\":{},\"/api/v1/status\":{},\"/api/v1/openapi.json\":{},\"/api/v1/config\":{},\"/api/v1/config/reload\":{},\"/api/v1/routes\":{},\"/api/v1/services\":{},\"/api/v1/tcp-services\":{},\"/api/v1/deployments\":{},\"/api/v1/revisions\":{},\"/api/v1/certs\":{},\"/api/v1/audit\":{}}}"
+    "{\"openapi\":\"3.1.0\",\"info\":{\"title\":\"Vaelway Admin API\",\"version\":\"0.0.0-alpha.1\"},\"paths\":{\"/healthz\":{},\"/readyz\":{},\"/metrics\":{},\"/api/v1/auth/login\":{},\"/api/v1/auth/logout\":{},\"/api/v1/auth/me\":{},\"/api/v1/auth/oidc/login\":{},\"/api/v1/auth/oidc/callback\":{},\"/api/v1/status\":{},\"/api/v1/openapi.json\":{},\"/api/v1/config\":{},\"/api/v1/config/reload\":{},\"/api/v1/routes\":{},\"/api/v1/services\":{},\"/api/v1/tcp-services\":{},\"/api/v1/deployments\":{},\"/api/v1/revisions\":{},\"/api/v1/certs\":{},\"/api/v1/audit\":{}}}"
 }

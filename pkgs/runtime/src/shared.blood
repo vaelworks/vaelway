@@ -9,6 +9,8 @@ pub struct RuntimeState {
     pub docker_patch: Option<vaelway.core.ConfigPatch> = .None
     pub last_docker_digest: Option<str> = .None
     pub rate_limiters: Map<str, vaelway.proxy.GcraLimiter> = Map.new()
+    pub jwks_cache: Map<str, vaelway.proxy.JwksDocument> = Map.new()
+    pub ephemeral_session_secret: str = ""
 }
 
 /// Persistent append-only access log file descriptor avoiding per-request `stat`/`open`/`close`.
@@ -400,6 +402,113 @@ pub fn SharedRuntime.next_request_seq(s: SharedRuntime) -> u64 {
     })
 }
 
+/// Returns the active session signing secret (`admin_cfg.session_secret` if configured, or
+/// a lazily generated 256-bit process-ephemeral secret stored in `RuntimeState`).
+pub fn SharedRuntime.effective_session_secret(
+    s: SharedRuntime,
+    admin_cfg: vaelway.core.AdminConfig,
+) -> vaelway.core.SecretString needs { std.sys.Random } {
+    if admin_cfg.session_secret is .Some(sec) {
+        if !sec.expose().is_empty() {
+            return sec.clone_secret()
+        }
+    }
+    let existing = s.state.with_mutex(|mut st: RuntimeState| -> str {
+        st.ephemeral_session_secret.clone()
+    })
+    if !existing.is_empty() {
+        return vaelway.core.SecretString.new(existing)
+    }
+    let generated = match (try std.sys.Random.bytes(32u64)) {
+        .Ok(raw) => {
+            let hex_chars = "0123456789abcdef"
+            let out = std.bytes.Bytes.with_capacity(64u64)
+            for b in raw {
+                out.push_byte(hex_chars.byte((b >> 4u8).to_u64()))
+                out.push_byte(hex_chars.byte((b & 0x0fu8).to_u64()))
+            }
+            if (try out.to_str()) is .Ok(hs) { hs } else { "vaelway-ephemeral-fallback" }
+        }
+        .Err(_) => "vaelway-ephemeral-fallback"
+    }
+    let chosen = s.state.with_mutex(|mut st: RuntimeState| -> str {
+        if st.ephemeral_session_secret.is_empty() {
+            st.ephemeral_session_secret = generated.clone()
+        }
+        st.ephemeral_session_secret.clone()
+    })
+    vaelway.core.SecretString.new(chosen)
+}
+
+/// Returns a cached `JwksDocument` for `url` if fresh within `DEFAULT_JWKS_CACHE_TTL_SECS`,
+/// otherwise fetches it over HTTP(S) outside any runtime mutex and updates the cache.
+pub fn SharedRuntime.get_or_fetch_jwks(
+    s: SharedRuntime,
+    url: str,
+    now_secs: u64,
+) -> Option<vaelway.proxy.JwksDocument> needs { http.Client } {
+    let trimmed = url.trim()
+    if trimmed.is_empty() {
+        return .None
+    }
+    let cached: Option<vaelway.proxy.JwksDocument> = s.state.with_mutex(
+        |mut st: RuntimeState| -> Option<vaelway.proxy.JwksDocument> {
+            if st.jwks_cache.get_view(trimmed) is .Some(doc) {
+                if now_secs >= doc.fetched_at_secs
+                    && (now_secs - doc.fetched_at_secs) < vaelway.proxy.DEFAULT_JWKS_CACHE_TTL_SECS
+                {
+                    return .Some(doc.clone_doc())
+                }
+            }
+            .None
+        },
+    )
+    if cached is .Some(doc) {
+        return .Some(doc)
+    }
+    let fetched = try vaelway.proxy.fetch_jwks_json(trimmed, now_secs)
+    let .Ok(doc) = fetched else {
+        return .None
+    }
+    let doc_copy = doc.clone_doc()
+    s.state.with_mutex(|mut st: RuntimeState| {
+        st.jwks_cache.insert(trimmed.clone(), move doc_copy)
+    })
+    .Some(doc)
+}
+
+/// Extracts and verifies a JWT from `headers` according to `jwt_cfg` using the runtime's
+/// TTL-cached remote JWKS fetcher.
+pub fn SharedRuntime.verify_jwt_header(
+    s: SharedRuntime,
+    jwt_cfg: vaelway.core.JwtAuthConfig,
+    headers: Map<str, str>,
+    now_secs: u64,
+) -> Option<vaelway.proxy.JwtClaims> needs { http.Client } {
+    if !jwt_cfg.enabled || jwt_cfg.jwks_url.trim().is_empty() {
+        return .None
+    }
+    let hdr_name = vaelway.core.ascii_lower(
+        if jwt_cfg.header.trim().is_empty() { "authorization" } else { jwt_cfg.header.trim() },
+    )
+    let .Some(raw_val) = headers.lookup(hdr_name) else {
+        return .None
+    }
+    let t = raw_val.trim()
+    let tok = if t.starts_with("Bearer ") || t.starts_with("bearer ") {
+        t[7u64..t.len()].trim()
+    } else {
+        t
+    }
+    if tok.is_empty() {
+        return .None
+    }
+    let .Some(jwks) = s.get_or_fetch_jwks(jwt_cfg.jwks_url, now_secs) else {
+        return .None
+    }
+    vaelway.proxy.verify_jwt_with_jwks(tok, jwks, jwt_cfg, now_secs)
+}
+
 /// Dispatches one L7 HTTP request against the active generation without holding any mutex
 /// across upstream network or static-file I/O, then updates passive health, Prometheus
 /// metrics, and optional JSON access log.
@@ -422,18 +531,90 @@ pub fn SharedRuntime.dispatch_l7(
     let req_target = req.target.clone()
     let req_peer_ip = req.peer_ip.clone()
 
+    // Phase 0: If the matched route enforces remote JWKS JWT auth, verify lock-free before planning.
+    let route_jwt_opt: Option<vaelway.core.JwtAuthConfig> = s.state.with_mutex(
+        |mut st: RuntimeState| -> Option<vaelway.core.JwtAuthConfig> {
+            let .Some(ag) = st.runtime.engine.active else { return .None }
+            let path_only = if (try req.target.find("?")) is .Ok(idx) {
+                req.target[0u64..idx].clone()
+            } else {
+                req.target.clone()
+            }
+            let .Some(hit) = vaelway.proxy.match_http_route_compiled(
+                ag.snapshot.http_hosts,
+                req.host,
+                req.method,
+                path_only,
+                req.headers,
+            ) else {
+                return .None
+            }
+            if ag.snapshot.config.routes.get_view(hit.matched.route_name) is .Some(rcfg) {
+                if rcfg.jwt_auth is .Some(jc) {
+                    if jc.enabled && !jc.jwks_url.trim().is_empty() {
+                        return .Some(jc.clone())
+                    }
+                }
+            }
+            .None
+        },
+    )
+    let jwt_sub_opt: Option<str> = if route_jwt_opt is .Some(jwt_cfg) {
+        let now_secs = now_ms / 1_000u64
+        let claims_opt = s.verify_jwt_header(jwt_cfg, req.headers, now_secs)
+        let .Some(claims) = claims_opt else {
+            let hdrs: Map<str, str> = Map.new()
+            hdrs.insert("content-type", "text/plain; charset=utf-8")
+            hdrs.insert("www-authenticate", "Bearer")
+            hdrs.insert("x-request-id", req_id)
+            return vaelway.proxy.LiveHttpResponse {
+                status: 401u16,
+                headers: hdrs,
+                body: std.bytes.of_str("Unauthorized"),
+            }
+        }
+        if !claims.sub.is_empty() { .Some(claims.sub) } else { .None }
+    } else {
+        .None
+    }
+
     // Phase 1: Plan dispatch under brief lock (zero I/O inside lock).
-    let plan: vaelway.proxy.LiveDispatchPlan = s.state.with_mutex(|mut st: RuntimeState| -> vaelway.proxy.LiveDispatchPlan {
-        vaelway.proxy.plan_l7_request(
-            st.runtime.engine,
-            listener,
-            req,
-            seq,
-            req_id,
-            mut st.rate_limiters,
-            now_ms,
-        )
-    })
+    let plan: vaelway.proxy.LiveDispatchPlan = if jwt_sub_opt is .Some(sub) {
+        let hdrs_with_sub = req.headers.clone()
+        hdrs_with_sub.insert("x-jwt-sub", move sub)
+        let req_with_sub = vaelway.proxy.LiveHttpRequest {
+            method: req.method.clone(),
+            host: req.host.clone(),
+            target: req.target.clone(),
+            headers: hdrs_with_sub,
+            body: req.body.clone(),
+            peer_ip: req.peer_ip.clone(),
+            is_tls: req.is_tls,
+        }
+        s.state.with_mutex(|mut st: RuntimeState| -> vaelway.proxy.LiveDispatchPlan {
+            vaelway.proxy.plan_l7_request(
+                st.runtime.engine,
+                listener,
+                req_with_sub,
+                seq,
+                req_id,
+                mut st.rate_limiters,
+                now_ms,
+            )
+        })
+    } else {
+        s.state.with_mutex(|mut st: RuntimeState| -> vaelway.proxy.LiveDispatchPlan {
+            vaelway.proxy.plan_l7_request(
+                st.runtime.engine,
+                listener,
+                req,
+                seq,
+                req_id,
+                mut st.rate_limiters,
+                now_ms,
+            )
+        })
+    }
 
     // Phase 2: Execute I/O (static file or pooled HTTP/1.1 upstream proxy) completely lock-free.
     let pool_inner = s.tls_server.with_mutex(

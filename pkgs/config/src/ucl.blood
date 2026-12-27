@@ -475,6 +475,80 @@ priv fn decode_root(root: Map<str, UclValue>) -> vaelway.core.VaelwayConfig {
             for t in toks {
                 cfg.admin.bearer_tokens.push(vaelway.core.SecretString.new(t.clone()))
             }
+            if get_opt_secret(ao, "session_secret") is .Some(sec) {
+                cfg.admin.session_secret = .Some(move sec)
+            }
+            if get_duration(ao, "session_ttl") is .Some(ttl) {
+                cfg.admin.session_ttl = ttl
+            }
+            if ao.get_view("users") is .Some(uv) {
+                match uv {
+                    .Array(arr) => {
+                        for item in arr {
+                            if item is .Object(uo) {
+                                let uname = get_str(uo, "username") ?? ""
+                                let ph = get_str(uo, "password_hash") ?? ""
+                                let role = get_str(uo, "role") ?? "admin"
+                                if !uname.is_empty() && !ph.is_empty() {
+                                    cfg.admin.users.push(vaelway.core.AdminUserConfig {
+                                        username: uname,
+                                        password_hash: vaelway.core.SecretString.new(ph),
+                                        role,
+                                    })
+                                }
+                            }
+                        }
+                    }
+                    .Object(umap) => {
+                        let unames = umap.keys_view()
+                        for i in 0..unames.len() {
+                            let uname = unames[i]
+                            if umap.get_view(uname) is .Some(uval) {
+                                if uval is .Object(uo) {
+                                    let ph = get_str(uo, "password_hash") ?? ""
+                                    let role = get_str(uo, "role") ?? "admin"
+                                    if !ph.is_empty() {
+                                        cfg.admin.users.push(vaelway.core.AdminUserConfig {
+                                            username: uname.clone(),
+                                            password_hash: vaelway.core.SecretString.new(ph),
+                                            role,
+                                        })
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => ()
+                }
+            }
+            if ao.get_view("trusted_proxy") is .Some(tpv) {
+                if tpv is .Object(tpo) {
+                    cfg.admin.trusted_proxy = .Some(vaelway.core.TrustedProxyAuthConfig {
+                        enabled: get_bool(tpo, "enabled") ?? true,
+                        trusted_cidrs: get_str_vec(tpo, "trusted_cidrs"),
+                        user_header: get_str(tpo, "user_header") ?? "x-vaelspire-user",
+                        role_header: get_str(tpo, "role_header") ?? "x-vaelspire-role",
+                        shared_secret: get_opt_secret(tpo, "shared_secret"),
+                    })
+                }
+            }
+            if ao.get_view("jwt_auth") is .Some(jv) {
+                if jv is .Object(jo) {
+                    cfg.admin.jwt_auth = .Some(decode_jwt_auth(jo))
+                }
+            }
+            if ao.get_view("oidc") is .Some(ov) {
+                if ov is .Object(oo) {
+                    cfg.admin.oidc = .Some(vaelway.core.OidcConfig {
+                        enabled: get_bool(oo, "enabled") ?? true,
+                        issuer: get_str(oo, "issuer") ?? "",
+                        client_id: get_str(oo, "client_id") ?? "",
+                        client_secret: get_opt_secret(oo, "client_secret"),
+                        redirect_url: get_str(oo, "redirect_url") ?? "",
+                        cookie_secret: vaelway.core.SecretString.new(get_str(oo, "cookie_secret") ?? ""),
+                    })
+                }
+            }
         }
     }
 
@@ -729,6 +803,15 @@ priv fn decode_route(o: Map<str, UclValue>) -> vaelway.core.HttpRouteConfig {
     } else {
         .None
     }
+    let jwt_auth: Option<vaelway.core.JwtAuthConfig> = if o.get_view("jwt_auth") is .Some(jv) {
+        if jv is .Object(jo) {
+            .Some(decode_jwt_auth(jo))
+        } else {
+            .None
+        }
+    } else {
+        .None
+    }
     vaelway.core.HttpRouteConfig {
         priority: prio,
         hosts: get_str_vec(o, "hosts"),
@@ -740,7 +823,18 @@ priv fn decode_route(o: Map<str, UclValue>) -> vaelway.core.HttpRouteConfig {
         file_server,
         rewrite,
         ip_filter,
+        jwt_auth,
         websocket: get_bool(o, "websocket") ?? false,
+    }
+}
+
+priv fn decode_jwt_auth(o: Map<str, UclValue>) -> vaelway.core.JwtAuthConfig {
+    vaelway.core.JwtAuthConfig {
+        enabled: get_bool(o, "enabled") ?? true,
+        jwks_url: get_str(o, "jwks_url") ?? "",
+        issuer: get_str(o, "issuer"),
+        audience: get_str(o, "audience"),
+        header: get_str(o, "header") ?? "authorization",
     }
 }
 

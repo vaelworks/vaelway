@@ -1,0 +1,596 @@
+namespace vaelway.admin
+
+/// Returns the full interactive single-page Vaelway Control Plane HTML dashboard
+/// (Graphite Copper / Porcelain Copper themes, Overview, Deployments, Routes & Services,
+/// Certificates, Audit Log, Config, and Local/Bearer/OIDC Sign-In).
+pub fn dashboard_html(base_path: str) -> str {
+    let safe_base = if base_path.trim().is_empty() { "/ui" } else { base_path.trim() }
+    let head = """
+<!doctype html>
+<html lang="en" data-theme="graphite-copper">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<meta name="color-scheme" content="dark light" />
+<title>Vaelway Control Plane</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cpath d='M0 4h7l10 21-2 4h-3zm12 0h6l3 6-3 7zm13 0h7L20 29h-4L25 4' fill='%23F3AD81'/%3E%3C/svg%3E" />
+<style>
+:root, [data-theme="graphite-copper"] {
+  --bg: #111317;
+  --surface: #181b21;
+  --surface-2: #20242d;
+  --border: #2b313d;
+  --ink: #eef1f6;
+  --muted: #98a2b3;
+  --accent: #f3ad81;
+  --accent-strong: #e38b54;
+  --ok: #34d399;
+  --warn: #fbbf24;
+  --bad: #f87171;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  --sans: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+}
+[data-theme="porcelain-copper"] {
+  --bg: #f6f4f0;
+  --surface: #ffffff;
+  --surface-2: #f0ece4;
+  --border: #dcd5c9;
+  --ink: #1a1d23;
+  --muted: #5c6472;
+  --accent: #b85d27;
+  --accent-strong: #934619;
+  --ok: #059669;
+  --warn: #d97706;
+  --bad: #dc2626;
+}
+* { box-sizing: border-box; }
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--ink);
+  font-family: var(--sans);
+  font-size: 14px;
+  line-height: 1.5;
+}
+a { color: var(--accent); text-decoration: none; }
+a:hover { text-decoration: underline; }
+.topbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 16px;
+  padding: 12px 24px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  position: sticky;
+  top: 0;
+  z-index: 20;
+}
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+.brand svg { color: var(--accent); flex-shrink: 0; }
+.brand h1 { font-size: 17px; font-weight: 700; margin: 0; letter-spacing: -0.01em; }
+.brand .sub { font-size: 12px; color: var(--muted); font-family: var(--mono); }
+.top-actions { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 12px;
+  font-family: var(--mono);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  color: var(--ink);
+}
+.pill.ok { border-color: var(--ok); color: var(--ok); }
+.pill.bad { border-color: var(--bad); color: var(--bad); }
+.pill.warn { border-color: var(--warn); color: var(--warn); }
+button, select, input {
+  font-family: inherit;
+  font-size: 13px;
+  color: var(--ink);
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  padding: 6px 11px;
+}
+button { cursor: pointer; font-weight: 500; transition: border-color 0.15s, background 0.15s; }
+button:hover { border-color: var(--accent); }
+button.primary { background: var(--accent); color: #111317; border-color: var(--accent); font-weight: 600; }
+button.primary:hover { background: var(--accent-strong); border-color: var(--accent-strong); }
+button.danger { border-color: var(--bad); color: var(--bad); }
+button:disabled { opacity: 0.45; cursor: not-allowed; }
+.tabs {
+  display: flex;
+  gap: 4px;
+  padding: 0 24px;
+  background: var(--surface);
+  border-bottom: 1px solid var(--border);
+  overflow-x: auto;
+}
+.tab {
+  background: transparent;
+  border: none;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+  padding: 11px 14px;
+  color: var(--muted);
+  font-weight: 500;
+}
+.tab[aria-selected="true"] {
+  color: var(--accent);
+  border-bottom-color: var(--accent);
+}
+main { max-width: 1240px; margin: 0 auto; padding: 24px; }
+.panel { display: none; }
+.panel.active { display: block; }
+.grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 14px;
+  margin-bottom: 22px;
+}
+.card {
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px 18px;
+}
+.card h2 {
+  margin: 0 0 12px;
+  font-size: 15px;
+  font-weight: 600;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.stat-label { font-size: 12px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+.stat-value { font-size: 26px; font-weight: 700; font-family: var(--mono); margin-top: 4px; }
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+th { color: var(--muted); font-weight: 600; font-size: 12px; text-transform: uppercase; letter-spacing: 0.04em; }
+tr:last-child td { border-bottom: none; }
+code, .mono { font-family: var(--mono); font-size: 12.5px; }
+.empty { color: var(--muted); padding: 18px 8px; text-align: center; }
+.bar-row { display: flex; align-items: center; gap: 10px; margin: 6px 0; }
+.bar-track { flex: 1; height: 8px; background: var(--surface-2); border-radius: 99px; overflow: hidden; }
+.bar-fill { height: 100%; background: var(--accent); }
+.banner {
+  padding: 10px 14px;
+  border-radius: 8px;
+  margin-bottom: 16px;
+  border: 1px solid var(--border);
+  background: var(--surface-2);
+  display: none;
+}
+.banner.show { display: flex; justify-content: space-between; align-items: center; gap: 12px; }
+.banner.error { border-color: var(--bad); color: var(--bad); }
+.banner.ok { border-color: var(--ok); color: var(--ok); }
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(0,0,0,0.65);
+  display: none;
+  align-items: center;
+  justify-content: center;
+  z-index: 50;
+}
+.modal-backdrop.open { display: flex; }
+.modal {
+  width: 100%;
+  max-width: 420px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 22px;
+}
+.modal h3 { margin: 0 0 14px; font-size: 17px; }
+.field { margin-bottom: 12px; }
+.field label { display: block; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+.field input { width: 100%; }
+.row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
+pre.json {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 14px;
+  overflow-x: auto;
+  font-family: var(--mono);
+  font-size: 12px;
+  margin: 0;
+}
+</style>
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <svg width="28" height="28" viewBox="0 0 32 32" aria-hidden="true">
+      <path fill="currentColor" d="M0 4h7l10 21-2 4h-3zm12 0h6l3 6-3 7zm13 0h7L20 29h-4L25 4"/>
+    </svg>
+    <div>
+      <h1>Vaelway Control Plane</h1>
+      <div class="sub" id="version-meta">loading...</div>
+    </div>
+  </div>
+  <div class="top-actions">
+    <span id="health-pill" class="pill">checking</span>
+    <span id="identity-pill" class="pill" hidden></span>
+    <button type="button" id="refresh-btn">Refresh</button>
+    <a href="/api/v1/auth/oidc/login" id="oidc-btn"><button type="button">SSO Login</button></a>
+    <button type="button" id="signin-btn" class="primary">Sign In</button>
+    <button type="button" id="signout-btn" hidden>Sign Out</button>
+    <select id="theme-select" aria-label="Theme">
+      <option value="graphite-copper">Graphite Copper</option>
+      <option value="porcelain-copper">Porcelain Copper</option>
+    </select>
+  </div>
+</header>
+<nav class="tabs" role="tablist" aria-label="Dashboard sections">
+  <button type="button" class="tab" role="tab" data-tab="overview" aria-selected="true">Overview</button>
+  <button type="button" class="tab" role="tab" data-tab="deployments" aria-selected="false">Deployments</button>
+  <button type="button" class="tab" role="tab" data-tab="routes" aria-selected="false">Routes &amp; Services</button>
+  <button type="button" class="tab" role="tab" data-tab="certs" aria-selected="false">Certificates</button>
+  <button type="button" class="tab" role="tab" data-tab="audit" aria-selected="false">Audit Log</button>
+  <button type="button" class="tab" role="tab" data-tab="config" aria-selected="false">Configuration</button>
+</nav>
+<main id="main" data-base-path="${safe_base}">
+  <div id="banner" class="banner" role="status">
+    <span id="banner-msg"></span>
+    <button type="button" id="banner-close">Dismiss</button>
+  </div>
+
+  <section id="panel-overview" class="panel active">
+    <div class="grid">
+      <div class="card"><div class="stat-label">Generation</div><div class="stat-value" id="stat-gen">-</div></div>
+      <div class="card"><div class="stat-label">Listeners</div><div class="stat-value" id="stat-listeners">-</div></div>
+      <div class="card"><div class="stat-label">Routes</div><div class="stat-value" id="stat-routes">-</div></div>
+      <div class="card"><div class="stat-label">Services</div><div class="stat-value" id="stat-services">-</div></div>
+      <div class="card"><div class="stat-label">TCP Services</div><div class="stat-value" id="stat-tcp">-</div></div>
+      <div class="card"><div class="stat-label">Audit Chain</div><div class="stat-value" id="stat-audit">-</div></div>
+    </div>
+    <div class="card">
+      <h2>Quick Actions</h2>
+      <div class="row">
+        <button type="button" id="reload-config-btn" class="primary">Reload Config from Disk</button>
+        <a href="/metrics" target="_blank"><button type="button">Prometheus /metrics</button></a>
+        <a href="/api/v1/openapi.json" target="_blank"><button type="button">OpenAPI 3.1 Spec</button></a>
+      </div>
+    </div>
+  </section>
+
+  <section id="panel-deployments" class="panel">
+    <div class="card" style="margin-bottom:16px">
+      <h2>Blue/Green Slot Weights</h2>
+      <div id="deployments-body" class="empty">No active deployments</div>
+    </div>
+    <div class="card">
+      <h2>Revision Ledger</h2>
+      <table>
+        <thead><tr><th>Revision</th><th>Service</th><th>Action</th><th>Gen</th><th>Weights</th><th>Reason</th></tr></thead>
+        <tbody id="revisions-tbody"><tr><td colspan="6" class="empty">No revisions recorded</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="panel-routes" class="panel">
+    <div class="card" style="margin-bottom:16px">
+      <h2>HTTP Routes</h2>
+      <table>
+        <thead><tr><th>Name</th><th>Priority</th><th>Service</th></tr></thead>
+        <tbody id="routes-tbody"><tr><td colspan="3" class="empty">No routes configured</td></tr></tbody>
+      </table>
+    </div>
+    <div class="card" style="margin-bottom:16px">
+      <h2>L7 Services</h2>
+      <table>
+        <thead><tr><th>Name</th><th>Slots</th></tr></thead>
+        <tbody id="services-tbody"><tr><td colspan="2" class="empty">No services configured</td></tr></tbody>
+      </table>
+    </div>
+    <div class="card">
+      <h2>L4 TCP Services</h2>
+      <table>
+        <thead><tr><th>Name</th><th>Listener</th><th>Require TLS</th><th>Upstreams</th></tr></thead>
+        <tbody id="tcp-tbody"><tr><td colspan="4" class="empty">No TCP services configured</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="panel-certs" class="panel">
+    <div class="card">
+      <h2>Loaded TLS Certificates</h2>
+      <table>
+        <thead><tr><th>Domain</th><th>Issuer</th><th>SANs</th><th>Expires</th><th>CA</th></tr></thead>
+        <tbody id="certs-tbody"><tr><td colspan="5" class="empty">No certificates loaded</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="panel-audit" class="panel">
+    <div class="card">
+      <h2>Tamper-Evident Audit Chain <span id="audit-badge" class="pill">-</span></h2>
+      <table>
+        <thead><tr><th>Seq</th><th>Timestamp</th><th>Actor</th><th>Action</th><th>Resource</th><th>Outcome</th></tr></thead>
+        <tbody id="audit-tbody"><tr><td colspan="6" class="empty">No audit entries</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <section id="panel-config" class="panel">
+    <div class="card">
+      <h2>Active Configuration Summary <button type="button" id="reload-config-btn-2" class="primary">Reload</button></h2>
+      <pre id="config-json" class="json">{}</pre>
+    </div>
+  </section>
+</main>
+
+<div id="auth-modal" class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+  <div class="modal">
+    <h3 id="auth-title">Sign In to Vaelway</h3>
+    <form id="login-form">
+      <div class="field">
+        <label for="login-user">Username</label>
+        <input id="login-user" name="username" autocomplete="username" placeholder="admin" />
+      </div>
+      <div class="field">
+        <label for="login-pass">Password</label>
+        <input id="login-pass" name="password" type="password" autocomplete="current-password" />
+      </div>
+      <div class="row" style="margin-bottom:14px">
+        <button type="submit" class="primary">Sign In with Session Cookie</button>
+        <button type="button" id="modal-cancel">Cancel</button>
+      </div>
+    </form>
+    <hr style="border:none;border-top:1px solid var(--border);margin:14px 0" />
+    <form id="token-form">
+      <div class="field">
+        <label for="bearer-input">Or use Admin Bearer Token</label>
+        <input id="bearer-input" type="password" placeholder="Bearer token (stored in sessionStorage)" />
+      </div>
+      <button type="submit">Use Bearer Token</button>
+    </form>
+  </div>
+</div>
+
+<script>
+(function() {
+  var tokenKey = 'vaelway_bearer_token';
+  var themeKey = 'vaelway_theme';
+  var qs = function(id) { return document.getElementById(id); };
+  var esc = function(s) {
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function(c) {
+      return ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c];
+    });
+  };
+  var showBanner = function(msg, kind) {
+    var b = qs('banner');
+    qs('banner-msg').textContent = msg;
+    b.className = 'banner show ' + (kind || '');
+  };
+  qs('banner-close').onclick = function() { qs('banner').className = 'banner'; };
+
+  var savedTheme = localStorage.getItem(themeKey) || 'graphite-copper';
+  document.documentElement.setAttribute('data-theme', savedTheme);
+  qs('theme-select').value = savedTheme;
+  qs('theme-select').onchange = function(e) {
+    var v = e.target.value;
+    document.documentElement.setAttribute('data-theme', v);
+    localStorage.setItem(themeKey, v);
+  };
+
+  var tabs = document.querySelectorAll('.tab');
+  tabs.forEach(function(btn) {
+    btn.onclick = function() {
+      tabs.forEach(function(t) { t.setAttribute('aria-selected', 'false'); });
+      document.querySelectorAll('.panel').forEach(function(p) { p.classList.remove('active'); });
+      btn.setAttribute('aria-selected', 'true');
+      var panel = qs('panel-' + btn.getAttribute('data-tab'));
+      if (panel) panel.classList.add('active');
+    };
+  });
+
+  var apiFetch = function(path, opts) {
+    opts = opts || {};
+    var headers = Object.assign({}, opts.headers || {});
+    var tok = sessionStorage.getItem(tokenKey);
+    if (tok && !headers['Authorization']) headers['Authorization'] = 'Bearer ' + tok;
+    return fetch(path, Object.assign({}, opts, { headers: headers, credentials: 'same-origin' }));
+  };
+
+  var loadAll = function() {
+    apiFetch('/healthz').then(function(r) {
+      var hp = qs('health-pill');
+      hp.textContent = r.ok ? 'healthy' : 'unhealthy';
+      hp.className = 'pill ' + (r.ok ? 'ok' : 'bad');
+    }).catch(function() {
+      qs('health-pill').textContent = 'offline';
+      qs('health-pill').className = 'pill bad';
+    });
+
+    apiFetch('/api/v1/auth/me').then(function(r) {
+      if (r.status === 401) {
+        qs('identity-pill').hidden = true;
+        qs('signout-btn').hidden = true;
+        qs('signin-btn').hidden = false;
+        return null;
+      }
+      return r.json();
+    }).then(function(me) {
+      if (!me) return;
+      qs('identity-pill').textContent = (me.username || 'admin') + ' (' + (me.role || 'admin') + ')';
+      qs('identity-pill').hidden = false;
+      qs('signout-btn').hidden = false;
+      qs('signin-btn').hidden = true;
+    }).catch(function() {});
+
+    apiFetch('/api/v1/status').then(function(r) {
+      if (r.status === 401) {
+        qs('auth-modal').classList.add('open');
+        throw new Error('auth');
+      }
+      return r.json();
+    }).then(function(st) {
+      qs('version-meta').textContent = 'v' + st.version + ' · gen ' + st.generation;
+      qs('stat-gen').textContent = st.generation;
+      qs('stat-listeners').textContent = st.listeners;
+      qs('stat-routes').textContent = st.routes;
+      qs('stat-services').textContent = st.services;
+      qs('stat-tcp').textContent = st.tcp_services;
+      qs('stat-audit').textContent = st.chain_valid ? (st.audit_entries + ' OK') : 'INVALID';
+    }).catch(function() {});
+
+    apiFetch('/api/v1/routes').then(function(r) { return r.ok ? r.json() : []; }).then(function(rows) {
+      qs('routes-tbody').innerHTML = rows.length ? rows.map(function(x) {
+        return '<tr><td class="mono">' + esc(x.name) + '</td><td>' + esc(x.priority) + '</td><td class="mono">' + esc(x.service || '(local)') + '</td></tr>';
+      }).join('') : '<tr><td colspan="3" class="empty">No routes configured</td></tr>';
+    }).catch(function() {});
+
+    apiFetch('/api/v1/services').then(function(r) { return r.ok ? r.json() : []; }).then(function(rows) {
+      qs('services-tbody').innerHTML = rows.length ? rows.map(function(x) {
+        return '<tr><td class="mono">' + esc(x.name) + '</td><td class="mono">' + esc(JSON.stringify(x.slots)) + '</td></tr>';
+      }).join('') : '<tr><td colspan="2" class="empty">No services configured</td></tr>';
+    }).catch(function() {});
+
+    apiFetch('/api/v1/tcp-services').then(function(r) { return r.ok ? r.json() : []; }).then(function(rows) {
+      qs('tcp-tbody').innerHTML = rows.length ? rows.map(function(x) {
+        return '<tr><td class="mono">' + esc(x.name) + '</td><td class="mono">' + esc(x.listener) + '</td><td>' + (x.require_tls ? 'yes' : 'no') + '</td><td>' + esc(x.upstreams) + '</td></tr>';
+      }).join('') : '<tr><td colspan="4" class="empty">No TCP services configured</td></tr>';
+    }).catch(function() {});
+
+    apiFetch('/api/v1/deployments').then(function(r) { return r.ok ? r.json() : {}; }).then(function(dep) {
+      var names = Object.keys(dep);
+      if (!names.length) {
+        qs('deployments-body').innerHTML = '<div class="empty">No managed deployments</div>';
+        return;
+      }
+      qs('deployments-body').innerHTML = names.map(function(svc) {
+        var d = dep[svc];
+        var slots = Object.keys(d.weights || {});
+        var bars = slots.map(function(sl) {
+          var w = d.weights[sl];
+          return '<div class="bar-row"><span class="mono" style="min-width:80px">' + esc(sl) + '</span>' +
+            '<div class="bar-track"><div class="bar-fill" style="width:' + w + '%"></div></div>' +
+            '<span class="mono" style="min-width:40px">' + w + '%</span>' +
+            '<button type="button" data-promote="' + esc(svc) + '" data-slot="' + esc(sl) + '">Promote</button></div>';
+        }).join('');
+        return '<div style="margin-bottom:14px"><div class="row" style="justify-content:space-between;margin-bottom:6px">' +
+          '<strong class="mono">' + esc(svc) + ' (gen ' + esc(d.generation) + ')</strong>' +
+          '<button type="button" class="danger" data-rollback="' + esc(svc) + '">Rollback</button></div>' + bars + '</div>';
+      }).join('');
+      document.querySelectorAll('[data-promote]').forEach(function(b) {
+        b.onclick = function() {
+          var svc = b.getAttribute('data-promote');
+          var sl = b.getAttribute('data-slot');
+          apiFetch('/api/v1/deployments/' + encodeURIComponent(svc) + '/promote', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({slot: sl, reason: 'dashboard promote'})
+          }).then(function(r) { return r.json(); }).then(function(res) {
+            showBanner(res.ok ? ('Promoted ' + svc + ' -> ' + sl) : ('Error: ' + res.error), res.ok ? 'ok' : 'error');
+            loadAll();
+          });
+        };
+      });
+      document.querySelectorAll('[data-rollback]').forEach(function(b) {
+        b.onclick = function() {
+          var svc = b.getAttribute('data-rollback');
+          apiFetch('/api/v1/deployments/' + encodeURIComponent(svc) + '/rollback', {
+            method: 'POST',
+            headers: {'Content-Type': 'application/json'},
+            body: JSON.stringify({reason: 'dashboard rollback'})
+          }).then(function(r) { return r.json(); }).then(function(res) {
+            showBanner(res.ok ? ('Rolled back ' + svc) : ('Error: ' + res.error), res.ok ? 'ok' : 'error');
+            loadAll();
+          });
+        };
+      });
+    }).catch(function() {});
+
+    apiFetch('/api/v1/revisions').then(function(r) { return r.ok ? r.json() : []; }).then(function(rows) {
+      qs('revisions-tbody').innerHTML = rows.length ? rows.map(function(x) {
+        return '<tr><td class="mono">' + esc(x.revision_id) + '</td><td class="mono">' + esc(x.service) + '</td><td>' + esc(x.action) + '</td><td>' + esc(x.generation) + '</td><td class="mono">' + esc(JSON.stringify(x.weights)) + '</td><td>' + esc(x.reason) + '</td></tr>';
+      }).join('') : '<tr><td colspan="6" class="empty">No revisions recorded</td></tr>';
+    }).catch(function() {});
+
+    apiFetch('/api/v1/certs').then(function(r) { return r.ok ? r.json() : []; }).then(function(rows) {
+      qs('certs-tbody').innerHTML = rows.length ? rows.map(function(x) {
+        return '<tr><td class="mono">' + esc(x.domain) + '</td><td>' + esc(x.issuer) + '</td><td class="mono">' + esc((x.sans || []).join(', ')) + '</td><td class="mono">' + esc(x.not_after || '-') + '</td><td>' + (x.is_ca ? 'CA' : 'leaf') + '</td></tr>';
+      }).join('') : '<tr><td colspan="5" class="empty">No certificates loaded</td></tr>';
+    }).catch(function() {});
+
+    apiFetch('/api/v1/audit').then(function(r) { return r.ok ? r.json() : null; }).then(function(a) {
+      if (!a) return;
+      qs('audit-badge').textContent = a.chain_valid ? ('chain valid (' + a.count + ')') : 'CHAIN INVALID';
+      qs('audit-badge').className = 'pill ' + (a.chain_valid ? 'ok' : 'bad');
+      var rows = a.entries || [];
+      qs('audit-tbody').innerHTML = rows.length ? rows.map(function(e) {
+        return '<tr><td class="mono">' + esc(e.seq) + '</td><td class="mono">' + esc(e.timestamp) + '</td><td>' + esc(e.actor) + '</td><td class="mono">' + esc(e.action) + '</td><td class="mono">' + esc(e.resource) + '</td><td>' + esc(e.outcome) + '</td></tr>';
+      }).join('') : '<tr><td colspan="6" class="empty">No audit entries</td></tr>';
+    }).catch(function() {});
+
+    apiFetch('/api/v1/config').then(function(r) { return r.ok ? r.json() : null; }).then(function(c) {
+      if (c) qs('config-json').textContent = JSON.stringify(c, null, 2);
+    }).catch(function() {});
+  };
+
+  var doReload = function() {
+    apiFetch('/api/v1/config/reload', { method: 'POST' }).then(function(r) { return r.json(); }).then(function(res) {
+      showBanner(res.ok ? ('Reloaded config (gen ' + res.generation + ')') : ('Reload failed: ' + res.error), res.ok ? 'ok' : 'error');
+      loadAll();
+    }).catch(function(e) { showBanner('Reload error: ' + e, 'error'); });
+  };
+  qs('reload-config-btn').onclick = doReload;
+  qs('reload-config-btn-2').onclick = doReload;
+  qs('refresh-btn').onclick = loadAll;
+  qs('signin-btn').onclick = function() { qs('auth-modal').classList.add('open'); };
+  qs('modal-cancel').onclick = function() { qs('auth-modal').classList.remove('open'); };
+  qs('signout-btn').onclick = function() {
+    sessionStorage.removeItem(tokenKey);
+    apiFetch('/api/v1/auth/logout', { method: 'POST' }).finally(function() {
+      showBanner('Signed out', 'ok');
+      loadAll();
+    });
+  };
+  qs('login-form').onsubmit = function(ev) {
+    ev.preventDefault();
+    var u = qs('login-user').value.trim();
+    var p = qs('login-pass').value;
+    apiFetch('/api/v1/auth/login', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({username: u, password: p})
+    }).then(function(r) { return r.json().then(function(d) { return {ok: r.ok, data: d}; }); }).then(function(res) {
+      if (res.ok) {
+        qs('auth-modal').classList.remove('open');
+        qs('login-pass').value = '';
+        showBanner('Signed in as ' + res.data.username, 'ok');
+        loadAll();
+      } else {
+        showBanner('Login failed: ' + (res.data.error || 'unauthorized'), 'error');
+      }
+    }).catch(function(e) { showBanner('Login error: ' + e, 'error'); });
+  };
+  qs('token-form').onsubmit = function(ev) {
+    ev.preventDefault();
+    var t = qs('bearer-input').value.trim();
+    if (!t) return;
+    sessionStorage.setItem(tokenKey, t);
+    qs('bearer-input').value = '';
+    qs('auth-modal').classList.remove('open');
+    loadAll();
+  };
+
+  loadAll();
+})();
+</script>
+</body>
+</html>
+"""
+    head
+}

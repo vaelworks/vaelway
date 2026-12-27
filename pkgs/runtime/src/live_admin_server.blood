@@ -226,6 +226,173 @@ priv fn split_path_only(target: str) -> str {
     }
 }
 
+priv fn parse_query_param(target: str, key: str) -> Option<str> {
+    let .Ok(qidx) = (try target.find("?")) else { return .None }
+    let q = target[(qidx + 1u64)..target.len()].clone()
+    let prefix = "${key}="
+    for part in q.split("&") {
+        if part.starts_with(prefix) {
+            return .Some(percent_decode_simple(part[prefix.len()..part.len()].clone()))
+        }
+    }
+    .None
+}
+
+priv fn hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+priv fn percent_decode_simple(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '+' {
+            out.push_byte(' ')
+            i += 1u64
+        } else if b == '%' && i + 2u64 < s.len() {
+            match (hex_nibble(s.byte(i + 1u64)), hex_nibble(s.byte(i + 2u64))) {
+                (.Some(hi), .Some(lo)) => {
+                    out.push_byte((hi << 4u8) | lo)
+                    i += 3u64
+                }
+                _ => {
+                    out.push_byte(b)
+                    i += 1u64
+                }
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    if (try out.to_str()) is .Ok(decoded) { decoded } else { "" }
+}
+
+priv fn url_encode_component(s: str) -> str {
+    let hex_chars = "0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(s.len() * 2u64)
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b = s.byte(i)
+        let unreserved = (b >= 'A' && b <= 'Z')
+            || (b >= 'a' && b <= 'z')
+            || (b >= '0' && b <= '9')
+            || b == '-'
+            || b == '_'
+            || b == '.'
+            || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex_chars.byte((b >> 4u8).to_u64()))
+            out.push_byte(hex_chars.byte((b & 0x0fu8).to_u64()))
+        }
+        i += 1u64
+    }
+    if (try out.to_str()) is .Ok(encoded) { encoded } else { "" }
+}
+
+priv fn random_hex_bytes(len: u64) -> str needs { std.sys.Random } {
+    let hex_chars = "0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(len * 2u64)
+    if (try std.sys.Random.bytes(len)) is .Ok(raw) {
+        for b in raw {
+            out.push_byte(hex_chars.byte((b >> 4u8).to_u64()))
+            out.push_byte(hex_chars.byte((b & 0x0fu8).to_u64()))
+        }
+    }
+    if (try out.to_str()) is .Ok(s) && !s.is_empty() { s } else { "vaelway-rand-fallback" }
+}
+
+priv fn trim_slash_end(s: str) -> str {
+    let t = s.trim()
+    if t.ends_with("/") && t.len() > 1u64 {
+        t[0u64..(t.len() - 1u64)].clone()
+    } else {
+        t
+    }
+}
+
+priv fn discover_oidc_endpoints(issuer: str) -> (str, str) needs { http.Client } {
+    let base = trim_slash_end(issuer)
+    let fallback_auth = "${base}/authorize"
+    let fallback_tok = "${base}/oauth/token"
+    let disc_url = "${base}/.well-known/openid-configuration"
+    let req = http.ClientRequest.get(disc_url)
+    req.timeout = http.ClientTimeout {
+        connect_ms: 2_000u64,
+        headers_ms: 3_000u64,
+        idle_ms: 3_000u64,
+        total_ms: 3_000u64,
+    }
+    if (try http.Client.execute(req)) is .Ok(resp) {
+        if resp.status >= 200u16 && resp.status < 300u16 {
+            let cur = std.json.Cursor.new(resp.body.view_of())
+            let auth_ep = if (try cur.opt_str("authorization_endpoint")) is .Ok(.Some(v)) && !v.is_empty() {
+                v
+            } else {
+                fallback_auth.clone()
+            }
+            let tok_ep = if (try cur.opt_str("token_endpoint")) is .Ok(.Some(v)) && !v.is_empty() {
+                v
+            } else {
+                fallback_tok.clone()
+            }
+            return (auth_ep, tok_ep)
+        }
+    }
+    (fallback_auth, fallback_tok)
+}
+
+priv fn resolve_admin_identity(
+    rt: SharedRuntime,
+    admin_cfg: vaelway.core.AdminConfig,
+    peer_ip: vaelway.core.IpAddr,
+    headers: Map<str, str>,
+    now_secs: u64,
+) -> Option<vaelway.admin.AdminIdentity> needs { std.sys.Random, http.Client } {
+    let fallback_sec = rt.effective_session_secret(admin_cfg)
+    // Try Bearer / Session Cookie / Trusted Proxy first (without allow_insecure_no_auth)
+    let strict_cfg = admin_cfg.clone()
+    strict_cfg.allow_insecure_no_auth = false
+    if vaelway.admin.authenticate_admin_identity(
+        strict_cfg,
+        peer_ip,
+        headers,
+        now_secs,
+        .Some(fallback_sec),
+    ) is .Some(ident) {
+        return .Some(ident)
+    }
+    // Remote JWKS JWT auth when configured
+    if admin_cfg.jwt_auth is .Some(jwt_cfg) {
+        if jwt_cfg.enabled && !jwt_cfg.jwks_url.trim().is_empty() {
+            if rt.verify_jwt_header(jwt_cfg, headers, now_secs) is .Some(claims) {
+                let uname = if !claims.sub.is_empty() { claims.sub } else { "jwt-user" }
+                return .Some(vaelway.admin.AdminIdentity {
+                    username: uname,
+                    role: claims.role,
+                    method: "jwt",
+                })
+            }
+        }
+    }
+    // Explicit opt-in insecure no-auth fallback
+    if admin_cfg.allow_insecure_no_auth {
+        return .Some(vaelway.admin.AdminIdentity {
+            username: "anonymous",
+            role: "admin",
+            method: "insecure",
+        })
+    }
+    .None
+}
+
 /// Applies a blue/green deployment mutation (`stage`, `shift`, `promote`, `rollback`) on `rt`,
 /// recompiles the active snapshot with authoritative weights, and persists an audit entry.
 priv fn handle_deployment_action(
@@ -380,7 +547,7 @@ pub fn dispatch_admin_http(
     headers: Map<str, str>,
     body: Vec<u8>,
     peer_ip_str: str,
-) -> http.Response needs { std.sys.Fs, std.sys.Clock } {
+) -> http.Response needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     let path = split_path_only(target)
     let now_secs = std.sys.Clock.now() / 1_000_000_000u64
 
@@ -395,7 +562,7 @@ pub fn dispatch_admin_http(
         },
     )
 
-    // 1. Public unauthenticated endpoints
+    // 1. Public unauthenticated probe endpoints
     if method == "GET" && path == "/healthz" {
         return admin_json_resp(200u16, "{\"status\":\"ok\"}")
     }
@@ -413,17 +580,10 @@ pub fn dispatch_admin_http(
             .with_content_type("text/plain; version=0.0.4")
     }
 
-    // 2. Authenticate control-plane request
-    let peer_ip = vaelway.core.parse_ip_addr(peer_ip_str) catch {
-        vaelway.core.IpParseError { .. } => vaelway.core.IpAddr.V4(vaelway.core.Ipv4Addr { bits: 0x7f00_0001u32 })
-    }
-    let .Some(actor) = vaelway.admin.authenticate_admin_request(admin_cfg, peer_ip, headers, now_secs) else {
-        return admin_json_resp(401u16, "{\"error\":\"unauthorized\"}")
-    }
-
-    // 3. Dashboard UI (when enabled)
     let ui_base = if dash_cfg.base_path.trim().is_empty() { "/ui" } else { dash_cfg.base_path.trim() }
     let ui_slash = if ui_base.ends_with("/") { ui_base.clone() } else { "${ui_base}/" }
+
+    // 2. Dashboard UI shell (when enabled; interactive UI handles sign-in via /api/v1/auth/*)
     if dash_cfg.enabled && method == "GET" && (path == ui_base || path == ui_slash) {
         let html = vaelway.admin.dashboard_html(ui_base)
         return http.Response.bytes(200u16, std.bytes.of_str(html))
@@ -432,6 +592,166 @@ pub fn dispatch_admin_http(
             .with_header("x-content-type-options", "nosniff")
             .with_header("x-frame-options", "DENY")
     }
+
+    // 3. Session & OIDC authentication endpoints
+    let peer_ip = vaelway.core.parse_ip_addr(peer_ip_str) catch {
+        vaelway.core.IpParseError { .. } => vaelway.core.IpAddr.V4(vaelway.core.Ipv4Addr { bits: 0x7f00_0001u32 })
+    }
+
+    if method == "POST" && path == "/api/v1/auth/login" {
+        let body_text = if (try std.text.from_utf8(body)) is .Ok(s) { s } else { "" }
+        let username = extract_json_str_field(body_text, "username") ?? ""
+        let password = extract_json_str_field(body_text, "password") ?? ""
+        if username.is_empty() || password.is_empty() {
+            return admin_json_resp(401u16, "{\"error\":\"invalid_credentials\"}")
+        }
+        let matched_role: Option<str> = .None
+        for u in admin_cfg.users {
+            if u.username == username && vaelway.admin.verify_password(password, u.password_hash.expose()) {
+                matched_role = .Some(u.role.clone())
+                break
+            }
+        }
+        let .Some(role) = matched_role else {
+            return admin_json_resp(401u16, "{\"error\":\"invalid_credentials\"}")
+        }
+        let ttl_secs = if admin_cfg.session_ttl.as_secs() > 0u64 { admin_cfg.session_ttl.as_secs() } else { 28_800u64 }
+        let secret = rt.effective_session_secret(admin_cfg)
+        let tok = vaelway.admin.issue_session_token(secret, username, role, now_secs, ttl_secs)
+        let eu = vaelway.core.json_escape(username)
+        let er = vaelway.core.json_escape(role)
+        let cookie_val = "vaelway_session=${tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${ttl_secs}"
+        return admin_json_resp(200u16, "{\"username\":\"${eu}\",\"role\":\"${er}\"}")
+            .with_header("set-cookie", cookie_val)
+    }
+
+    if method == "POST" && path == "/api/v1/auth/logout" {
+        return admin_json_resp(200u16, "{\"ok\":true}")
+            .with_header("set-cookie", "vaelway_session=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0")
+    }
+
+    if method == "GET" && path == "/api/v1/auth/me" {
+        let .Some(ident) = resolve_admin_identity(rt, admin_cfg, peer_ip, headers, now_secs) else {
+            return admin_json_resp(401u16, "{\"authenticated\":false,\"error\":\"unauthorized\"}")
+        }
+        let eu = vaelway.core.json_escape(ident.username)
+        let er = vaelway.core.json_escape(ident.role)
+        let em = vaelway.core.json_escape(ident.method)
+        return admin_json_resp(
+            200u16,
+            "{\"authenticated\":true,\"username\":\"${eu}\",\"role\":\"${er}\",\"method\":\"${em}\"}",
+        )
+    }
+
+    if method == "GET" && path == "/api/v1/auth/oidc/login" {
+        let .Some(oidc_cfg) = admin_cfg.oidc else {
+            return admin_json_resp(404u16, "{\"error\":\"oidc_not_configured\"}")
+        }
+        if !oidc_cfg.enabled || oidc_cfg.issuer.trim().is_empty() || oidc_cfg.client_id.trim().is_empty() {
+            return admin_json_resp(404u16, "{\"error\":\"oidc_not_configured\"}")
+        }
+        let state_tok = random_hex_bytes(16u64)
+        let verifier = random_hex_bytes(32u64)
+        let challenge = vaelway.tls.pkce_s256_challenge(verifier)
+        let (auth_ep, _tok_ep) = discover_oidc_endpoints(oidc_cfg.issuer)
+        let redirect_uri = if !oidc_cfg.redirect_url.trim().is_empty() {
+            oidc_cfg.redirect_url.trim()
+        } else {
+            "http://${admin_cfg.bind}/api/v1/auth/oidc/callback"
+        }
+        let loc = "${auth_ep}?response_type=code&client_id=${url_encode_component(oidc_cfg.client_id)}&redirect_uri=${url_encode_component(redirect_uri)}&scope=openid%20profile%20email&state=${url_encode_component(state_tok)}&code_challenge=${url_encode_component(challenge)}&code_challenge_method=S256"
+        let oidc_secret = if !oidc_cfg.cookie_secret.expose().is_empty() {
+            oidc_cfg.cookie_secret.clone_secret()
+        } else {
+            rt.effective_session_secret(admin_cfg)
+        }
+        let state_cookie = vaelway.admin.issue_oidc_state_cookie(oidc_secret, state_tok, verifier, now_secs, 300u64)
+        return http.Response.bytes(302u16, std.bytes.of_str("Redirecting to OIDC provider"))
+            .with_content_type("text/plain; charset=utf-8")
+            .with_header("location", loc)
+            .with_header("set-cookie", "vaelway_oidc_state=${state_cookie}; Path=/; HttpOnly; SameSite=Lax; Max-Age=300")
+    }
+
+    if method == "GET" && path == "/api/v1/auth/oidc/callback" {
+        let .Some(oidc_cfg) = admin_cfg.oidc else {
+            return admin_json_resp(404u16, "{\"error\":\"oidc_not_configured\"}")
+        }
+        if !oidc_cfg.enabled || oidc_cfg.issuer.trim().is_empty() {
+            return admin_json_resp(404u16, "{\"error\":\"oidc_not_configured\"}")
+        }
+        let .Some(code) = parse_query_param(target, "code") else {
+            return admin_json_resp(400u16, "{\"error\":\"missing_code\"}")
+        }
+        let .Some(state_param) = parse_query_param(target, "state") else {
+            return admin_json_resp(400u16, "{\"error\":\"missing_state\"}")
+        }
+        let cookie_hdr = headers.lookup("cookie") ?? ""
+        let .Some(raw_state_cookie) = vaelway.admin.extract_cookie_value(cookie_hdr, "vaelway_oidc_state") else {
+            return admin_json_resp(401u16, "{\"error\":\"missing_oidc_state_cookie\"}")
+        }
+        let oidc_secret = if !oidc_cfg.cookie_secret.expose().is_empty() {
+            oidc_cfg.cookie_secret.clone_secret()
+        } else {
+            rt.effective_session_secret(admin_cfg)
+        }
+        let .Some(verifier) = vaelway.admin.verify_oidc_state_cookie(oidc_secret, raw_state_cookie, state_param, now_secs) else {
+            return admin_json_resp(401u16, "{\"error\":\"invalid_oidc_state\"}")
+        }
+        let (_auth_ep, tok_ep) = discover_oidc_endpoints(oidc_cfg.issuer)
+        let redirect_uri = if !oidc_cfg.redirect_url.trim().is_empty() {
+            oidc_cfg.redirect_url.trim()
+        } else {
+            "http://${admin_cfg.bind}/api/v1/auth/oidc/callback"
+        }
+        let form_body = "grant_type=authorization_code&code=${url_encode_component(code)}&redirect_uri=${url_encode_component(redirect_uri)}&client_id=${url_encode_component(oidc_cfg.client_id)}&code_verifier=${url_encode_component(verifier)}"
+        if oidc_cfg.client_secret is .Some(cs) {
+            let cs_raw = cs.expose().clone()
+            if !cs_raw.is_empty() {
+                let cs_enc = url_encode_component(cs_raw)
+                form_body = "${form_body}&client_secret=${cs_enc}"
+            }
+        }
+        let tok_req = http.ClientRequest.new(http.Method.Post, tok_ep)
+        tok_req.timeout = http.ClientTimeout {
+            connect_ms: 3_000u64,
+            headers_ms: 5_000u64,
+            idle_ms: 5_000u64,
+            total_ms: 5_000u64,
+        }
+        let _ = try tok_req.headers.set("content-type", "application/x-www-form-urlencoded")
+        tok_req.body = http.ClientBody.Text { data: form_body }
+        let .Ok(tok_resp) = (try http.Client.execute(tok_req)) else {
+            return admin_json_resp(502u16, "{\"error\":\"oidc_token_exchange_failed\"}")
+        }
+        if tok_resp.status < 200u16 || tok_resp.status >= 300u16 {
+            return admin_json_resp(502u16, "{\"error\":\"oidc_token_exchange_rejected\"}")
+        }
+        let tcur = std.json.Cursor.new(tok_resp.body.view_of())
+        let id_tok = if (try tcur.opt_str("id_token")) is .Ok(.Some(v)) && !v.is_empty() {
+            v
+        } else if (try tcur.opt_str("access_token")) is .Ok(.Some(v)) {
+            v
+        } else {
+            ""
+        }
+        let (uname, urole) = match vaelway.proxy.extract_jwt_claims_unverified(id_tok) {
+            .Some(cl) => (if !cl.sub.is_empty() { cl.sub } else { "oidc-user" }, cl.role)
+            .None => ("oidc-user", "admin")
+        }
+        let ttl_secs = if admin_cfg.session_ttl.as_secs() > 0u64 { admin_cfg.session_ttl.as_secs() } else { 28_800u64 }
+        let sess_secret = rt.effective_session_secret(admin_cfg)
+        let sess_tok = vaelway.admin.issue_session_token(sess_secret, uname, urole, now_secs, ttl_secs)
+        return http.Response.bytes(302u16, std.bytes.of_str("Signed in"))
+            .with_content_type("text/plain; charset=utf-8")
+            .with_header("location", ui_base)
+            .with_header("set-cookie", "vaelway_session=${sess_tok}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${ttl_secs}")
+    }
+
+    // 4. Authenticate control-plane request
+    let .Some(ident) = resolve_admin_identity(rt, admin_cfg, peer_ip, headers, now_secs) else {
+        return admin_json_resp(401u16, "{\"error\":\"unauthorized\"}")
+    }
+    let actor = "${ident.method}:${ident.username}"
 
     // 4. Control-plane API endpoints
     if method == "GET" && path == "/api/v1/status" {
@@ -617,7 +937,7 @@ pub layer VaelwayAdminExchange(
     rt: SharedRuntime,
     config_path: Option<str>,
     env_overrides: Map<str, str>,
-): http.Exchange needs { std.sys.Fs, std.sys.Clock } {
+): http.Exchange needs { std.sys.Fs, std.sys.Clock, std.sys.Random, http.Client } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let methods: [http.Method; 6] = [
             http.Method.Get,
@@ -674,10 +994,16 @@ pub fn run_admin_listener(
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
     http.WorkerLane,
     http.PipeLane,
 } fails { vaelway.core.VaelwayError } {
+    let client_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide {
+        http.DnsLookup,
+        http.ClientFetch(client_cfg),
         VaelwayAdminExchange(rt, config_path, env_overrides),
         http.Ticker.None,
         http.SseHub.None,

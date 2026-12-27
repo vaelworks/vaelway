@@ -119,3 +119,40 @@ test "session_token_hmac_sha256_verification_and_tampering" {
     let long_tok = issue_session_token(long_sec, "bob", "viewer", 100, 600)
     assert verify_session_token(long_sec, long_tok, 200) is .Some(_)
 }
+
+test "dashboard_html_is_full_spa_and_trusted_proxy_shared_secret_and_oidc_state" {
+    let html = dashboard_html("/ui")
+    assert html.len() > 8_192u64
+    assert html.contains("Vaelway Control Plane")
+    assert html.contains("/api/v1/auth/login")
+    assert html.contains("/api/v1/auth/oidc/login")
+    assert html.contains("graphite-copper")
+
+    // Trusted proxy shared_secret enforcement
+    let tp = vaelway.core.TrustedProxyAuthConfig {
+        enabled: true,
+        trusted_cidrs: ["10.0.0.0/8"],
+        shared_secret: .Some(vaelway.core.SecretString.new("proxy-hmac-secret")),
+    }
+    let peer = vaelway.core.parse_ip_addr("10.0.0.5") catch {
+        vaelway.core.IpParseError { .. } => return
+    }
+    let hdrs: Map<str, str> = Map.new()
+    hdrs.insert("x-vaelspire-user", "alice")
+    hdrs.insert("x-vaelspire-role", "admin")
+    // Missing shared secret -> denied
+    assert authenticate_trusted_proxy(tp, peer, hdrs) is .None
+    // Wrong shared secret -> denied
+    hdrs.insert("x-vaelspire-secret", "wrong")
+    assert authenticate_trusted_proxy(tp, peer, hdrs) is .None
+    // Correct shared secret -> allowed
+    hdrs.insert("x-vaelspire-secret", "proxy-hmac-secret")
+    assert authenticate_trusted_proxy(tp, peer, hdrs) is .Some(_)
+
+    // OIDC PKCE state cookie round-trip
+    let oidc_sec = vaelway.core.SecretString.new("oidc-cookie-key")
+    let sc = issue_oidc_state_cookie(oidc_sec, "st-123", "verifier-abc", 1_000u64, 300u64)
+    assert (verify_oidc_state_cookie(oidc_sec, sc, "st-123", 1_100u64) ?? "") == "verifier-abc"
+    assert verify_oidc_state_cookie(oidc_sec, sc, "wrong-state", 1_100u64) is .None
+    assert verify_oidc_state_cookie(oidc_sec, sc, "st-123", 1_500u64) is .None
+}

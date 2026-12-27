@@ -1,0 +1,285 @@
+namespace vaelway.proxy
+
+/// Default TTL in seconds for cached remote JWKS documents.
+pub const DEFAULT_JWKS_CACHE_TTL_SECS: u64 = 300u64
+
+/// Single JSON Web Key entry parsed from a JWKS document (`{"keys":[...]}`).
+pub struct JwkKey {
+    pub kid: str = ""
+    pub kty: str = ""
+    pub alg: str = ""
+    pub crv: str = ""
+    pub k_b64: str = ""
+    pub x_b64: str = ""
+    pub y_b64: str = ""
+    pub n_b64: str = ""
+    pub e_b64: str = ""
+}
+
+/// Cached JWKS document fetched from a remote `jwks_url`.
+pub struct JwksDocument {
+    pub keys: Vec<JwkKey> = []
+    pub fetched_at_secs: u64 = 0u64
+}
+
+/// Deep-clones a `JwksDocument` into an owned value.
+pub fn JwksDocument.clone_doc(d: JwksDocument) -> JwksDocument {
+    let ks: Vec<JwkKey> = []
+    for i in 0u64..d.keys.len() {
+        let k = d.keys[i]
+        ks.push(JwkKey {
+            kid: k.kid.clone(),
+            kty: k.kty.clone(),
+            alg: k.alg.clone(),
+            crv: k.crv.clone(),
+            k_b64: k.k_b64.clone(),
+            x_b64: k.x_b64.clone(),
+            y_b64: k.y_b64.clone(),
+            n_b64: k.n_b64.clone(),
+            e_b64: k.e_b64.clone(),
+        })
+    }
+    JwksDocument { keys: ks, fetched_at_secs: d.fetched_at_secs }
+}
+
+/// Verified JWT claims extracted from a signed JWT.
+pub struct JwtClaims {
+    pub sub: str = ""
+    pub iss: str = ""
+    pub aud: str = ""
+    pub role: str = "viewer"
+    pub email: str = ""
+    pub exp: u64 = 0u64
+}
+
+/// Decodes an unpadded (or padded) base64url string into raw bytes.
+pub fn base64url_decode(s: str) -> Option<Vec<u8>> {
+    let out: Vec<u8> = []
+    let acc: u32 = 0u32
+    let bits: u32 = 0u32
+    let i: u64 = 0u64
+    while i < s.len() {
+        let c = s.byte(i)
+        if c == '=' {
+            break
+        }
+        let val: u32 = if c >= 'A' && c <= 'Z' {
+            (c - 'A').to_u32()
+        } else if c >= 'a' && c <= 'z' {
+            (c - 'a' + 26u8).to_u32()
+        } else if c >= '0' && c <= '9' {
+            (c - '0' + 52u8).to_u32()
+        } else if c == '-' || c == '+' {
+            62u32
+        } else if c == '_' || c == '/' {
+            63u32
+        } else {
+            return .None
+        }
+        acc = (acc << 6u32) | val
+        bits += 6u32
+        if bits >= 8u32 {
+            bits -= 8u32
+            out.push(((acc >> bits) & 0xffu32).to_u8())
+        }
+        i += 1u64
+    }
+    .Some(out)
+}
+
+/// Parses a JSON Web Key Set (`{"keys":[...]}`) response body into a `JwksDocument`.
+pub fn parse_jwks_json(
+    body: [u8],
+    now_secs: u64,
+) -> JwksDocument fails { vaelway.core.VaelwayError } {
+    let cur = std.json.Cursor.new(body)
+    let keys_field = cur.get_field("keys") catch {
+        std.json.Bad { .. } => fail vaelway.core.VaelwayError.Auth("invalid JWKS JSON document")
+    }
+    let .Some(arr_c) = keys_field else {
+        fail vaelway.core.VaelwayError.Auth("JWKS JSON missing 'keys' array")
+    }
+    let ac = arr_c
+    let keys: Vec<JwkKey> = []
+    loop {
+        let elem_opt = ac.next_elem() catch {
+            std.json.Bad { .. } => fail vaelway.core.VaelwayError.Auth("invalid entry in JWKS 'keys' array")
+        }
+        let .Some(item) = elem_opt else {
+            break
+        }
+        let kid = if (try item.opt_str("kid")) is .Ok(.Some(v)) { v } else { "" }
+        let kty = if (try item.opt_str("kty")) is .Ok(.Some(v)) { v } else { "" }
+        let alg = if (try item.opt_str("alg")) is .Ok(.Some(v)) { v } else { "" }
+        let crv = if (try item.opt_str("crv")) is .Ok(.Some(v)) { v } else { "" }
+        let k_b64 = if (try item.opt_str("k")) is .Ok(.Some(v)) { v } else { "" }
+        let x_b64 = if (try item.opt_str("x")) is .Ok(.Some(v)) { v } else { "" }
+        let y_b64 = if (try item.opt_str("y")) is .Ok(.Some(v)) { v } else { "" }
+        let n_b64 = if (try item.opt_str("n")) is .Ok(.Some(v)) { v } else { "" }
+        let e_b64 = if (try item.opt_str("e")) is .Ok(.Some(v)) { v } else { "" }
+        if !kty.is_empty() {
+            keys.push(JwkKey { kid, kty, alg, crv, k_b64, x_b64, y_b64, n_b64, e_b64 })
+        }
+    }
+    JwksDocument { keys, fetched_at_secs: now_secs }
+}
+
+/// Fetches a remote JWKS document over HTTP(S) using `http.Client` with a 5s timeout.
+pub fn fetch_jwks_json(
+    url: str,
+    now_secs: u64,
+) -> JwksDocument needs { http.Client } fails { vaelway.core.VaelwayError } {
+    let req = http.ClientRequest.get(url.trim())
+    req.timeout = http.ClientTimeout {
+        connect_ms: 3_000u64,
+        headers_ms: 5_000u64,
+        idle_ms: 5_000u64,
+        total_ms: 5_000u64,
+    }
+    let resp = http.Client.execute(req) catch {
+        _ => fail vaelway.core.VaelwayError.Auth("failed to fetch JWKS from '${url}'")
+    }
+    if resp.status < 200u16 || resp.status >= 300u16 {
+        fail vaelway.core.VaelwayError.Auth("JWKS endpoint '${url}' returned HTTP ${resp.status}")
+    }
+    parse_jwks_json(resp.body.view_of(), now_secs)?
+}
+
+/// Constant-time byte slice equality.
+priv fn bytes_ct_eq(a: [u8], b: [u8]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    let diff: u8 = 0u8
+    for i in 0u64..a.len {
+        diff |= a[i] ^ b[i]
+    }
+    diff == 0u8
+}
+
+/// Parses JWT payload claims from a base64url-encoded JWT payload segment.
+pub fn parse_jwt_payload_claims(payload_b64: str) -> Option<JwtClaims> {
+    let .Some(payload_bytes) = base64url_decode(payload_b64) else {
+        return .None
+    }
+    let cur = std.json.Cursor.new(payload_bytes.view_of())
+    let sub = if (try cur.opt_str("sub")) is .Ok(.Some(v)) { v } else { "" }
+    let iss = if (try cur.opt_str("iss")) is .Ok(.Some(v)) { v } else { "" }
+    let aud = if (try cur.opt_str("aud")) is .Ok(.Some(v)) { v } else { "" }
+    let email = if (try cur.opt_str("email")) is .Ok(.Some(v)) { v } else { "" }
+    let pref = if (try cur.opt_str("preferred_username")) is .Ok(.Some(v)) { v } else { "" }
+    let role = if (try cur.opt_str("role")) is .Ok(.Some(v)) {
+        if v.trim().is_empty() { "viewer" } else { v.trim() }
+    } else {
+        "viewer"
+    }
+    let exp: u64 = if (try cur.opt_i64("exp")) is .Ok(.Some(n)) {
+        if n > 0i64 { n.to_u64() } else { 0u64 }
+    } else {
+        0u64
+    }
+    let effective_sub = if !sub.is_empty() {
+        sub
+    } else if !pref.is_empty() {
+        pref
+    } else {
+        email.clone()
+    }
+    .Some(JwtClaims { sub: effective_sub, iss, aud, role, email, exp })
+}
+
+/// Extracts claims from a 3-segment JWT string (e.g. an OIDC ID token returned directly
+/// from a trusted token endpoint over TLS/HTTP).
+pub fn extract_jwt_claims_unverified(token: str) -> Option<JwtClaims> {
+    let parts = token.trim().split(".")
+    if parts.len() != 3u64 {
+        return .None
+    }
+    parse_jwt_payload_claims(parts[1])
+}
+
+/// Verifies a compact JWS (`header.payload.signature`) against `jwks` and `cfg` (`issuer`,
+/// `audience`, `exp`, and cryptographic signature for `HS256` / `EdDSA`).
+pub fn verify_jwt_with_jwks(
+    token: str,
+    jwks: JwksDocument,
+    cfg: vaelway.core.JwtAuthConfig,
+    now_secs: u64,
+) -> Option<JwtClaims> {
+    let parts = token.trim().split(".")
+    if parts.len() != 3u64 {
+        return .None
+    }
+    let hdr_b64 = parts[0]
+    let pay_b64 = parts[1]
+    let sig_b64 = parts[2]
+
+    let .Some(hdr_bytes) = base64url_decode(hdr_b64) else {
+        return .None
+    }
+    let hdr_cur = std.json.Cursor.new(hdr_bytes.view_of())
+    let alg = if (try hdr_cur.opt_str("alg")) is .Ok(.Some(v)) { v } else { "" }
+    let kid = if (try hdr_cur.opt_str("kid")) is .Ok(.Some(v)) { v } else { "" }
+    if alg.is_empty() || vaelway.core.ascii_lower(alg) == "none" {
+        return .None
+    }
+
+    let .Some(sig_bytes) = base64url_decode(sig_b64) else {
+        return .None
+    }
+    let signing_input = std.bytes.of_str("${hdr_b64}.${pay_b64}")
+
+    // Find matching key(s) and verify cryptographic signature
+    let verified = false
+    for i in 0u64..jwks.keys.len() {
+        let k = jwks.keys[i]
+        if !kid.is_empty() && !k.kid.is_empty() && k.kid != kid {
+            continue
+        }
+        if alg == "HS256" && k.kty == "oct" && !k.k_b64.is_empty() {
+            if base64url_decode(k.k_b64) is .Some(key_bytes) {
+                let mac = std.crypto.HmacSha256.new(key_bytes.view_of())
+                mac.update(signing_input.view_of())
+                let expected = mac.finish()
+                if bytes_ct_eq(expected, sig_bytes.view_of()) {
+                    verified = true
+                    break
+                }
+            }
+        } else if alg == "EdDSA" && k.kty == "OKP" && !k.x_b64.is_empty() {
+            if base64url_decode(k.x_b64) is .Some(pub_bytes) {
+                if pub_bytes.len() == 32u64 && sig_bytes.len() == 64u64 {
+                    let pk: [u8; 32] = [0u8; 32]
+                    for j in 0u64..32u64 {
+                        pk[j] = pub_bytes[j]
+                    }
+                    if std.crypto.ed25519_verify_bytes(pk, signing_input.view_of(), sig_bytes.view_of()) is .Valid {
+                        verified = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    if !verified {
+        return .None
+    }
+
+    let .Some(claims) = parse_jwt_payload_claims(pay_b64) else {
+        return .None
+    }
+    if claims.exp > 0u64 && claims.exp <= now_secs {
+        return .None
+    }
+    if cfg.issuer is .Some(want_iss) {
+        if !want_iss.is_empty() && claims.iss != want_iss {
+            return .None
+        }
+    }
+    if cfg.audience is .Some(want_aud) {
+        if !want_aud.is_empty() && claims.aud != want_aud {
+            return .None
+        }
+    }
+    .Some(claims)
+}

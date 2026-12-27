@@ -14,6 +14,9 @@ priv fn run_admin_listener_bg(
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
     http.WorkerLane,
     http.PipeLane,
 } {
@@ -483,6 +486,256 @@ test "live_admin_http1_keepalive_five_requests_single_tcp_conn" {
         }.release()
         rt.release()
         std.sync.Channel.release<u16>(move port_ch)
+        std.sync.Shared.release_mutex_with<Option<http.ServerHandle>>(move handle_slot, |move opt: Option<http.ServerHandle>| {
+            if move opt is .Some(h) { h.release() }
+        })
+    }
+}
+
+priv fn serve_mock_jwks_once(
+    port_ch: std.sync.Channel<u16>,
+    jwks_json: str,
+) needs { std.sys.Net } {
+    let listen_res = try std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0u16),
+        std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 },
+    )
+    let .Ok(lfd) = move listen_res else {
+        let _ = port_ch.send(0u16)
+        return
+    }
+    defer std.sys.Net.close_quiet(move lfd)
+    let port = if (try std.sys.Net.local_port(lfd)) is .Ok(p) { p } else { 0u16 }
+    let _ = port_ch.send(port)
+    if port == 0u16 {
+        return
+    }
+    if (try std.sys.Net.accept(lfd)) is .Ok(conn) {
+        let rx = std.bytes.Bytes.with_capacity(1024u64)
+        let _ = try std.sys.Net.recv_upto(conn, mut rx, 1024u64)
+        let resp = std.bytes.of_str(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: ${jwks_json.len()}\r\nConnection: close\r\n\r\n${jwks_json}",
+        )
+        let _ = try std.sys.Net.send(conn, resp.view_of())
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+priv fn sign_test_hs256_jwt(secret: str, kid: str, sub: str, iss: str, aud: str, exp: u64) -> str {
+    let hdr = "{\"alg\":\"HS256\",\"typ\":\"JWT\",\"kid\":\"${kid}\"}"
+    let pay = "{\"sub\":\"${sub}\",\"iss\":\"${iss}\",\"aud\":\"${aud}\",\"role\":\"admin\",\"exp\":${exp}}"
+    let h_b64 = vaelway.tls.base64url_encode(std.bytes.of_str(hdr).view_of())
+    let p_b64 = vaelway.tls.base64url_encode(std.bytes.of_str(pay).view_of())
+    let signing = "${h_b64}.${p_b64}"
+    let mac = std.crypto.HmacSha256.new(std.bytes.of_str(secret).view_of())
+    mac.update(std.bytes.of_str(signing).view_of())
+    let sig_b64 = vaelway.tls.base64url_encode(mac.finish())
+    "${signing}.${sig_b64}"
+}
+
+test "live_admin_dashboard_sessions_jwks_and_oidc_login_redirect" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.WorkerLane.None,
+        http.PipeLane.None,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        // 1. Start a live loopback mock JWKS server serving an HS256 oct JWK
+        let jwk_secret = "jwks-hs256-super-secret"
+        let jwk_k_b64 = vaelway.tls.base64url_encode(std.bytes.of_str(jwk_secret).view_of())
+        let jwks_json = "{\"keys\":[{\"kty\":\"oct\",\"kid\":\"k1\",\"alg\":\"HS256\",\"k\":\"${jwk_k_b64}\"}]}"
+        let jwks_port_ch = std.sync.Channel.new<u16>(1u64)
+
+        let pw_hash = vaelway.admin.hash_password("hunter2", "saltsalt", 1_000u32) catch {
+            _ => {
+                assert false
+                std.sync.Channel.release<u16>(move jwks_port_ch)
+                return
+            }
+        }
+
+        let rt = SharedRuntime.new(VaelwayRuntime.new())
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+        let handle_slot = std.sync.Shared.new_mutex<Option<http.ServerHandle>>(Option<http.ServerHandle>.None)
+        let rt_state = rt.state.share()
+        let rt_tls = rt.tls_server.share()
+        let rt_ready = rt.ready.share()
+        let rt_shut = rt.shutting_down.share()
+        let rt_rr = rt.rr_counter.share()
+
+        scope {
+            let t_jwks = fork {
+                serve_mock_jwks_once(jwks_port_ch, jwks_json)
+            }
+            let jwks_port = if (try jwks_port_ch.recv()) is .Ok(p) { p } else { 0u16 }
+            assert jwks_port > 0u16
+
+            // Configure admin via UCL to also verify UCL decoding of users/session/jwt_auth/oidc!
+            let ucl_cfg = """
+            version = 1
+            admin {
+                enabled = true
+                bind = "127.0.0.1:9090"
+                session_secret = "admin-session-signing-secret"
+                session_ttl = "4h"
+                users = [
+                    { username = "alice", password_hash = "${pw_hash}", role = "admin" }
+                ]
+                jwt_auth {
+                    enabled = true
+                    jwks_url = "http://127.0.0.1:${jwks_port}/jwks.json"
+                    issuer = "https://idp.test"
+                    audience = "vaelway-admin"
+                }
+                oidc {
+                    enabled = true
+                    issuer = "https://sso.example.test"
+                    client_id = "vaelway-ui"
+                    redirect_url = "http://127.0.0.1:9090/api/v1/auth/oidc/callback"
+                    cookie_secret = "oidc-cookie-signing-secret"
+                }
+            }
+            dashboard {
+                enabled = true
+                base_path = "/ui"
+            }
+            """
+            let parsed_cfg = try vaelway.config.load_ucl_config(ucl_cfg)
+            assert parsed_cfg is .Ok(_)
+            if move parsed_cfg is .Ok(cfg) {
+                assert cfg.admin.users.len() == 1u64
+                assert cfg.admin.jwt_auth is .Some(_)
+                assert cfg.admin.oidc is .Some(_)
+                let _ = try rt.apply_config("boot", move cfg, [])
+            }
+            rt.set_ready(true)
+
+            let t_admin = fork {
+                run_admin_listener_bg(
+                    port_ch,
+                    handle_slot,
+                    rt_state,
+                    rt_tls,
+                    rt_ready,
+                    rt_shut,
+                    rt_rr,
+                    .None,
+                )
+            }
+            let port = if (try port_ch.recv()) is .Ok(p) { p } else { 0u16 }
+            assert port > 0u16
+            let base = "http://127.0.0.1:${port}"
+
+            // A. GET /ui returns full interactive dashboard HTML (>8 KB)
+            let ui_res = try http.Client.execute(http.ClientRequest.get("${base}/ui"))
+            assert ui_res is .Ok(_)
+            if ui_res is .Ok(r) {
+                assert r.status == 200u16
+                let html = if (try r.text()) is .Ok(s) { s } else { "" }
+                assert html.len() > 8_192u64
+                assert html.contains("Vaelway Control Plane")
+            }
+
+            // B. POST /api/v1/auth/login with bad password -> 401
+            let bad_login = http.ClientRequest.new(.Post, "${base}/api/v1/auth/login")
+            bad_login.body = http.ClientBody.Text { data: "{\"username\":\"alice\",\"password\":\"wrong\"}" }
+            let bad_res = try http.Client.execute(bad_login)
+            assert bad_res is .Ok(_)
+            if bad_res is .Ok(r) { assert r.status == 401u16 }
+
+            // C. POST /api/v1/auth/login with valid credentials -> 200 + Set-Cookie: vaelway_session=...
+            let ok_login = http.ClientRequest.new(.Post, "${base}/api/v1/auth/login")
+            ok_login.body = http.ClientBody.Text { data: "{\"username\":\"alice\",\"password\":\"hunter2\"}" }
+            let login_res = try http.Client.execute(ok_login)
+            assert login_res is .Ok(_)
+            let session_cookie = ""
+            if login_res is .Ok(r) {
+                assert r.status == 200u16
+                let sc = r.header("set-cookie") ?? ""
+                assert sc.contains("vaelway_session=")
+                assert sc.contains("HttpOnly")
+                if vaelway.admin.extract_cookie_value(sc, "vaelway_session") is .Some(v) {
+                    session_cookie = v
+                }
+            }
+            assert !session_cookie.is_empty()
+
+            // D. Cookie authenticates GET /api/v1/auth/me and GET /api/v1/status
+            let me_req = http.ClientRequest.get("${base}/api/v1/auth/me")
+            let _ = try me_req.headers.set("cookie", "vaelway_session=${session_cookie}")
+            let me_res = try http.Client.execute(me_req)
+            assert me_res is .Ok(_)
+            if me_res is .Ok(r) {
+                assert r.status == 200u16
+                let txt = if (try r.text()) is .Ok(s) { s } else { "" }
+                assert txt.contains("\"authenticated\":true")
+                assert txt.contains("\"username\":\"alice\"")
+            }
+
+            let st_req = http.ClientRequest.get("${base}/api/v1/status")
+            let _ = try st_req.headers.set("cookie", "vaelway_session=${session_cookie}")
+            let st_res = try http.Client.execute(st_req)
+            assert st_res is .Ok(_)
+            if st_res is .Ok(r) { assert r.status == 200u16 }
+
+            // E. POST /api/v1/auth/logout clears cookie with Max-Age=0
+            let lo_res = try http.Client.execute(http.ClientRequest.new(.Post, "${base}/api/v1/auth/logout"))
+            assert lo_res is .Ok(_)
+            if lo_res is .Ok(r) {
+                assert r.status == 200u16
+                assert (r.header("set-cookie") ?? "").contains("Max-Age=0")
+            }
+
+            // F. Remote JWKS JWT auth: valid HS256 JWT -> 200, invalid JWT -> 401
+            let now_secs = std.sys.Clock.now() / 1_000_000_000u64
+            let good_jwt = sign_test_hs256_jwt(jwk_secret, "k1", "svc-bot", "https://idp.test", "vaelway-admin", now_secs + 3_600u64)
+            let jwt_req = http.ClientRequest.get("${base}/api/v1/auth/me")
+            let _ = try jwt_req.headers.set("authorization", "Bearer ${good_jwt}")
+            let jwt_res = try http.Client.execute(jwt_req)
+            assert jwt_res is .Ok(_)
+            if jwt_res is .Ok(r) {
+                assert r.status == 200u16
+                let txt = if (try r.text()) is .Ok(s) { s } else { "" }
+                assert txt.contains("\"username\":\"svc-bot\"")
+                assert txt.contains("\"method\":\"jwt\"")
+            }
+
+            let bad_jwt = sign_test_hs256_jwt("wrong-key", "k1", "svc-bot", "https://idp.test", "vaelway-admin", now_secs + 3_600u64)
+            let bad_jwt_req = http.ClientRequest.get("${base}/api/v1/auth/me")
+            let _ = try bad_jwt_req.headers.set("authorization", "Bearer ${bad_jwt}")
+            let bad_jwt_res = try http.Client.execute(bad_jwt_req)
+            assert bad_jwt_res is .Ok(_)
+            if bad_jwt_res is .Ok(r) { assert r.status == 401u16 }
+
+            // G. OIDC login redirect returns 302 with PKCE S256 challenge & state cookie
+            let oidc_res = try http.Client.execute(http.ClientRequest.get("${base}/api/v1/auth/oidc/login"))
+            assert oidc_res is .Ok(_)
+            if oidc_res is .Ok(r) {
+                assert r.status == 302u16
+                let loc = r.header("location") ?? ""
+                assert loc.contains("code_challenge_method=S256")
+                assert loc.contains("code_challenge=")
+                assert loc.contains("state=")
+                assert (r.header("set-cookie") ?? "").contains("vaelway_oidc_state=")
+            }
+
+            shutdown_server_slot(handle_slot)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_admin)
+            let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_jwks)
+        }
+
+        SharedRuntime {
+            state: move rt_state,
+            tls_server: move rt_tls,
+            ready: move rt_ready,
+            shutting_down: move rt_shut,
+            rr_counter: move rt_rr,
+        }.release()
+        rt.release()
+        std.sync.Channel.release<u16>(move port_ch)
+        std.sync.Channel.release<u16>(move jwks_port_ch)
         std.sync.Shared.release_mutex_with<Option<http.ServerHandle>>(move handle_slot, |move opt: Option<http.ServerHandle>| {
             if move opt is .Some(h) { h.release() }
         })

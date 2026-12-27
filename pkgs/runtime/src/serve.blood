@@ -304,6 +304,9 @@ priv fn run_admin_from_channel(
     std.sys.Net,
     std.sys.Poll,
     std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
     http.WorkerLane,
     http.PipeLane,
 } {
