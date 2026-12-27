@@ -363,6 +363,71 @@ priv fn run_acme_from_parts(
     run_acme_renewal_loop(rt, cfg, stop)
 }
 
+/// Periodically flushes batched OpenTelemetry spans to `cfg.observability.otel.endpoint`
+/// via OTLP/HTTP JSON until `stop` or `rt.is_shutting_down()` is set.
+pub fn run_otel_export_loop(
+    rt: SharedRuntime,
+    interval_ms: u64,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+} {
+    let eff_interval = if interval_ms == 0u64 { 5_000u64 } else { interval_ms }
+    let client_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide {
+        http.DnsLookup,
+        http.ClientFetch(client_cfg),
+    } {
+        loop {
+            let done = rt.is_shutting_down()
+                || stop.with(|a: std.sync.Atomic<bool>| -> bool { a.load(std.sync.Ordering.Acquire) })
+            if done {
+                let _ = flush_otel_once(rt)
+                break
+            }
+            let slept: u64 = 0u64
+            while slept < eff_interval {
+                let quitting = rt.is_shutting_down()
+                    || stop.with(|a: std.sync.Atomic<bool>| -> bool { a.load(std.sync.Ordering.Acquire) })
+                if quitting {
+                    break
+                }
+                let step = if eff_interval - slept < 250u64 { eff_interval - slept } else { 250u64 }
+                wait_briefly(step * 1_000_000u64)
+                slept += step
+            }
+            let _ = flush_otel_once(rt)
+        }
+    }
+}
+
+priv fn run_otel_from_parts(
+    move state: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    move tls_server: std.sync.Shared<std.sync.Mutex<TlsServerSlot>>,
+    move ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    move shutting_down: std.sync.Shared<std.sync.Atomic<bool>>,
+    move rr_counter: std.sync.Shared<std.sync.Atomic<u64>>,
+    interval_ms: u64,
+    move stop: std.sync.Shared<std.sync.Atomic<bool>>,
+) needs {
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+} {
+    let rt = SharedRuntime { state, tls_server, ready, shutting_down, rr_counter }
+    defer rt.release()
+    defer stop.release()
+    run_otel_export_loop(rt, interval_ms, stop)
+}
+
 priv fn reload_config_from_disk(
     rt: SharedRuntime,
     config_path: str,
@@ -434,11 +499,12 @@ pub fn serve_runtime(
 
     // 2. Initialize SharedRuntime and apply generation 1.
     let rt = SharedRuntime.new(VaelwayRuntime.new())
+    rt.set_started_at_ns(std.sys.Clock.now())
     if !cfg.admin.audit_log_path.trim().is_empty() {
         rt.set_audit_log_path(.Some(cfg.admin.audit_log_path.clone()))
     }
     if cfg.observability.access_log.enabled && !cfg.observability.access_log.path.trim().is_empty() {
-        rt.set_access_log_path(.Some(cfg.observability.access_log.path.clone()))
+        rt.configure_access_log(cfg.observability.access_log)
     }
 
     let cfg_copy = cfg.clone()
@@ -691,6 +757,21 @@ pub fn serve_runtime(
                         rt_shut.share(),
                         rt_rr.share(),
                         acme_cfg,
+                        stop.share(),
+                    )
+                })
+            }
+
+            if cfg_copy.observability.otel.enabled {
+                let otel_interval_ms = cfg_copy.observability.otel.export_interval.millis
+                tasks.push(fork {
+                    run_otel_from_parts(
+                        rt_state.share(),
+                        rt_tls.share(),
+                        rt_ready.share(),
+                        rt_shut.share(),
+                        rt_rr.share(),
+                        otel_interval_ms,
                         stop.share(),
                     )
                 })

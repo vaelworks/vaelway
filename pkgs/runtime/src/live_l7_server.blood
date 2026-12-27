@@ -618,6 +618,8 @@ priv fn handle_tls_connection(
     std.tasks.Tasks,
 } {
     defer rt.release()
+    rt.inc_active_conns()
+    defer rt.dec_active_conns()
     let hs_timeout_ms = if listener.read_timeout.as_millis() == 0u64 { 10_000u64 } else { listener.read_timeout.as_millis() }
     let deadline = http.read_deadline(std.sys.Clock.now(), hs_timeout_ms)
 

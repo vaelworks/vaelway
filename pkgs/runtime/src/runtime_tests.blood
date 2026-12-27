@@ -258,3 +258,187 @@ test "shared_runtime_flags_tls_swap_and_audit_jsonl_persistence" {
         shared.release()
     }
 }
+
+test "audit_head_anchor_sync_and_daily_access_log_rotation" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.new() catch { _ => { assert false; return } }
+        let audit_path = std.path.join(tmp.path(), "audit.jsonl")
+        let head_path = vaelway.observability.audit_head_path(audit_path)
+        assert head_path.ends_with("audit.head")
+
+        let rt = SharedRuntime.new(VaelwayRuntime.new())
+        rt.set_audit_log_path(.Some(audit_path.clone()))
+        // Newly created audit.head is seeded with GENESIS_HASH
+        let init_head_opt: Option<str> = try std.sys.Fs.read_text(head_path)
+        assert (init_head_opt ?? "").trim() == vaelway.observability.AUDIT_GENESIS_HASH
+
+        let _ = try rt.append_audit_entry("2026-12-27T00:00:00Z", "admin", "config.put", "gen/1", "ok")
+        let _ = try rt.append_audit_entry("2026-12-27T00:00:01Z", "admin", "deploy.promote", "svc/web", "ok")
+        let expected_head = rt.state.with_mutex(|mut st: RuntimeState| -> str {
+            st.runtime.audit.last_hash.clone()
+        })
+        let saved_head_opt: Option<str> = try std.sys.Fs.read_text(head_path)
+        assert (saved_head_opt ?? "").trim() == expected_head
+        assert expected_head != vaelway.observability.AUDIT_GENESIS_HASH
+
+        // A fresh runtime pointed at the same audit.jsonl resumes from audit.head
+        let rt2 = SharedRuntime.new(VaelwayRuntime.new())
+        rt2.set_audit_log_path(.Some(audit_path.clone()))
+        let loaded_head = rt2.state.with_mutex(|mut st: RuntimeState| -> str {
+            st.runtime.audit.last_hash.clone()
+        })
+        assert loaded_head == expected_head
+        rt2.release()
+
+        // Daily log rotation: day 100 -> day 101 rotates access.jsonl to access.jsonl.100
+        let access_path = std.path.join(tmp.path(), "logs/access.jsonl")
+        rt.configure_access_log(vaelway.core.LogSinkConfig {
+            enabled: true,
+            path: access_path.clone(),
+            format: .Json,
+            rotation: .Daily,
+        })
+        write_access_log_line_at(rt, "{\"day\":100}\n", 100u64 * 86_400u64 + 10u64)
+        write_access_log_line_at(rt, "{\"day\":101}\n", 101u64 * 86_400u64 + 10u64)
+        rt.close_io_resources()
+
+        let rotated_opt: Option<str> = try std.sys.Fs.read_text("${access_path}.100")
+        let current_opt: Option<str> = try std.sys.Fs.read_text(access_path)
+        assert (rotated_opt ?? "").contains("\"day\":100")
+        assert (current_opt ?? "").contains("\"day\":101")
+        assert !(current_opt ?? "").contains("\"day\":100")
+
+        rt.release()
+        let _ = try std.r#test.TempDir.close(move tmp)
+    }
+}
+
+priv fn serve_one_otel_collector(
+    port_ch: std.sync.Channel<u16>,
+    captured: std.sync.Shared<std.sync.Mutex<str>>,
+) needs { std.sys.Net } {
+    let listen_res = try std.sys.Net.listen(
+        std.sys.SocketAddr.localhost(0u16),
+        std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 },
+    )
+    let .Ok(lfd) = move listen_res else {
+        let _ = port_ch.send(0u16)
+        return
+    }
+    defer std.sys.Net.close_quiet(move lfd)
+    let port = if (try std.sys.Net.local_port(lfd)) is .Ok(p) { p } else { 0u16 }
+    let _ = port_ch.send(port)
+    if port == 0u16 {
+        return
+    }
+    if (try std.sys.Net.accept(lfd)) is .Ok(conn) {
+        let rx = std.bytes.Bytes.with_capacity(4096u64)
+        let _ = try std.sys.Net.recv_upto(conn, mut rx, 4096u64)
+        let text = if (try std.text.from_utf8(rx.view_of().to_vec())) is .Ok(s) { s } else { "" }
+        captured.with_mutex(|mut dst: str| { dst = text.clone() })
+        let resp = std.bytes.of_str("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+        let _ = try std.sys.Net.send(conn, resp.view_of())
+        std.sys.Net.close_quiet(move conn)
+    }
+}
+
+test "prometheus_metrics_series_and_live_otlp_http_trace_export" {
+    provide {
+        std.sys.Host,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let port_ch = std.sync.Channel.new<u16>(1u64)
+        let captured = std.sync.Shared.new_mutex<str>("")
+
+        scope {
+            let t_col = fork {
+                serve_one_otel_collector(port_ch, captured)
+            }
+            let col_port = if (try port_ch.recv()) is .Ok(p) { p } else { 0u16 }
+            assert col_port > 0u16
+
+            let rt = SharedRuntime.new(VaelwayRuntime.new())
+            rt.set_started_at_ns(std.sys.Clock.now())
+            let ucl = """
+            version = 1
+            routes "hello" {
+                hosts = ["otel.test"]
+                paths = ["/hi"]
+                respond { status = 200; body = "ok" }
+            }
+            observability {
+                otel {
+                    enabled = true
+                    service_name = "vaelway-edge-test"
+                    endpoint = "http://127.0.0.1:${col_port}/v1/traces"
+                    sample_rate = 1.0
+                    export_interval = "2s"
+                    batch_size = 16
+                }
+            }
+            """
+            let parsed = try vaelway.config.load_ucl_config(ucl)
+            assert parsed is .Ok(_)
+            if move parsed is .Ok(cfg) {
+                let _ = try rt.apply_config("boot", move cfg, [])
+            }
+
+            // Dispatch one L7 request to populate metrics + OTel span
+            let listener = vaelway.core.ListenerConfig { bind: "127.0.0.1:80", protocol: .Http, tls: false }
+            let req = vaelway.proxy.LiveHttpRequest {
+                method: "GET",
+                host: "otel.test",
+                target: "/hi",
+                headers: Map.new(),
+                body: [],
+                peer_ip: "127.0.0.1",
+                is_tls: false,
+            }
+            let resp = rt.dispatch_l7(listener, req)
+            assert resp.status == 200u16
+
+            // Verify expanded Prometheus /metrics exposition
+            let mresp = dispatch_admin_http(
+                rt,
+                .None,
+                Map.new(),
+                "GET",
+                "/metrics",
+                Map.new(),
+                [],
+                "127.0.0.1",
+            )
+            let mtext = match mresp.body {
+                .Bytes(data) => if (try std.text.from_utf8(data.clone())) is .Ok(s) { s } else { "" }
+                .Text(data) => data.clone()
+                .Empty => ""
+            }
+            assert mtext.contains("vaelway_active_generation 1")
+            assert mtext.contains("vaelway_config_reloads_total 1")
+            assert mtext.contains("vaelway_routes_total 1")
+            assert mtext.contains("vaelway_http_requests_total 1")
+            assert mtext.contains("vaelway_http_responses_2xx_total 1")
+            assert mtext.contains("vaelway_http_request_duration_ms_count 1")
+            assert mtext.contains("vaelway_audit_chain_valid 1")
+            assert mtext.contains("vaelway_uptime_seconds ")
+            assert mtext.contains("vaelway_active_connections 0")
+
+            // Flush OTLP batch to live loopback collector
+            let flushed = flush_otel_once(rt)
+            assert flushed
+            let _ = t_col.join()
+
+            let got_req = captured.with_mutex(|mut s: str| -> str { s.clone() })
+            assert got_req.contains("POST /v1/traces HTTP/1.1")
+            assert got_req.contains("resourceSpans")
+            assert got_req.contains("vaelway-edge-test")
+            assert got_req.contains("GET hello")
+
+            rt.release()
+        }
+        std.sync.Channel.release<u16>(move port_ch)
+        std.sync.Shared.release_mutex<str>(move captured)
+    }
+}

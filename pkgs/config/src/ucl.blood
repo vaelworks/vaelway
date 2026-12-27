@@ -593,6 +593,26 @@ priv fn decode_root(root: Map<str, UclValue>) -> vaelway.core.VaelwayConfig {
                     cfg.observability.error_log = decode_log_sink(eo)
                 }
             }
+            if oo.get_view("otel") is .Some(otv) {
+                if otv is .Object(oto) {
+                    if get_bool(oto, "enabled") is .Some(b) { cfg.observability.otel.enabled = b }
+                    if get_str(oto, "service_name") is .Some(s) { cfg.observability.otel.service_name = s }
+                    if get_str(oto, "endpoint") is .Some(s) { cfg.observability.otel.endpoint = s }
+                    if oto.get_view("sample_rate") is .Some(srv) {
+                        match srv {
+                            .Float(f) => cfg.observability.otel.sample_rate = f
+                            .Int(n) => cfg.observability.otel.sample_rate = n.to_f64()
+                            _ => ()
+                        }
+                    }
+                    if get_duration(oto, "export_interval") is .Some(d) {
+                        cfg.observability.otel.export_interval = d
+                    }
+                    if get_int(oto, "batch_size") is .Some(bs) {
+                        if bs > 0 { cfg.observability.otel.batch_size = bs.to_u64() }
+                    }
+                }
+            }
         }
     }
 

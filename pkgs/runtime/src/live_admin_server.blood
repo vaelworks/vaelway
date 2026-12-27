@@ -573,7 +573,37 @@ pub fn dispatch_admin_http(
         return admin_json_resp(503u16, "{\"ready\":false}")
     }
     if method == "GET" && path == admin_cfg.metrics_path {
+        let now_ns = std.sys.Clock.now()
         let prom = rt.state.with_mutex(|mut st: RuntimeState| -> str {
+            let gen = st.runtime.engine.current_generation()
+            let (l_cnt, s_cnt, r_cnt, t_cnt) = if st.runtime.engine.active is .Some(ag) {
+                (
+                    ag.snapshot.listeners.len(),
+                    ag.snapshot.services.len(),
+                    ag.snapshot.config.routes.len(),
+                    ag.snapshot.tcp_services.len(),
+                )
+            } else {
+                (0u64, 0u64, 0u64, 0u64)
+            }
+            let certs_cnt = st.runtime.tls.certs.len()
+            let audit_cnt = st.runtime.audit.entries.len()
+            let audit_ok: i64 = if st.runtime.audit.verify() { 1i64 } else { 0i64 }
+            let uptime_secs: i64 = if st.started_at_ns > 0u64 && now_ns >= st.started_at_ns {
+                ((now_ns - st.started_at_ns) / 1_000_000_000u64).to_i64()
+            } else {
+                0i64
+            }
+            st.runtime.metrics.set_gauge("vaelway_active_generation", gen.to_i64())
+            st.runtime.metrics.set_gauge("vaelway_listeners_total", l_cnt.to_i64())
+            st.runtime.metrics.set_gauge("vaelway_services_total", s_cnt.to_i64())
+            st.runtime.metrics.set_gauge("vaelway_routes_total", r_cnt.to_i64())
+            st.runtime.metrics.set_gauge("vaelway_tcp_services_total", t_cnt.to_i64())
+            st.runtime.metrics.set_gauge("vaelway_certs_loaded_total", certs_cnt.to_i64())
+            st.runtime.metrics.set_gauge("vaelway_audit_entries_total", audit_cnt.to_i64())
+            st.runtime.metrics.set_gauge("vaelway_audit_chain_valid", audit_ok)
+            st.runtime.metrics.set_gauge("vaelway_uptime_seconds", uptime_secs)
+            st.runtime.metrics.set_gauge("vaelway_active_connections", st.active_conns)
             st.runtime.metrics.render_prometheus()
         })
         return http.Response.bytes(200u16, std.bytes.of_str(prom))

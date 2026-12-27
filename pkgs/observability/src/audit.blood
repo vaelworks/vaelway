@@ -125,6 +125,18 @@ pub fn AuditChain.verify_against_anchor(chain: AuditChain, expected: AuditAnchor
     anchor_entry.hash == expected.head_hash
 }
 
+/// Computes the sibling `.head` anchor file path for an `audit.jsonl` path
+/// (e.g. `/var/lib/vaelway/audit.jsonl` -> `/var/lib/vaelway/audit.head`,
+/// or `<path>.head` when `jsonl_path` does not end with `.jsonl`).
+pub fn audit_head_path(jsonl_path: str) -> str {
+    let p = jsonl_path.trim()
+    if p.ends_with(".jsonl") && p.len() > 6u64 {
+        "${p[0u64..(p.len() - 6u64)]}.head"
+    } else {
+        "${p}.head"
+    }
+}
+
 /// Renders an `AuditEntry` as a single JSONL line with JSON-escaped fields.
 pub fn AuditEntry.to_jsonl(e: AuditEntry) -> str {
     let ts = vaelway.core.json_escape(e.timestamp)

@@ -11,12 +11,21 @@ pub struct RuntimeState {
     pub rate_limiters: Map<str, vaelway.proxy.GcraLimiter> = Map.new()
     pub jwks_cache: Map<str, vaelway.proxy.JwksDocument> = Map.new()
     pub ephemeral_session_secret: str = ""
+    pub started_at_ns: u64 = 0u64
+    pub active_conns: i64 = 0i64
+    pub otel_cfg: vaelway.core.OtelConfig = vaelway.core.OtelConfig {}
+    pub otel_batcher: vaelway.observability.OtelBatcher = vaelway.observability.OtelBatcher.new("vaelway", 128u64)
 }
 
-/// Persistent append-only access log file descriptor avoiding per-request `stat`/`open`/`close`.
+/// Persistent append-only access log file descriptor avoiding per-request `stat`/`open`/`close`,
+/// with optional daily/hourly rollover tracking.
 pub struct AccessLogSlot {
     pub path: Option<str> = .None
     pub raw_fd: Option<i32> = .None
+    pub rotation: vaelway.core.LogRotation = .Daily
+    pub format: vaelway.core.LogFormat = .Json
+    pub current_bucket: u64 = 0u64
+    pub bytes_written: u64 = 0u64
 }
 
 /// Default number of `tls.TlsServer` instances kept in `SharedRuntime` for parallel TLS handshakes.
@@ -133,9 +142,19 @@ pub fn SharedRuntime.apply_config(
 ) -> u64 fails { vaelway.core.VaelwayError } {
     let base_snap = cfg.clone()
     let res: Result<u64, vaelway.core.VaelwayError> = s.state.with_mutex(|mut st: RuntimeState| -> Result<u64, vaelway.core.VaelwayError> {
+        let otel_snap = cfg.observability.otel.clone()
         let out = try st.runtime.apply_config(source.clone(), move cfg, move extra_patches)
-        if out is .Ok(_) && source != "docker-sync" {
-            st.base_config = .Some(move base_snap)
+        if out is .Ok(_) {
+            st.otel_cfg = otel_snap.clone()
+            st.otel_batcher.service_name = if otel_snap.service_name.trim().is_empty() {
+                "vaelway"
+            } else {
+                otel_snap.service_name.clone()
+            }
+            st.otel_batcher.batch_size = if otel_snap.batch_size == 0u64 { 128u64 } else { otel_snap.batch_size }
+            if source != "docker-sync" {
+                st.base_config = .Some(move base_snap)
+            }
         }
         out
     })
@@ -267,22 +286,92 @@ pub fn SharedRuntime.current_generation(s: SharedRuntime) -> u64 {
     })
 }
 
-/// Configures the `audit.jsonl` persistence path used by `append_audit_entry`.
-pub fn SharedRuntime.set_audit_log_path(s: SharedRuntime, move path: Option<str>) {
-    s.state.with_mutex(|mut st: RuntimeState| -> () {
-        st.audit_log_path = move path
-    })
-}
-
-/// Configures the access log file path stored on `RuntimeState` and resets any previously
-/// opened persistent append descriptor so the next write opens the new path.
-pub fn SharedRuntime.set_access_log_path(s: SharedRuntime, move path: Option<str>) needs { std.sys.Fs } {
+/// Configures the `audit.jsonl` persistence path used by `append_audit_entry` and
+/// initializes or loads the sibling `audit.head` chain anchor file.
+pub fn SharedRuntime.set_audit_log_path(s: SharedRuntime, move path: Option<str>) needs { std.sys.Fs } {
     let path_copy: Option<str> = match path {
         .Some(p) => .Some(p.clone())
         .None => .None
     }
     s.state.with_mutex(|mut st: RuntimeState| -> () {
-        st.access_log_path = move path
+        st.audit_log_path = move path
+    })
+    if path_copy is .Some(ap) {
+        if !ap.trim().is_empty() {
+            let head_path = vaelway.observability.audit_head_path(ap)
+            let head_exists = std.sys.Fs.exists(head_path) catch { std.sys.IoError { .. } => false }
+            if head_exists {
+                let raw_opt: Option<str> = try std.sys.Fs.read_text(head_path)
+                if raw_opt is .Some(raw) {
+                    let h = raw.trim()
+                    if h.len() == 64u64 {
+                        s.state.with_mutex(|mut st: RuntimeState| {
+                            if st.runtime.audit.entries.is_empty() {
+                                st.runtime.audit.last_hash = h.clone()
+                            }
+                        })
+                    }
+                }
+            } else {
+                ensure_parent_dir_best_effort(head_path)
+                let cur_head = s.state.with_mutex(|mut st: RuntimeState| -> str {
+                    st.runtime.audit.last_hash.clone()
+                })
+                let _ = try write_audit_head_atomic(head_path, cur_head)
+            }
+        }
+    }
+}
+
+priv fn ensure_parent_dir_best_effort(path: str) needs { std.sys.Fs } {
+    if (try std.path.parent(path)) is .Ok(parent) {
+        if !parent.is_empty() {
+            let exists = std.sys.Fs.exists(parent) catch { std.sys.IoError { .. } => false }
+            if !exists {
+                let _ = try std.sys.Fs.make_dir_all(parent)
+            }
+        }
+    }
+}
+
+priv fn write_audit_head_atomic(head_path: str, hash: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let tmp_path = "${head_path}.tmp"
+    let payload = "${hash.trim()}\n"
+    if (try std.sys.write_text(tmp_path, payload)) is .Ok(()) {
+        if (try std.sys.Fs.rename(tmp_path, head_path)) is .Ok(()) {
+            return
+        }
+    }
+    std.sys.write_text(head_path, payload)?
+}
+
+/// Configures the access log file path stored on `RuntimeState` and resets any previously
+/// opened persistent append descriptor so the next write opens the new path.
+pub fn SharedRuntime.set_access_log_path(s: SharedRuntime, move path: Option<str>) needs { std.sys.Fs } {
+    let sink = match path {
+        .Some(p) => vaelway.core.LogSinkConfig { enabled: !p.trim().is_empty(), path: p, format: .Json, rotation: .Daily }
+        .None => vaelway.core.LogSinkConfig { enabled: false, path: "", format: .Json, rotation: .Daily }
+    }
+    s.configure_access_log(sink)
+}
+
+/// Configures the access log sink (`path`, `format`, `rotation`) and resets any previously
+/// opened persistent append descriptor.
+pub fn SharedRuntime.configure_access_log(
+    s: SharedRuntime,
+    sink: vaelway.core.LogSinkConfig,
+) needs { std.sys.Fs } {
+    let path_opt: Option<str> = if sink.enabled && !sink.path.trim().is_empty() {
+        .Some(sink.path.clone())
+    } else {
+        .None
+    }
+    let path_copy: Option<str> = match path_opt {
+        .Some(p) => .Some(p.clone())
+        .None => .None
+    }
+    s.state.with_mutex(|mut st: RuntimeState| -> () {
+        st.access_log_path = move path_opt
     })
     let alog_shared = s.tls_server.with_mutex(
         |mut slot: TlsServerSlot| -> std.sync.Shared<std.sync.Mutex<AccessLogSlot>> {
@@ -292,6 +381,10 @@ pub fn SharedRuntime.set_access_log_path(s: SharedRuntime, move path: Option<str
     let prev_raw: Option<i32> = alog_shared.with_mutex(
         |mut aslot: AccessLogSlot| -> Option<i32> {
             aslot.path = move path_copy
+            aslot.rotation = sink.rotation
+            aslot.format = sink.format
+            aslot.current_bucket = 0u64
+            aslot.bytes_written = 0u64
             let old = aslot.raw_fd
             aslot.raw_fd = Option<i32>.None
             old
@@ -301,6 +394,69 @@ pub fn SharedRuntime.set_access_log_path(s: SharedRuntime, move path: Option<str
         std.sys.Fs.close_quiet(std.os.from_raw(old_raw))
     }
     std.sync.Shared.release_mutex<AccessLogSlot>(move alog_shared)
+}
+
+/// Records the process monotonic start timestamp (`now_ns`) for `vaelway_uptime_seconds`.
+pub fn SharedRuntime.set_started_at_ns(s: SharedRuntime, now_ns: u64) {
+    s.state.with_mutex(|mut st: RuntimeState| {
+        if st.started_at_ns == 0u64 {
+            st.started_at_ns = now_ns
+        }
+    })
+}
+
+/// Increments the active connection gauge.
+pub fn SharedRuntime.inc_active_conns(s: SharedRuntime) {
+    s.state.with_mutex(|mut st: RuntimeState| {
+        st.active_conns += 1i64
+    })
+}
+
+/// Decrements the active connection gauge (clamped at 0).
+pub fn SharedRuntime.dec_active_conns(s: SharedRuntime) {
+    s.state.with_mutex(|mut st: RuntimeState| {
+        if st.active_conns > 0i64 {
+            st.active_conns -= 1i64
+        }
+    })
+}
+
+/// Flushes pending OTLP spans from `RuntimeState.otel_batcher` into `(endpoint, otlp_json)`
+/// when OTel export is enabled and at least one span is queued.
+pub fn SharedRuntime.flush_otel_batch_json(s: SharedRuntime) -> Option<(str, str)> {
+    s.state.with_mutex(|mut st: RuntimeState| -> Option<(str, str)> {
+        if !st.otel_cfg.enabled || st.otel_batcher.pending.is_empty() {
+            return .None
+        }
+        let ep = st.otel_cfg.endpoint.trim()
+        if ep.is_empty() {
+            st.otel_batcher.pending.clear()
+            return .None
+        }
+        let payload = st.otel_batcher.flush_otlp_json()
+        .Some((ep, payload))
+    })
+}
+
+/// Flushes one OTLP/HTTP JSON trace batch to the configured collector endpoint (best-effort;
+/// network failures are swallowed so telemetry never disrupts proxy traffic).
+pub fn flush_otel_once(rt: SharedRuntime) -> bool needs { http.Client } {
+    let .Some((endpoint, payload)) = rt.flush_otel_batch_json() else {
+        return false
+    }
+    let req = http.ClientRequest.new(http.Method.Post, endpoint)
+    req.timeout = http.ClientTimeout {
+        connect_ms: 2_000u64,
+        headers_ms: 3_000u64,
+        idle_ms: 3_000u64,
+        total_ms: 3_000u64,
+    }
+    let _ = try req.headers.set("content-type", "application/json")
+    req.body = http.ClientBody.Bytes { data: std.bytes.of_str(payload) }
+    match (try http.Client.execute(req)) {
+        .Ok(resp) => resp.status >= 200u16 && resp.status < 300u16
+        .Err(_) => false
+    }
 }
 
 /// Drains idle upstream sockets and closes any persistent access-log file descriptor.
@@ -346,7 +502,7 @@ pub fn SharedRuntime.verify_audit(s: SharedRuntime) -> bool {
 }
 
 /// Appends a signed entry to the runtime's `AuditChain` and, when `audit_log_path` is
-/// configured, appends the JSONL line to disk via `std.sys.Fs`.
+/// configured, appends the JSONL line to disk and atomically updates the sibling `audit.head` anchor.
 pub fn SharedRuntime.append_audit_entry(
     s: SharedRuntime,
     move timestamp: str,
@@ -355,7 +511,7 @@ pub fn SharedRuntime.append_audit_entry(
     move resource: str,
     move outcome: str,
 ) needs { std.sys.Fs } fails { vaelway.core.VaelwayError } {
-    let (line, path_opt): (str, Option<str>) = s.state.with_mutex(|mut st: RuntimeState| -> (str, Option<str>) {
+    let (line, latest_hash, path_opt): (str, str, Option<str>) = s.state.with_mutex(|mut st: RuntimeState| -> (str, str, Option<str>) {
         st.runtime.audit.append(move timestamp, move actor, move action, move resource, move outcome)
         let n = st.runtime.audit.entries.len()
         let jsonl = if n > 0 {
@@ -363,11 +519,12 @@ pub fn SharedRuntime.append_audit_entry(
         } else {
             ""
         }
+        let head = st.runtime.audit.last_hash.clone()
         let p: Option<str> = match st.audit_log_path {
             .Some(ap) => .Some(ap.clone())
             .None => .None
         }
-        (jsonl, p)
+        (jsonl, head, p)
     })
 
     if path_opt is .Some(path) {
@@ -391,6 +548,8 @@ pub fn SharedRuntime.append_audit_entry(
             if write_res is .Err(_) {
                 fail vaelway.core.VaelwayError.Io("failed to append to audit log '${path}'")
             }
+            let head_path = vaelway.observability.audit_head_path(path)
+            let _ = try write_audit_head_atomic(head_path, latest_hash)
         }
     }
 }
@@ -632,9 +791,10 @@ pub fn SharedRuntime.dispatch_l7(
     let status = resp.status
     let route_name = resp.route_name.clone()
     let service_name = resp.service_name.clone()
-    let duration_ms = (std.sys.Clock.now() - start_ns) / 1_000_000u64
+    let end_ns = std.sys.Clock.now()
+    let duration_ms = (end_ns - start_ns) / 1_000_000u64
 
-    // Phase 3: Update passive health + Prometheus counters and check whether access logging is active.
+    // Phase 3: Update passive health, Prometheus counters, OTLP span batcher, and access-log flag.
     let status_class = status / 100u16
     let has_access_log: bool = s.state.with_mutex(|mut st: RuntimeState| -> bool {
         if outcome.health_update is .Some((addr, ok)) {
@@ -650,6 +810,27 @@ pub fn SharedRuntime.dispatch_l7(
         }
         st.runtime.metrics.inc_counter("vaelway_http_requests_total", 1u64)
         st.runtime.metrics.inc_counter("vaelway_http_responses_${status_class}xx_total", 1u64)
+        st.runtime.metrics.inc_counter("vaelway_http_request_duration_ms_sum", duration_ms)
+        st.runtime.metrics.inc_counter("vaelway_http_request_duration_ms_count", 1u64)
+        if st.otel_cfg.enabled {
+            let rate = st.otel_cfg.sample_rate
+            let sampled = rate >= 1.0 || (rate > 0.0 && ((seq % 1_000u64).to_f64() < rate * 1_000.0))
+            if sampled && st.otel_batcher.pending.len() < st.otel_batcher.batch_size * 4u64 {
+                let span_name = if route_name.is_empty() {
+                    "${req_method} ${req_target}"
+                } else {
+                    "${req_method} ${route_name}"
+                }
+                let _ = st.otel_batcher.push(vaelway.observability.OtelSpan {
+                    trace_id: "0000000000000000${seq}",
+                    span_id: "00000000${seq}",
+                    name: span_name,
+                    start_time_ns: start_ns,
+                    end_time_ns: end_ns,
+                    status_code: status,
+                })
+            }
+        }
         if st.access_log_path is .Some(p) {
             !p.trim().is_empty()
         } else {
@@ -657,7 +838,7 @@ pub fn SharedRuntime.dispatch_l7(
         }
     })
 
-    // Phase 4: Append JSON access log via persistent append fd (zero per-request stat/open/close).
+    // Phase 4: Append access log via persistent rotating append fd (zero per-request stat/open/close).
     if has_access_log {
         let entry = vaelway.observability.AccessLogEntry {
             timestamp: "${now_ms}",
@@ -672,28 +853,31 @@ pub fn SharedRuntime.dispatch_l7(
             service: service_name,
         }
         let line = "${entry.format(.Json)}\n"
-        write_access_log_line(s, line)
+        write_access_log_line_at(s, line, now_ms / 1_000u64)
     }
 
     resp
 }
 
 priv fn open_access_log_append(path: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
-    if (try std.path.parent(path)) is .Ok(parent) {
-        if !parent.is_empty() {
-            let exists = std.sys.Fs.exists(parent) catch { std.sys.IoError { .. } => false }
-            if !exists {
-                let _ = try std.sys.Fs.make_dir_all(parent)
-            }
-        }
-    }
+    ensure_parent_dir_best_effort(path)
     match (try std.sys.Fs.open(path, std.sys.OpenHow.Append)) {
         .Ok(fd) => Option<std.os.Fd>.Some(move fd)
         .Err(_) => Option<std.os.Fd>.None
     }
 }
 
-priv fn write_access_log_line(s: SharedRuntime, line: str) needs { std.sys.Fs } {
+priv fn rotation_bucket(rot: vaelway.core.LogRotation, now_secs: u64) -> u64 {
+    match rot {
+        .Never => 0u64
+        .Daily => now_secs / 86_400u64
+        .Hourly => now_secs / 3_600u64
+    }
+}
+
+/// Appends one line to the persistent access-log fd, rotating the file when the configured
+/// daily/hourly time bucket advances.
+pub fn write_access_log_line_at(s: SharedRuntime, line: str, now_secs: u64) needs { std.sys.Fs } {
     let alog_shared = s.tls_server.with_mutex(
         |mut slot: TlsServerSlot| -> std.sync.Shared<std.sync.Mutex<AccessLogSlot>> {
             std.sync.Shared.share<std.sync.Mutex<AccessLogSlot>>(slot.access_log)
@@ -701,20 +885,35 @@ priv fn write_access_log_line(s: SharedRuntime, line: str) needs { std.sys.Fs } 
     )
     let bytes = std.bytes.of_str(line)
     alog_shared.with_mutex(|mut aslot: AccessLogSlot| {
+        let bucket = rotation_bucket(aslot.rotation, now_secs)
         if aslot.raw_fd is .Some(cur_raw) {
+            let need_rotate = aslot.rotation != .Never
+                && aslot.current_bucket != 0u64
+                && bucket != aslot.current_bucket
             let cur_fd = std.os.from_raw(cur_raw)
-            if (try std.sys.Fs.write_all(cur_fd, bytes.view_of())) is .Ok(()) {
-                let _ = std.os.into_raw(move cur_fd)
-                return
+            if !need_rotate {
+                if (try std.sys.Fs.write_all(cur_fd, bytes.view_of())) is .Ok(()) {
+                    aslot.bytes_written += bytes.len()
+                    let _ = std.os.into_raw(move cur_fd)
+                    return
+                }
             }
             aslot.raw_fd = Option<i32>.None
             std.sys.Fs.close_quiet(move cur_fd)
+            if need_rotate {
+                if aslot.path is .Some(p) {
+                    let rotated = "${p}.${aslot.current_bucket}"
+                    let _ = try std.sys.Fs.rename(p, rotated)
+                }
+            }
         }
         if aslot.path is .Some(p) {
             if !p.trim().is_empty() {
                 if open_access_log_append(p) is .Some(new_fd) {
                     if (try std.sys.Fs.write_all(new_fd, bytes.view_of())) is .Ok(()) {
                         aslot.raw_fd = Option<i32>.Some(std.os.into_raw(move new_fd))
+                        aslot.current_bucket = bucket
+                        aslot.bytes_written = bytes.len()
                     } else {
                         std.sys.Fs.close_quiet(move new_fd)
                     }
