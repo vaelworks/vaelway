@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Unified, hardened Linux cross-compiler for Blood v0.0.19 binaries.
+# Unified, hardened Linux cross-compiler for Blood v0.0.26 binaries.
 #
 # Supports all 8 release targets from a single Linux (x86_64) build host:
 #   linux-amd64      -> x86_64-unknown-linux-gnu   (parallel clang -c + zig cc -target x86_64-linux-gnu.2.31 -pie -s)

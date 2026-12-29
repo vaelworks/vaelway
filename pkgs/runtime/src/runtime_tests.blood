@@ -423,7 +423,7 @@ test "prometheus_metrics_series_and_live_otlp_http_trace_export" {
             let mtext = match mresp.body {
                 .Bytes(data) => if (try std.text.from_utf8(data.clone())) is .Ok(s) { s } else { "" }
                 .Text(data) => data.clone()
-                .Empty => ""
+                .Empty | .SizedEmpty(_) => ""
             }
             assert mtext.contains("vaelway_active_generation 1")
             assert mtext.contains("vaelway_config_reloads_total 1")

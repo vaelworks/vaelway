@@ -9,18 +9,29 @@
 # (e.g. --cap-add=NET_BIND_SERVICE) if binding privileged ports directly.
 
 FROM debian:trixie-slim AS builder
+ARG BUILDARCH=amd64
 ARG TARGETARCH=amd64
-ARG BLOOD_VERSION=0.0.19
-ARG BLOOD_INSTALLER_REF=3c889b769cdcdf0b42da387940485d4677b5fd9b
-RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates clang curl git musl-dev tar xz-utils \
-    && rm -rf /var/lib/apt/lists/* \
-    && curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error \
-       "https://raw.githubusercontent.com/neotales/blood-lang/${BLOOD_INSTALLER_REF}/install.sh" \
-       -o /tmp/install-blood.sh \
-    && BLOOD_VERSION="${BLOOD_VERSION}" BLOOD_INSTALL_DIR=/usr/local/bin BLOOD_TOOLCHAIN_DIR=/opt/blood-toolchains \
-       bash /tmp/install-blood.sh \
-    && rm -f /tmp/install-blood.sh
+ARG BLOOD_VERSION=0.0.26
+ARG BLOOD_SHA256_AMD64=48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+ARG BLOOD_SHA256_ARM64=5dfb7513c951b806aa32caf6c2bfedefd07e509571634624f5f27062ad219870
+RUN set -eu; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends ca-certificates clang curl git musl-dev tar; \
+    rm -rf /var/lib/apt/lists/*; \
+    case "${BUILDARCH}" in \
+        amd64) BLOOD_ARCH="x86_64"; BLOOD_SHA256="${BLOOD_SHA256_AMD64}" ;; \
+        arm64) BLOOD_ARCH="arm64"; BLOOD_SHA256="${BLOOD_SHA256_ARM64}" ;; \
+        *) echo "Unsupported BUILDARCH: ${BUILDARCH}" >&2; exit 1 ;; \
+    esac; \
+    archive="blood-${BLOOD_VERSION}-linux-${BLOOD_ARCH}.tar.gz"; \
+    curl --proto '=https' --tlsv1.2 --fail --location --silent --show-error --retry 3 --retry-delay 2 \
+        "https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${archive}" \
+        -o "/tmp/${archive}"; \
+    echo "${BLOOD_SHA256}  /tmp/${archive}" | sha256sum --check --strict; \
+    mkdir -p /opt/blood; \
+    tar -xzf "/tmp/${archive}" -C /opt/blood; \
+    rm -f "/tmp/${archive}"
+ENV PATH="/opt/blood:${PATH}"
 
 WORKDIR /src
 COPY workspace.blood package.lock ./

@@ -16,7 +16,24 @@ Vaelway on Blood uses `blood-lang/pkg/tls` (100% pure Blood, zero C dependencies
    - TLS 1.3 session ticket resumption (skips ECDSA signing on reconnects).
    - Targeted P-256 and X25519 field arithmetic optimization (`u128` carry chains, Montgomery reduction tuning, or optional `BLOOD_CPU=x86-64-v3` builds).
 
-## Future Option: Optional `aws-lc` `CryptoProvider` (FFI)
+## Blood `v0.0.26` Pluggable TLS & Crypto Services
+
+Blood `v0.0.26` introduced early pluggable service boundaries for TLS and cryptography:
+
+- **`tls.Tls` (client-first sans-I/O service in `pkg/tls`):**
+  - Operations: `open_client`, `step`, `open_record`, `seal_pair`, `update_keys`, `is_alive`, `peer_closed`, `close_notify`, `close`.
+  - Pure-Blood layer: `tls.Unaudited` (zero host caps, zero FFI).
+  - Native FFI package: `tls.openssl` (early, Linux OpenSSL 3 `tls.Tls`, `caps: [.Fs, .Random]`, `ffi`).
+- **`crypto.Crypto` (early `crypto` package):**
+  - Swappable pure `Crypto` service, paired with `crypto.openssl` (early, Linux OpenSSL 3 FFI backend).
+- **`http.Tls` / `http.tls`:**
+  - `http.Tls` decouples `http.HttpStream` from concrete TLS implementations (`http.TlsNone` for cleartext-only, `http.tls` for HTTPS clients).
+- **Current Vaelway server & client status in `v0.0.26`:**
+  - `tls.Tls` is currently **client-first** only; server-side TLS (`tls.TlsServer`, `tls.io.Handshake.server_manual`, `http.accept_tls`) and `http.ClientFetch` / `http.Client.Reactor` still call pure-Blood `pkg/tls` directly.
+  - `tls.TlsServer` remains a non-shareable `linear struct` (so Vaelway's `SharedRuntime` `TlsServer` pool is still required for parallel handshakes), and `NewSessionTicket` is still parsed and discarded (no TLS 1.3 session resumption yet).
+  - Default Vaelway builds therefore remain 100% pure Blood with zero C/FFI dependencies and full static musl/scratch compatibility.
+
+## Future Option: Optional Native Backend (`tls.openssl` / `crypto.openssl` / `aws-lc`)
 
 If a deployment later requires >500 cold TLS handshakes/sec per core, DoS-hardened handshake capacity, or **FIPS 140-3** validation, prefer an optional **`aws-lc`** backend behind a pluggable `CryptoProvider` service in `blood-lang/pkg/tls` rather than porting Rust's `ring`:
 
