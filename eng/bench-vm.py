@@ -44,6 +44,7 @@ class SniHTTPSConnection(http.client.HTTPSConnection):
 
     def connect(self) -> None:
         raw_sock = socket.create_connection((self.host, self.port), self.timeout)
+        raw_sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         self.sock = self._ssl_ctx.wrap_socket(raw_sock, server_hostname=self._sni_hostname)
 
 

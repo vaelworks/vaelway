@@ -319,10 +319,10 @@ elif [ "$OS_KIND" = "windows" ]; then
     idx=0
     for src in "${NATIVE_SRCS[@]}"; do
       clang -c "${NATIVE_CFLAGS[@]}" \
-        -imsvc "$XWIN_DIR/crt/include" \
-        -imsvc "$XWIN_DIR/sdk/include/ucrt" \
-        -imsvc "$XWIN_DIR/sdk/include/um" \
-        -imsvc "$XWIN_DIR/sdk/include/shared" \
+        -isystem "$XWIN_DIR/crt/include" \
+        -isystem "$XWIN_DIR/sdk/include/ucrt" \
+        -isystem "$XWIN_DIR/sdk/include/um" \
+        -isystem "$XWIN_DIR/sdk/include/shared" \
         "$src" -o "$TMPDIR_WORK/obj/native_${idx}.obj"
       idx=$((idx + 1))
     done
