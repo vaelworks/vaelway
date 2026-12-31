@@ -1,0 +1,25 @@
+namespace vaelway.cli_pure
+
+/// Entry point for the pure-Blood `vaelway` CLI binary (`tls.Unaudited` + `crypto.Unaudited`, zero FFI).
+pub fn main() -> u8 needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+    std.sys.Signals,
+    std.sys.Stdio,
+} {
+    let args = std.os.args()
+    provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        crypto.Unaudited,
+        tls.Unaudited,
+    } {
+        vaelway.cli_app.run_cli(args)
+    }
+}

@@ -36,7 +36,7 @@ priv fn run_e2e_echo_backend(
 priv fn e2e_h2_get(
     port: u16,
     trust: tls.TrustStore,
-) -> (str, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { vaelway.core.VaelwayError } {
+) -> (str, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { vaelway.core.VaelwayError } {
     let url = http.parse_url("https://localhost:${port}/") catch {
         _ => fail vaelway.core.VaelwayError.Config("invalid H2 E2E URL")
     }
@@ -115,6 +115,7 @@ pub fn run_live_loopback_e2e_smoke() needs {
     std.sys.Dns,
     std.sys.TlsRoots,
     std.tasks.Tasks,
+    tls.Tls,
 } fails { vaelway.core.VaelwayError } {
     // 1. Generate Dev CA + leaf cert for localhost
     let ca = vaelway.tls.DevCa.generate("Vaelway E2E Live CA")?

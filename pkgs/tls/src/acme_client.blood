@@ -683,6 +683,7 @@ pub fn issue_acme_dns01_cert_live(
     std.sys.Random,
     std.sys.TlsRoots,
     http.HostLookup,
+    tls.Tls,
 } fails { vaelway.core.VaelwayError } {
     let allow_local = directory_url.starts_with("http://") || cf_client.api_base_url.starts_with("http://")
     let fetch_cfg = if allow_local {
@@ -974,6 +975,7 @@ pub fn issue_acme_dns01_cert_with_provider_live(
     std.sys.Random,
     std.sys.TlsRoots,
     http.HostLookup,
+    tls.Tls,
 } fails { vaelway.core.VaelwayError } {
     let allow_local = directory_url.starts_with("http://") || dns_provider_uses_local_http(provider)
     let fetch_cfg = if allow_local {

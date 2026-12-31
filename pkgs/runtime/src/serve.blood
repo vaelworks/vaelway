@@ -136,6 +136,7 @@ priv fn run_http_entry_from_channel(
     std.sys.TlsRoots,
     http.WorkerLane,
     http.PipeLane,
+    tls.Tls,
 } {
     let rt = SharedRuntime { state, tls_server, ready, shutting_down, rr_counter }
     defer rt.release()
@@ -163,6 +164,7 @@ priv fn run_tls_entry_from_channel(
     std.sys.Dns,
     std.sys.TlsRoots,
     std.tasks.Tasks,
+    tls.Tls,
 } {
     let rt = SharedRuntime { state, tls_server, ready, shutting_down, rr_counter }
     defer rt.release()
@@ -189,6 +191,7 @@ priv fn run_l4_entry_from_channel(
     std.sys.Random,
     std.sys.TlsRoots,
     std.tasks.Tasks,
+    tls.Tls,
 } {
     let rt = SharedRuntime { state, tls_server, ready, shutting_down, rr_counter }
     defer rt.release()
@@ -206,7 +209,7 @@ priv fn release_shared_parts(
     move ready: std.sync.Shared<std.sync.Atomic<bool>>,
     move shutting_down: std.sync.Shared<std.sync.Atomic<bool>>,
     move rr_counter: std.sync.Shared<std.sync.Atomic<u64>>,
-) {
+) needs { tls.Tls } {
     let tmp = SharedRuntime { state, tls_server, ready, shutting_down, rr_counter }
     tmp.release()
 }
@@ -229,6 +232,7 @@ priv fn run_http_from_channel(
     std.sys.TlsRoots,
     http.WorkerLane,
     http.PipeLane,
+    tls.Tls,
 } {
     let rt = SharedRuntime { state, tls_server, ready, shutting_down, rr_counter }
     defer rt.release()
@@ -255,6 +259,7 @@ priv fn run_tls_from_channel(
     std.sys.Dns,
     std.sys.TlsRoots,
     std.tasks.Tasks,
+    tls.Tls,
 } {
     let rt = SharedRuntime { state, tls_server, ready, shutting_down, rr_counter }
     defer rt.release()
@@ -281,6 +286,7 @@ priv fn run_l4_from_channel(
     std.sys.Random,
     std.sys.TlsRoots,
     std.tasks.Tasks,
+    tls.Tls,
 } {
     let rt = SharedRuntime { state, tls_server, ready, shutting_down, rr_counter }
     defer rt.release()
@@ -309,6 +315,7 @@ priv fn run_admin_from_channel(
     std.sys.TlsRoots,
     http.WorkerLane,
     http.PipeLane,
+    tls.Tls,
 } {
     let rt = SharedRuntime { state, tls_server, ready, shutting_down, rr_counter }
     defer rt.release()
@@ -332,6 +339,7 @@ priv fn run_docker_from_parts(
     std.sys.Random,
     std.sys.Dns,
     std.sys.TlsRoots,
+    tls.Tls,
 } {
     let rt = SharedRuntime { state, tls_server, ready, shutting_down, rr_counter }
     defer rt.release()
@@ -354,13 +362,16 @@ priv fn run_acme_from_parts(
     std.sys.Poll,
     std.sys.Process,
     std.sys.Random,
+    std.sys.Dns,
     std.sys.TlsRoots,
-    http.HostLookup,
+    tls.Tls,
 } {
     let rt = SharedRuntime { state, tls_server, ready, shutting_down, rr_counter }
     defer rt.release()
     defer stop.release()
-    run_acme_renewal_loop(rt, cfg, stop)
+    provide { http.DnsLookup } {
+        run_acme_renewal_loop(rt, cfg, stop)
+    }
 }
 
 /// Periodically flushes batched OpenTelemetry spans to `cfg.observability.otel.endpoint`
@@ -376,6 +387,7 @@ pub fn run_otel_export_loop(
     std.sys.Random,
     std.sys.Dns,
     std.sys.TlsRoots,
+    tls.Tls,
 } {
     let eff_interval = if interval_ms == 0u64 { 5_000u64 } else { interval_ms }
     let client_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
@@ -421,6 +433,7 @@ priv fn run_otel_from_parts(
     std.sys.Random,
     std.sys.Dns,
     std.sys.TlsRoots,
+    tls.Tls,
 } {
     let rt = SharedRuntime { state, tls_server, ready, shutting_down, rr_counter }
     defer rt.release()
@@ -442,6 +455,7 @@ pub fn run_ip_list_refresh_loop(
     std.sys.Random,
     std.sys.Dns,
     std.sys.TlsRoots,
+    tls.Tls,
 } {
     let eff_interval = if interval_ms == 0u64 { 60_000u64 } else { interval_ms }
     let client_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
@@ -497,16 +511,21 @@ priv fn ip_list_refresh_interval_ms(cfg: vaelway.core.VaelwayConfig) -> Option<u
     if has_dynamic { .Some(min_ms) } else { .None }
 }
 
+@derive(Copy)
+priv struct MaintenanceOpts {
+    otel_enabled: bool
+    otel_interval_ms: u64
+    ip_refresh_enabled: bool
+    ip_refresh_ms: u64
+}
+
 priv fn run_maintenance_from_parts(
     move state: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
     move tls_server: std.sync.Shared<std.sync.Mutex<TlsServerSlot>>,
     move ready: std.sync.Shared<std.sync.Atomic<bool>>,
     move shutting_down: std.sync.Shared<std.sync.Atomic<bool>>,
     move rr_counter: std.sync.Shared<std.sync.Atomic<u64>>,
-    otel_enabled: bool,
-    otel_interval_ms: u64,
-    ip_refresh_enabled: bool,
-    ip_refresh_ms: u64,
+    opts: MaintenanceOpts,
     move stop: std.sync.Shared<std.sync.Atomic<bool>>,
 ) needs {
     std.sys.Fs,
@@ -516,7 +535,12 @@ priv fn run_maintenance_from_parts(
     std.sys.Random,
     std.sys.Dns,
     std.sys.TlsRoots,
+    tls.Tls,
 } {
+    let otel_enabled = opts.otel_enabled
+    let otel_interval_ms = opts.otel_interval_ms
+    let ip_refresh_enabled = opts.ip_refresh_enabled
+    let ip_refresh_ms = opts.ip_refresh_ms
     let rt = SharedRuntime { state, tls_server, ready, shutting_down, rr_counter }
     defer rt.release()
     defer stop.release()
@@ -583,6 +607,254 @@ priv fn reload_config_from_disk(
     gen
 }
 
+priv fn run_serve_background_and_signals(
+    rt: SharedRuntime,
+    config_path: str,
+    env_overrides: Map<str, str>,
+    cfg_copy: vaelway.core.VaelwayConfig,
+    watcher: std.sys.SignalWatcher,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    rt_state: std.sync.Shared<std.sync.Mutex<RuntimeState>>,
+    rt_tls: std.sync.Shared<std.sync.Mutex<TlsServerSlot>>,
+    rt_ready: std.sync.Shared<std.sync.Atomic<bool>>,
+    rt_shut: std.sync.Shared<std.sync.Atomic<bool>>,
+    rt_rr: std.sync.Shared<std.sync.Atomic<u64>>,
+    move handles: Vec<http.ServerHandle>,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    tls.Tls,
+} {
+    let docker_cfg = cfg_copy.docker.clone()
+    let acme_cfg = cfg_copy.clone()
+    let ip_refresh_opt = ip_list_refresh_interval_ms(cfg_copy)
+    let has_ip_refresh = ip_refresh_opt is .Some(_)
+    let ip_refresh_ms = ip_refresh_opt ?? 60_000u64
+    let maint_opts = MaintenanceOpts {
+        otel_enabled: cfg_copy.observability.otel.enabled,
+        otel_interval_ms: cfg_copy.observability.otel.export_interval.millis,
+        ip_refresh_enabled: has_ip_refresh,
+        ip_refresh_ms,
+    }
+
+    scope {
+        let bg_tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+
+        if cfg_copy.docker.enabled {
+            bg_tasks.push(fork {
+                run_docker_from_parts(
+                    rt_state.share(),
+                    rt_tls.share(),
+                    rt_ready.share(),
+                    rt_shut.share(),
+                    rt_rr.share(),
+                    docker_cfg,
+                    stop.share(),
+                )
+            })
+        }
+
+        if cfg_copy.acme.enabled {
+            bg_tasks.push(fork {
+                run_acme_from_parts(
+                    rt_state.share(),
+                    rt_tls.share(),
+                    rt_ready.share(),
+                    rt_shut.share(),
+                    rt_rr.share(),
+                    acme_cfg,
+                    stop.share(),
+                )
+            })
+        }
+
+        if maint_opts.otel_enabled || maint_opts.ip_refresh_enabled {
+            bg_tasks.push(fork {
+                run_maintenance_from_parts(
+                    rt_state.share(),
+                    rt_tls.share(),
+                    rt_ready.share(),
+                    rt_shut.share(),
+                    rt_rr.share(),
+                    maint_opts,
+                    stop.share(),
+                )
+            })
+        }
+
+        // 7. Block main thread in Signals.wait: SIGHUP reloads, SIGINT/SIGTERM shuts down.
+        loop {
+            let sig_res = try std.sys.Signals.wait(watcher, Option<u64>.None)
+            match sig_res {
+                .Ok(.Some(std.sys.Signal.Hup)) => {
+                    match (try reload_config_from_disk(rt, config_path, env_overrides)) {
+                        .Ok(next_gen) => {
+                            write_stdout_line("vaelway serve: reloaded generation=${next_gen}")
+                        }
+                        .Err(err) => {
+                            std.sys.Stdio.eprintln("vaelway serve: SIGHUP reload rejected (previous generation kept): ${err.message()}")
+                        }
+                    }
+                }
+                .Ok(.Some(std.sys.Signal.Int)) | .Ok(.Some(std.sys.Signal.Term)) => {
+                    break
+                }
+                .Ok(.Some(_)) | .Ok(.None) => continue
+                .Err(_) => break
+            }
+        }
+
+        // 8. Graceful shutdown: mark not-ready, request shutdown, stop all listeners, join scope.
+        rt.set_ready(false)
+        rt.request_shutdown()
+        stop.with(|a: std.sync.Atomic<bool>| {
+            a.store(true, std.sync.Ordering.Release)
+        })
+        for h in move handles {
+            h.shutdown()
+            h.release()
+        }
+        for t in move bg_tasks {
+            let _ = t.join()
+        }
+    }
+}
+
+priv fn run_serve_workers_and_signals(
+    rt: SharedRuntime,
+    config_path: str,
+    env_overrides: Map<str, str>,
+    cfg_copy: vaelway.core.VaelwayConfig,
+    watcher: std.sys.SignalWatcher,
+    stop: std.sync.Shared<std.sync.Atomic<bool>>,
+    http_ch: std.sync.Channel<BoundHttpEntry>,
+    http_count: u64,
+    tls_ch: std.sync.Channel<BoundTlsEntry>,
+    tls_count: u64,
+    l4_ch: std.sync.Channel<BoundL4Entry>,
+    l4_count: u64,
+    admin_ch: std.sync.Channel<http.BoundServer>,
+    has_admin: bool,
+    move handles: Vec<http.ServerHandle>,
+) needs {
+    std.sys.Env,
+    std.sys.Fs,
+    std.sys.Net,
+    std.sys.Poll,
+    std.sys.Process,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Dns,
+    std.sys.TlsRoots,
+    std.sys.Signals,
+    std.sys.Stdio,
+    std.tasks.Tasks,
+    tls.Tls,
+} {
+    let rt_state = rt.state.share()
+    let rt_tls = rt.tls_server.share()
+    let rt_ready = rt.ready.share()
+    let rt_shut = rt.shutting_down.share()
+    let rt_rr = rt.rr_counter.share()
+    let admin_cfg_path = Option<str>.Some(config_path.clone())
+    let admin_env = env_overrides.clone()
+
+    provide {
+        http.WorkerLane.None,
+        http.PipeLane.None,
+    } {
+        scope {
+            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
+            for _ in 0..http_count {
+                tasks.push(fork {
+                    run_http_entry_from_channel(
+                        http_ch,
+                        rt_state.share(),
+                        rt_tls.share(),
+                        rt_ready.share(),
+                        rt_shut.share(),
+                        rt_rr.share(),
+                    )
+                })
+            }
+
+            for _ in 0..tls_count {
+                tasks.push(fork {
+                    run_tls_entry_from_channel(
+                        tls_ch,
+                        rt_state.share(),
+                        rt_tls.share(),
+                        rt_ready.share(),
+                        rt_shut.share(),
+                        rt_rr.share(),
+                        stop.share(),
+                    )
+                })
+            }
+
+            for _ in 0..l4_count {
+                tasks.push(fork {
+                    run_l4_entry_from_channel(
+                        l4_ch,
+                        rt_state.share(),
+                        rt_tls.share(),
+                        rt_ready.share(),
+                        rt_shut.share(),
+                        rt_rr.share(),
+                        stop.share(),
+                    )
+                })
+            }
+
+            if has_admin {
+                tasks.push(fork {
+                    run_admin_from_channel(
+                        admin_ch,
+                        rt_state.share(),
+                        rt_tls.share(),
+                        rt_ready.share(),
+                        rt_shut.share(),
+                        rt_rr.share(),
+                        admin_cfg_path,
+                        admin_env,
+                    )
+                })
+            }
+
+            run_serve_background_and_signals(
+                rt,
+                config_path,
+                env_overrides,
+                cfg_copy,
+                watcher,
+                stop,
+                rt_state,
+                rt_tls,
+                rt_ready,
+                rt_shut,
+                rt_rr,
+                move handles,
+            )
+
+            for t in move tasks {
+                let _ = t.join()
+            }
+        }
+    }
+
+    release_shared_parts(move rt_state, move rt_tls, move rt_ready, move rt_shut, move rt_rr)
+}
+
 /// Runs Vaelway as a long-running reverse proxy process:
 /// 1. Opens `std.sys.Signals` (`SIGINT`, `SIGTERM`, `SIGHUP`) before spawning worker threads.
 /// 2. Boots `SharedRuntime`, loads TLS certificates (including Rust bundle layout), and binds all
@@ -606,6 +878,7 @@ pub fn serve_runtime(
     std.sys.Signals,
     std.sys.Stdio,
     std.tasks.Tasks,
+    tls.Tls,
 } {
     // 1. Open OS signal watcher BEFORE spawning any worker threads (Linux signalfd mask inheritance).
     let watcher_res = try std.sys.Signals.open([
@@ -789,166 +1062,23 @@ pub fn serve_runtime(
         send_srv_or_close(admin_ch, move asrv)
     }
 
-    let rt_state = rt.state.share()
-    let rt_tls = rt.tls_server.share()
-    let rt_ready = rt.ready.share()
-    let rt_shut = rt.shutting_down.share()
-    let rt_rr = rt.rr_counter.share()
-    let admin_cfg_path = Option<str>.Some(config_path.clone())
-    let admin_env = env_overrides.clone()
-    let docker_cfg = cfg_copy.docker.clone()
-    let acme_cfg = cfg_copy.clone()
-    let ip_refresh_opt = ip_list_refresh_interval_ms(cfg_copy)
-    let has_ip_refresh = ip_refresh_opt is .Some(_)
-    let ip_refresh_ms = ip_refresh_opt ?? 60_000u64
-
-    provide {
-        http.WorkerLane.None,
-        http.PipeLane.None,
-        http.DnsLookup,
-    } {
-        scope {
-            let tasks: Vec<std.tasks.Task<(), std.tasks.NoError>> = []
-            for _ in 0..http_count {
-                tasks.push(fork {
-                    run_http_entry_from_channel(
-                        http_ch,
-                        rt_state.share(),
-                        rt_tls.share(),
-                        rt_ready.share(),
-                        rt_shut.share(),
-                        rt_rr.share(),
-                    )
-                })
-            }
-
-            for _ in 0..tls_count {
-                tasks.push(fork {
-                    run_tls_entry_from_channel(
-                        tls_ch,
-                        rt_state.share(),
-                        rt_tls.share(),
-                        rt_ready.share(),
-                        rt_shut.share(),
-                        rt_rr.share(),
-                        stop.share(),
-                    )
-                })
-            }
-
-            for _ in 0..l4_count {
-                tasks.push(fork {
-                    run_l4_entry_from_channel(
-                        l4_ch,
-                        rt_state.share(),
-                        rt_tls.share(),
-                        rt_ready.share(),
-                        rt_shut.share(),
-                        rt_rr.share(),
-                        stop.share(),
-                    )
-                })
-            }
-
-            if has_admin {
-                tasks.push(fork {
-                    run_admin_from_channel(
-                        admin_ch,
-                        rt_state.share(),
-                        rt_tls.share(),
-                        rt_ready.share(),
-                        rt_shut.share(),
-                        rt_rr.share(),
-                        admin_cfg_path,
-                        admin_env,
-                    )
-                })
-            }
-
-            if cfg_copy.docker.enabled {
-                tasks.push(fork {
-                    run_docker_from_parts(
-                        rt_state.share(),
-                        rt_tls.share(),
-                        rt_ready.share(),
-                        rt_shut.share(),
-                        rt_rr.share(),
-                        docker_cfg,
-                        stop.share(),
-                    )
-                })
-            }
-
-            if cfg_copy.acme.enabled {
-                tasks.push(fork {
-                    run_acme_from_parts(
-                        rt_state.share(),
-                        rt_tls.share(),
-                        rt_ready.share(),
-                        rt_shut.share(),
-                        rt_rr.share(),
-                        acme_cfg,
-                        stop.share(),
-                    )
-                })
-            }
-
-            if cfg_copy.observability.otel.enabled || has_ip_refresh {
-                let otel_enabled = cfg_copy.observability.otel.enabled
-                let otel_interval_ms = cfg_copy.observability.otel.export_interval.millis
-                tasks.push(fork {
-                    run_maintenance_from_parts(
-                        rt_state.share(),
-                        rt_tls.share(),
-                        rt_ready.share(),
-                        rt_shut.share(),
-                        rt_rr.share(),
-                        otel_enabled,
-                        otel_interval_ms,
-                        has_ip_refresh,
-                        ip_refresh_ms,
-                        stop.share(),
-                    )
-                })
-            }
-
-            // 7. Block main thread in Signals.wait: SIGHUP reloads, SIGINT/SIGTERM shuts down.
-            loop {
-                let sig_res = try std.sys.Signals.wait(watcher, Option<u64>.None)
-                match sig_res {
-                    .Ok(.Some(std.sys.Signal.Hup)) => {
-                        match (try reload_config_from_disk(rt, config_path, env_overrides)) {
-                            .Ok(next_gen) => {
-                                write_stdout_line("vaelway serve: reloaded generation=${next_gen}")
-                            }
-                            .Err(err) => {
-                                std.sys.Stdio.eprintln("vaelway serve: SIGHUP reload rejected (previous generation kept): ${err.message()}")
-                            }
-                        }
-                    }
-                    .Ok(.Some(std.sys.Signal.Int)) | .Ok(.Some(std.sys.Signal.Term)) => {
-                        break
-                    }
-                    .Ok(.Some(_)) | .Ok(.None) => continue
-                    .Err(_) => break
-                }
-            }
-
-            // 8. Graceful shutdown: mark not-ready, request shutdown, stop all listeners, join scope.
-            rt.set_ready(false)
-            rt.request_shutdown()
-            stop.with(|a: std.sync.Atomic<bool>| {
-                a.store(true, std.sync.Ordering.Release)
-            })
-            for h in move handles {
-                h.shutdown()
-                h.release()
-            }
-            for t in move tasks {
-                let _ = t.join()
-            }
-        }
-    }
+    run_serve_workers_and_signals(
+        rt,
+        config_path,
+        env_overrides,
+        cfg_copy,
+        watcher,
+        stop,
+        http_ch,
+        http_count,
+        tls_ch,
+        tls_count,
+        l4_ch,
+        l4_count,
+        admin_ch,
+        has_admin,
+        move handles,
+    )
 
     for e in move http_ch.into_vec() {
         let BoundHttpEntry { srv, .. } = move e
@@ -963,7 +1093,6 @@ pub fn serve_runtime(
         std.sys.Net.close_quiet(move fd)
     }
     for s in move admin_ch.into_vec() { s.close() }
-    release_shared_parts(move rt_state, move rt_tls, move rt_ready, move rt_shut, move rt_rr)
     let _ = try watcher.close()
     stop.release()
     rt.close_io_resources()
@@ -983,6 +1112,7 @@ pub fn trigger_admin_config_reload(
     std.sys.Random,
     std.sys.Dns,
     std.sys.TlsRoots,
+    tls.Tls,
 } fails { vaelway.core.VaelwayError } {
     let base = admin_url.trim()
     let trimmed = if base.ends_with("/") && base.len() > 1u64 {
@@ -1027,6 +1157,7 @@ pub fn probe_healthcheck_url(
     std.sys.Random,
     std.sys.Dns,
     std.sys.TlsRoots,
+    tls.Tls,
 } fails { vaelway.core.VaelwayError } {
     let target = url.trim()
     let client_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }

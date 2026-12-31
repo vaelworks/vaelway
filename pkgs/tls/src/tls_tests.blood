@@ -50,7 +50,7 @@ test "on_demand_tls_suffix_allowlist" {
 }
 
 test "age_encrypted_pem_round_trip" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let sealed = seal_pem_with_passphrase("vault-pass", "-----BEGIN PRIVATE KEY-----\nSECRET\n-----END PRIVATE KEY-----") catch {
             _ => {
                 assert false
@@ -69,7 +69,7 @@ test "age_encrypted_pem_round_trip" {
 }
 
 test "dev_ca_issues_verifiable_leaf_cert_and_file_store_round_trips" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let ca = DevCa.generate("Vaelway Test Root") catch {
             _ => {
                 assert false
@@ -192,7 +192,7 @@ test "sanitize_domain_filename_strips_traversal_characters" {
     assert !safe.contains(" ")
     assert !safe.contains("$$")
 
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let store = FileCertStore.new("./.blood/test-invalid-certs")
         let bad_rec = CertificateRecord {
             domain: ".",
@@ -207,7 +207,7 @@ test "sanitize_domain_filename_strips_traversal_characters" {
 }
 
 test "file_cert_store_loads_rust_bundle_layout_and_builds_live_tls_server" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let ca = DevCa.generate("Vaelway Live Test CA") catch {
             _ => {
                 assert false
@@ -272,9 +272,16 @@ test "file_cert_store_loads_rust_bundle_layout_and_builds_live_tls_server" {
             }
         }
         let seed: [u8; 32] = [7u8; 32]
-        let hs = server.handshake(seed)
-        let _ = hs.abort()
-        server.close()
+        let conn = tls.Tls.accept(server, seed) catch {
+            _ => {
+                tls.Tls.close_server(move server)
+                assert false
+                let _ = try std.r#test.TempDir.close(move tmp)
+                return
+            }
+        }
+        tls.Tls.close(move conn)
+        tls.Tls.close_server(move server)
 
         let _ = try std.r#test.TempDir.close(move tmp)
     }

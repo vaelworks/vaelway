@@ -16,22 +16,19 @@ Vaelway on Blood uses `blood-lang/pkg/tls` (100% pure Blood, zero C dependencies
    - TLS 1.3 session ticket resumption (skips ECDSA signing on reconnects).
    - Targeted P-256 and X25519 field arithmetic optimization (`u128` carry chains, Montgomery reduction tuning, or optional `BLOOD_CPU=x86-64-v3` builds).
 
-## Blood `v0.0.26` Pluggable TLS & Crypto Services
+## Blood `v0.0.28` AWS-LC TLS & Crypto Architecture (`tls.awslc` + `crypto.awslc`)
 
-Blood `v0.0.26` introduced early pluggable service boundaries for TLS and cryptography:
+Blood `v0.0.28` unified both **client and server** TLS 1.3 behind the `tls.Tls` service (`open_client`, `open_server`, `accept`, `close_server`, `step`, `open_record`, `seal_pair`, `update_keys`, `is_alive`, `peer_closed`, `close_notify`, `close`) and shipped statically linked AWS-LC packages (`tls.awslc` + `crypto.awslc`, AWS-LC v5.19.0 + reference Argon2id, zero system OpenSSL dependency):
 
-- **`tls.Tls` (client-first sans-I/O service in `pkg/tls`):**
-  - Operations: `open_client`, `step`, `open_record`, `seal_pair`, `update_keys`, `is_alive`, `peer_closed`, `close_notify`, `close`.
-  - Pure-Blood layer: `tls.Unaudited` (zero host caps, zero FFI).
-  - Native FFI package: `tls.openssl` (early, Linux OpenSSL 3 `tls.Tls`, `caps: [.Fs, .Random]`, `ffi`).
-- **`crypto.Crypto` (early `crypto` package):**
-  - Swappable pure `Crypto` service, paired with `crypto.openssl` (early, Linux OpenSSL 3 FFI backend).
-- **`http.Tls` / `http.tls`:**
-  - `http.Tls` decouples `http.HttpStream` from concrete TLS implementations (`http.TlsNone` for cleartext-only, `http.tls` for HTTPS clients).
-- **Current Vaelway server & client status in `v0.0.26`:**
-  - `tls.Tls` is currently **client-first** only; server-side TLS (`tls.TlsServer`, `tls.io.Handshake.server_manual`, `http.accept_tls`) and `http.ClientFetch` / `http.Client.Reactor` still call pure-Blood `pkg/tls` directly.
-  - `tls.TlsServer` remains a non-shareable `linear struct` (so Vaelway's `SharedRuntime` `TlsServer` pool is still required for parallel handshakes), and `NewSessionTicket` is still parsed and discarded (no TLS 1.3 session resumption yet).
-  - Default Vaelway builds therefore remain 100% pure Blood with zero C/FFI dependencies and full static musl/scratch compatibility.
+- **Library packages stay 100% pure / FFI-free:**
+  - `vaelway.core`, `vaelway.config`, `vaelway.tls`, `vaelway.proxy`, `vaelway.admin`, `vaelway.runtime`, `vaelway.cli_app`, and `vaelway.e2e` depend only on abstract `tls` (`tls.Tls`) and never declare `allow_ffi: true`.
+  - Both `http.accept_tls` (L7 HTTPS `:443`, HTTP/1.1 + HTTP/2), L4 TLS termination (`drive_server_tls_handshake` + `tls.io.Stream`), and outbound `http.ClientFetch` dispatch through `tls.Tls`.
+- **Default CLI binary (`vaelway.cli.main` — AWS-LC):**
+  - `pkgs/cli` wires `provide { crypto.awslc.Sys, crypto.awslc.Live, tls.awslc.Sys, tls.awslc.Live }`, automatically accelerating all HTTPS server handshakes, L4 TLS handshakes, and outbound HTTPS client connections with statically linked AWS-LC on supported targets (`linux-x64`, `linux-arm64`, `macos-arm64`, `macos-x64`, `windows-x64`, `ios-arm64`, `ios-sim-arm64`, `android-arm64`).
+- **Pure-Blood CLI binary (`vaelway.cli_pure.main` — zero FFI):**
+  - Because `tls.awslc` / `crypto.awslc` fail closed on `linux-*-musl` and `windows-arm64`, `pkgs/cli_pure` wires `provide { crypto.Unaudited, tls.Unaudited }` over the exact same `vaelway.cli_app.run_cli`, keeping `linux-amd64-musl`, `linux-arm64-musl` (Alpine / `scratch`), and `windows-arm64` 100% static with zero FFI.
+- **Notes on `tls.Server`:**
+  - `tls.Server` remains a non-shareable `linear struct` (so Vaelway's `SharedRuntime` `tls.Server` pool is retained for parallel handshakes), and `tls.awslc` sends no session tickets yet.
 
 ## Future Option: Optional Native Backend (`tls.openssl` / `crypto.openssl` / `aws-lc`)
 

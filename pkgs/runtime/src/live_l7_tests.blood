@@ -61,6 +61,7 @@ priv fn run_http_listener_bg(
     std.sys.TlsRoots,
     http.WorkerLane,
     http.PipeLane,
+    tls.Tls,
 } {
     let rt = SharedRuntime.from_shared_parts(state, tls_server, ready, shutting_down, rr_counter)
     defer rt.release()
@@ -138,6 +139,7 @@ priv fn run_tls_listener_bg(
     std.sys.Dns,
     std.sys.TlsRoots,
     std.tasks.Tasks,
+    tls.Tls,
 } {
     let rt = SharedRuntime.from_shared_parts(state, tls_server, ready, shutting_down, rr_counter)
     defer rt.release()
@@ -153,6 +155,7 @@ priv fn run_tls_listener_bg(
 test "live_l7_plaintext_http_respond_and_reverse_proxy" {
     provide {
         std.sys.Host,
+        tls.Unaudited,
         std.tasks.Tasks = std.tasks.PoolTasks,
         http.WorkerLane.None,
         http.PipeLane.None,
@@ -310,6 +313,7 @@ test "live_l7_plaintext_http_respond_and_reverse_proxy" {
 test "live_l7_plaintext_http_https_redirect_exempts_acme" {
     provide {
         std.sys.Host,
+        tls.Unaudited,
         std.tasks.Tasks = std.tasks.PoolTasks,
         http.WorkerLane.None,
         http.PipeLane.None,
@@ -420,7 +424,7 @@ priv fn send_tls_h1_get(
     sni: str,
     path: str,
     trust: tls.TrustStore,
-) -> (Option<str>, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { vaelway.core.VaelwayError } {
+) -> (Option<str>, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } fails { vaelway.core.VaelwayError } {
     let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option<std.os.Timespec>.None) catch {
         std.sys.IoError { .. } => fail vaelway.core.VaelwayError.Io("TLS H1 client connect failed")
     }
@@ -437,7 +441,9 @@ priv fn send_tls_h1_get(
     }
     let seed: [u8; 32] = [11u8; 32]
     let now_ts = std.time.Timestamp { ns: 1_767_225_600i64 * 1_000_000_000i64 }
-    let hs = tls.io.Handshake.client_manual(cfg, move fd, seed, now_ts)
+    let hs = tls.io.Handshake.client_manual(move cfg, move fd, seed, now_ts) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("TLS H1 client_manual failed")
+    }
     let deadline = http.read_deadline(std.sys.Clock.now(), 10_000u64)
     let sock = http.Socket.handshake(move hs, deadline) catch {
         _ => fail vaelway.core.VaelwayError.Tls("TLS H1 handshake failed")
@@ -469,7 +475,7 @@ priv fn send_tls_h2_get(
     sni: str,
     path: str,
     trust: tls.TrustStore,
-) -> (str, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup } fails { vaelway.core.VaelwayError } {
+) -> (str, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, http.HostLookup, tls.Tls } fails { vaelway.core.VaelwayError } {
     let url_str = "https://${sni}:${port}${path}"
     let url = http.parse_url(url_str) catch {
         _ => fail vaelway.core.VaelwayError.Config("bad URL")
@@ -521,6 +527,7 @@ priv fn send_tls_h2_get(
 test "live_l7_tls_https_h1_h2_and_live_cert_hotswap" {
     provide {
         std.sys.Host,
+        tls.Unaudited,
         std.tasks.Tasks = std.tasks.PoolTasks,
         TestLoopbackLookup,
     } {
@@ -544,21 +551,21 @@ test "live_l7_tls_https_h1_h2_and_live_cert_hotswap" {
         }
         let trust1 = tls.TrustStore.from_pem(std.bytes.of_str(ca.ca_cert_pem).view_of()) catch {
             _ => {
-                srv_v1.close()
+                tls.Tls.close_server(move srv_v1)
                 assert false
                 return
             }
         }
         let trust2 = tls.TrustStore.from_pem(std.bytes.of_str(ca.ca_cert_pem).view_of()) catch {
             _ => {
-                srv_v1.close()
+                tls.Tls.close_server(move srv_v1)
                 assert false
                 return
             }
         }
         let trust3 = tls.TrustStore.from_pem(std.bytes.of_str(ca.ca_cert_pem).view_of()) catch {
             _ => {
-                srv_v1.close()
+                tls.Tls.close_server(move srv_v1)
                 assert false
                 return
             }
@@ -694,6 +701,7 @@ test "live_l7_tls_https_h1_h2_and_live_cert_hotswap" {
 test "live_l7_plaintext_http_keepalive_five_requests_and_persistent_access_log" {
     provide {
         std.sys.Host,
+        tls.Unaudited,
         std.tasks.Tasks = std.tasks.PoolTasks,
         http.WorkerLane.None,
         http.PipeLane.None,
@@ -796,14 +804,14 @@ test "live_l7_plaintext_http_keepalive_five_requests_and_persistent_access_log" 
 priv fn build_test_tls_pool(
     certs: Vec<vaelway.tls.CertificateRecord>,
     count: u64,
-) -> Vec<tls.TlsServer> fails { vaelway.core.VaelwayError } {
-    let pool = Vec.new_linear<tls.TlsServer>()
+) -> Vec<tls.Server> needs { tls.Tls } fails { vaelway.core.VaelwayError } {
+    let pool = Vec.new_linear<tls.Server>()
     for _ in 0u64..count {
         let built = try vaelway.tls.build_live_tls_server(certs, .None, ["h2", "http/1.1"])
         match move built {
             .Ok(s) => pool.push_linear(move s)
             .Err(err) => {
-                for existing in move pool { existing.close() }
+                for existing in move pool { tls.Tls.close_server(move existing) }
                 fail err
             }
         }
@@ -812,13 +820,13 @@ priv fn build_test_tls_pool(
 }
 
 test "tls_server_pool_concurrent_checkout_checkin_and_hotswap" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let rt = SharedRuntime.new(VaelwayRuntime.new())
         assert !rt.has_tls_server()
         let c0 = rt.checkout_tls_server()
         assert c0 is .Unconfigured
         match move c0 {
-            .Ready { server, .. } => server.close()
+            .Ready { server, .. } => tls.Tls.close_server(move server)
             .Busy | .Unconfigured => ()
         }
 
@@ -864,7 +872,7 @@ test "tls_server_pool_concurrent_checkout_checkin_and_hotswap" {
         let c4 = rt.checkout_tls_server()
         assert c4 is .Busy
         match move c4 {
-            .Ready { server, .. } => server.close()
+            .Ready { server, .. } => tls.Tls.close_server(move server)
             .Busy | .Unconfigured => ()
         }
 
@@ -907,7 +915,7 @@ test "tls_server_pool_concurrent_checkout_checkin_and_hotswap" {
         let n3 = rt.checkout_tls_server()
         assert n3 is .Busy
         match move n3 {
-            .Ready { server, .. } => server.close()
+            .Ready { server, .. } => tls.Tls.close_server(move server)
             .Busy | .Unconfigured => ()
         }
         match move n1 {
@@ -964,6 +972,7 @@ priv fn run_mock_ws_echo_upstream(port_ch: std.sync.Channel<u16>) needs { std.sy
 test "live_l7_websocket_101_upgrade_and_bidirectional_echo" {
     provide {
         std.sys.Host,
+        tls.Unaudited,
         std.tasks.Tasks = std.tasks.PoolTasks,
         http.WorkerLane.None,
         http.PipeLane.None,

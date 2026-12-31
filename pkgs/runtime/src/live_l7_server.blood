@@ -214,6 +214,7 @@ pub fn run_http_listener(
     std.sys.TlsRoots,
     http.WorkerLane,
     http.PipeLane,
+    tls.Tls,
 } fails { vaelway.core.VaelwayError } {
     let client_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide {
@@ -442,6 +443,7 @@ priv fn dispatch_h1_channel_loop(
     std.sys.Random,
     std.sys.Dns,
     std.sys.TlsRoots,
+    tls.Tls,
 } {
     let rt = SharedRuntime.from_shared_parts(state, tls_server, ready, shutting_down, rr_counter)
     defer rt.release()
@@ -501,6 +503,7 @@ priv fn serve_tls_h1_connection(
     std.sys.Dns,
     std.sys.TlsRoots,
     std.tasks.Tasks,
+    tls.Tls,
 } {
     let req_slot = std.sync.Shared.new_mutex<Option<H1ReqMsg>>(.None)
     let resp_slot = std.sync.Shared.new_mutex<Option<H1RespMsg>>(.None)
@@ -567,7 +570,7 @@ priv fn serve_tls_h2_connection(
     listener: vaelway.core.ListenerConfig,
     peer_ip: str,
     idle_timeout_ms: u64,
-) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } {
+) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, tls.Tls } {
     let client_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     let timeout_ms = if idle_timeout_ms == 0u64 { 30_000u64 } else { idle_timeout_ms }
     loop {
@@ -663,6 +666,7 @@ priv fn handle_tls_connection(
     std.sys.Dns,
     std.sys.TlsRoots,
     std.tasks.Tasks,
+    tls.Tls,
 } {
     defer rt.release()
     rt.inc_active_conns()
@@ -757,6 +761,7 @@ priv fn tls_worker_loop(
     std.sys.Dns,
     std.sys.TlsRoots,
     std.tasks.Tasks,
+    tls.Tls,
 } {
     let rt = SharedRuntime.from_shared_parts(state, tls_server, ready, shutting_down, rr_counter)
     defer rt.release()
@@ -786,6 +791,7 @@ pub fn run_tls_listener(
     std.sys.Dns,
     std.sys.TlsRoots,
     std.tasks.Tasks,
+    tls.Tls,
 } fails { vaelway.core.VaelwayError } {
     defer std.sys.Net.close_quiet(move listener_fd)
     let max_conns: u64 = match listener.max_connections {

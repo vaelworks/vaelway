@@ -253,13 +253,13 @@ priv fn wipe_identities(move ids: Vec<tls.ServerIdentity>) {
     }
 }
 
-/// Builds a live `tls.TlsServer` from `certs`, an optional `fallback` certificate, and
+/// Builds a live `tls.Server` from `certs`, an optional `fallback` certificate, and
 /// server-preferred `alpn` protocol list using `tls.ServerIdentity.from_pem` + `tls.ServerConfig`.
 pub fn build_live_tls_server(
     certs: Vec<CertificateRecord>,
     fallback: Option<CertificateRecord>,
     alpn: Vec<str>,
-) -> tls.TlsServer fails { vaelway.core.VaelwayError } {
+) -> tls.Server needs { tls.Tls } fails { vaelway.core.VaelwayError } {
     let identities: Vec<tls.ServerIdentity> = []
 
     for rec in certs {
@@ -303,7 +303,7 @@ pub fn build_live_tls_server(
         fallback: fallback_idx,
         alpn: alpn_copy,
     }
-    tls.TlsServer.from_config(move cfg) catch {
-        err => fail vaelway.core.VaelwayError.Tls("failed to build TlsServer: ${err}")
+    tls.Tls.open_server(move cfg) catch {
+        _ => fail vaelway.core.VaelwayError.Tls("failed to build tls.Server")
     }
 }

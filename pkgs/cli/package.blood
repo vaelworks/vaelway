@@ -1,17 +1,11 @@
-/// `vaelway.cli`: the `vaelway` CLI binary (validate, explain, auth, schema, version).
+/// `vaelway.cli`: default `vaelway` CLI binary backed by statically linked AWS-LC (`tls.awslc` + `crypto.awslc`).
 Package {
     name: "vaelway.cli"
     entry: "vaelway.cli.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
     deps: [
-        Dep { name: "vaelway.core" }
-        Dep { name: "vaelway.config", caps: [.Env, .Fs, .Random] }
-        Dep { name: "vaelway.deploy" }
-        Dep { name: "vaelway.docker" }
-        Dep { name: "vaelway.observability" }
-        Dep { name: "vaelway.tls", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "vaelway.proxy", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "vaelway.admin", caps: [.Fs, .Random] }
-        Dep { name: "vaelway.runtime", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "vaelway.cli_app", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "crypto.awslc", source: .Blood, allow_ffi: true }
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
     ]
 }

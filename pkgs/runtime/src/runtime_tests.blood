@@ -109,7 +109,7 @@ test "runtime_dev_ca_bootstrap_and_admin_http1_dispatch" {
         }
     }
 
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         rt.bootstrap_dev_ca_cert("dev.local.test") catch {
             _ => {
                 assert false
@@ -128,47 +128,49 @@ test "runtime_dev_ca_bootstrap_and_admin_http1_dispatch" {
 }
 
 test "shared_runtime_apply_config_preserves_generation_on_invalid_config" {
-    let shared = SharedRuntime.new(VaelwayRuntime.new())
-    let clone = shared.share()
+    provide { tls.Unaudited } {
+        let shared = SharedRuntime.new(VaelwayRuntime.new())
+        let clone = shared.share()
 
-    let cfg1 = vaelway.core.VaelwayConfig.default()
-    let g1 = shared.apply_config("boot", move cfg1, []) catch {
-        _ => {
-            assert false
-            shared.release()
-            clone.release()
-            return
+        let cfg1 = vaelway.core.VaelwayConfig.default()
+        let g1 = shared.apply_config("boot", move cfg1, []) catch {
+            _ => {
+                assert false
+                shared.release()
+                clone.release()
+                return
+            }
         }
-    }
-    assert g1 == 1
-    assert clone.current_generation() == 1
+        assert g1 == 1
+        assert clone.current_generation() == 1
 
-    // Invalid config (version = 99) must fail without bumping or disturbing active generation.
-    let bad = vaelway.core.VaelwayConfig.default()
-    bad.version = 99
-    let bad_res: Result<u64, vaelway.core.VaelwayError> = try shared.apply_config("bad-reload", move bad, [])
-    assert bad_res.is_err()
-    assert clone.current_generation() == 1
+        // Invalid config (version = 99) must fail without bumping or disturbing active generation.
+        let bad = vaelway.core.VaelwayConfig.default()
+        bad.version = 99
+        let bad_res: Result<u64, vaelway.core.VaelwayError> = try shared.apply_config("bad-reload", move bad, [])
+        assert bad_res.is_err()
+        assert clone.current_generation() == 1
 
-    // Subsequent valid config bumps to generation 2.
-    let cfg2 = vaelway.core.VaelwayConfig.default()
-    let g2 = shared.apply_config("good-reload", move cfg2, []) catch {
-        _ => {
-            assert false
-            shared.release()
-            clone.release()
-            return
+        // Subsequent valid config bumps to generation 2.
+        let cfg2 = vaelway.core.VaelwayConfig.default()
+        let g2 = shared.apply_config("good-reload", move cfg2, []) catch {
+            _ => {
+                assert false
+                shared.release()
+                clone.release()
+                return
+            }
         }
-    }
-    assert g2 == 2
-    assert clone.current_generation() == 2
+        assert g2 == 2
+        assert clone.current_generation() == 2
 
-    clone.release()
-    shared.release()
+        clone.release()
+        shared.release()
+    }
 }
 
 test "shared_runtime_flags_tls_swap_and_audit_jsonl_persistence" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let shared = SharedRuntime.new(VaelwayRuntime.new())
         let peer = shared.share()
 
@@ -260,7 +262,7 @@ test "shared_runtime_flags_tls_swap_and_audit_jsonl_persistence" {
 }
 
 test "audit_head_anchor_sync_and_daily_access_log_rotation" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, tls.Unaudited } {
         let tmp = std.r#test.TempDir.new() catch { _ => { assert false; return } }
         let audit_path = std.path.join(tmp.path(), "audit.jsonl")
         let head_path = vaelway.observability.audit_head_path(audit_path)
@@ -355,6 +357,7 @@ priv fn serve_one_otel_collector(
 test "prometheus_metrics_series_and_live_otlp_http_trace_export" {
     provide {
         std.sys.Host,
+        tls.Unaudited,
         std.tasks.Tasks = std.tasks.PoolTasks,
         http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
@@ -479,6 +482,7 @@ priv fn serve_one_ip_list(port_ch: std.sync.Channel<u16>, list_body: str) needs 
 test "live_http_ip_list_refresh_blocks_matching_ip_and_allows_other" {
     provide {
         std.sys.Host,
+        tls.Unaudited,
         std.tasks.Tasks = std.tasks.PoolTasks,
         http.DnsLookup,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),

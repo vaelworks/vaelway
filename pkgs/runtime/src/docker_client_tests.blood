@@ -88,6 +88,7 @@ test "live_docker_sync_multi_network_authoritative_weights_and_slot_retention" {
         http.WorkerLane.None,
         http.PipeLane.None,
         http.DnsLookup,
+        tls.Unaudited,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
     } {
         let initial_json = "[{\"Id\":\"aaa111222333\",\"Names\":[\"/whoami\"],\"Labels\":{\"vaelway.enable\":\"true\",\"vaelway.host\":\"whoami.test\",\"vaelway.port\":\"8080\",\"vaelway.network\":\"edge\"},\"NetworkSettings\":{\"Networks\":{\"internal\":{\"IPAddress\":\"10.0.0.99\"},\"edge\":{\"IPAddress\":\"172.20.0.10\"}}}},{\"Id\":\"bbb111222333\",\"Names\":[\"/demo-blue\"],\"Labels\":{\"vaelway.enable\":\"true\",\"vaelway.service\":\"demo\",\"vaelway.slot\":\"blue\",\"vaelway.weight\":\"100\",\"vaelway.host\":\"demo.test\",\"vaelway.port\":\"8001\"},\"NetworkSettings\":{\"Networks\":{\"edge\":{\"IPAddress\":\"172.20.0.21\"}}}},{\"Id\":\"ccc111222333\",\"Names\":[\"/demo-green\"],\"Labels\":{\"vaelway.enable\":\"true\",\"vaelway.service\":\"demo\",\"vaelway.slot\":\"green\",\"vaelway.weight\":\"0\",\"vaelway.host\":\"demo.test\",\"vaelway.port\":\"8002\"},\"NetworkSettings\":{\"Networks\":{\"edge\":{\"IPAddress\":\"172.20.0.22\"}}}},{\"Id\":\"ddd111222333\",\"Names\":[\"/redis\"],\"Labels\":{\"vaelway.enable\":\"true\",\"vaelway.tcp.listener\":\"redis\",\"vaelway.tcp.mode\":\"redis\",\"vaelway.tcp.port\":\"6379\"},\"NetworkSettings\":{\"Networks\":{\"edge\":{\"IPAddress\":\"172.20.0.30\"}}}},{\"Id\":\"eee111222333\",\"Names\":[\"/postgres\"],\"Labels\":{\"vaelway.enable\":\"true\",\"vaelway.tcp.listener\":\"pg\",\"vaelway.tcp.mode\":\"postgres\",\"vaelway.tcp.port\":\"5432\",\"vaelway.tcp.upstream_tls\":\"true\",\"vaelway.tcp.upstream_tls.server_name\":\"pg.internal\"},\"NetworkSettings\":{\"Networks\":{\"edge\":{\"IPAddress\":\"172.20.0.40\"}}}}]"
@@ -229,6 +230,7 @@ test "docker_sync_identical_containers_does_not_increment_generation" {
         http.WorkerLane.None,
         http.PipeLane.None,
         http.DnsLookup,
+        tls.Unaudited,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
     } {
         let initial_json = "[{\"Id\":\"aaa111222333\",\"Names\":[\"/whoami\"],\"Labels\":{\"vaelway.enable\":\"true\",\"vaelway.host\":\"whoami.test\",\"vaelway.port\":\"8080\"},\"NetworkSettings\":{\"Networks\":{\"edge\":{\"IPAddress\":\"172.20.0.10\"}}}}]"

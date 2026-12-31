@@ -34,7 +34,10 @@ pub fn main() -> u8 needs {
     let r6: Result<(), vaelway.core.VaelwayError> = try check_runtime()
     if report("runtime_merge_deploy_audit_http1", r6) { passed += 1 } else { failed += 1 }
 
-    let r7: Result<(), vaelway.core.VaelwayError> = provide { std.tasks.Tasks = std.tasks.PoolTasks } {
+    let r7: Result<(), vaelway.core.VaelwayError> = provide {
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        tls.Unaudited,
+    } {
         try vaelway.runtime.run_live_loopback_e2e_smoke()
     }
     if report("live_loopback_proxy_and_admin", r7) { passed += 1 } else { failed += 1 }

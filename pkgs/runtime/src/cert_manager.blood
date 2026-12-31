@@ -89,12 +89,12 @@ priv fn clone_cert_record(rec: vaelway.tls.CertificateRecord) -> vaelway.tls.Cer
     }
 }
 
-/// Rebuilds `tls.TlsServer` from all certificates currently registered in `SharedRuntime`
+/// Rebuilds `tls.Server` from all certificates currently registered in `SharedRuntime`
 /// (plus its fallback certificate if present) and atomically swaps it into `SharedRuntime`.
 pub fn rebuild_and_swap_tls_server(
     rt: SharedRuntime,
     cfg: vaelway.core.VaelwayConfig,
-) fails { vaelway.core.VaelwayError } {
+) needs { tls.Tls } fails { vaelway.core.VaelwayError } {
     let certs: Vec<vaelway.tls.CertificateRecord> = []
     let fallback: Option<vaelway.tls.CertificateRecord> = .None
     rt.state.with_mutex(|mut st: RuntimeState| {
@@ -112,14 +112,14 @@ pub fn rebuild_and_swap_tls_server(
         return
     }
     let alpn = build_alpn_list(cfg)
-    let pool = Vec.new_linear<tls.TlsServer>()
+    let pool = Vec.new_linear<tls.Server>()
     for _ in 0u64..DEFAULT_TLS_SERVER_POOL_SIZE {
         let built = try vaelway.tls.build_live_tls_server(certs, fallback, alpn)
         match move built {
             .Ok(srv) => pool.push_linear(move srv)
             .Err(err) => {
                 for existing in move pool {
-                    existing.close()
+                    tls.Tls.close_server(move existing)
                 }
                 fail err
             }
@@ -135,7 +135,7 @@ pub fn rebuild_and_swap_tls_server(
 pub fn bootstrap_tls_certs(
     rt: SharedRuntime,
     cfg: vaelway.core.VaelwayConfig,
-) -> u64 needs { std.sys.Fs, std.sys.Random } fails { vaelway.core.VaelwayError } {
+) -> u64 needs { std.sys.Fs, std.sys.Random, tls.Tls } fails { vaelway.core.VaelwayError } {
     let store = vaelway.tls.FileCertStore.new(cfg.tls.store.dir.clone())
     let loaded = store.load_all()?
     let loaded_count = loaded.len()
@@ -201,6 +201,7 @@ pub fn sync_acme_once(
     std.sys.Random,
     std.sys.TlsRoots,
     http.HostLookup,
+    tls.Tls,
 } fails { vaelway.core.VaelwayError } {
     if !cfg.acme.enabled || cfg.acme.domains.is_empty() {
         return 0u64
@@ -266,6 +267,7 @@ pub fn run_acme_renewal_loop(
     std.sys.Random,
     std.sys.TlsRoots,
     http.HostLookup,
+    tls.Tls,
 } {
     let interval_ms = if cfg.acme.check_interval.millis > 0u64 {
         cfg.acme.check_interval.millis

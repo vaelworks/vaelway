@@ -1,7 +1,7 @@
-namespace vaelway.cli
+namespace vaelway.cli_app
 
 test "cli_version_and_schema_succeed" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         assert run_cli(["version"]) == 0
         assert run_cli(["schema"]) == 0
         assert run_cli(["--help"]) == 0
@@ -13,7 +13,7 @@ test "cli_version_and_schema_succeed" {
 }
 
 test "generate_random_salt_hex_produces_distinct_32_char_hex_salts" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         let s1 = generate_random_salt_hex() catch {
             _ => {
                 assert false
@@ -57,7 +57,7 @@ priv fn serve_one_healthz(port_ch: std.sync.Channel<u16>) needs { std.sys.Net } 
 }
 
 test "cli_healthcheck_returns_0_on_200_and_1_on_unreachable" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, tls.Unaudited } {
         // 1. Live loopback 200 OK endpoint returns exit code 0
         let port_ch = std.sync.Channel.new<u16>(1u64)
         scope {

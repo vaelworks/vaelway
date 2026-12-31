@@ -1030,6 +1030,7 @@ pub fn run_admin_listener(
     std.sys.TlsRoots,
     http.WorkerLane,
     http.PipeLane,
+    tls.Tls,
 } fails { vaelway.core.VaelwayError } {
     let client_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     provide {

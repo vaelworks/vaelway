@@ -379,6 +379,7 @@ test "grpc_service_preserves_te_trailers_and_grpc_headers" {
         std.sys.Host,
         std.tasks.Tasks = std.tasks.PoolTasks,
         http.DnsLookup,
+        tls.Unaudited,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
     } {
         let port_ch = std.sync.Channel.new<u16>(1u64)

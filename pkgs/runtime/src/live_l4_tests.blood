@@ -7,7 +7,7 @@ priv fn run_mock_tcp_backend(
     port_ch: std.sync.Channel<u16>,
     max_conns: u64,
     fixed_reply: str,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let fd_res = try std.sys.Net.listen(
         std.sys.SocketAddr.localhost(0u16),
         std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 16 },
@@ -55,7 +55,7 @@ priv fn run_mock_sni_backend(
     port_ch: std.sync.Channel<u16>,
     expected_sni: str,
     tag: str,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let fd_res = try std.sys.Net.listen(
         std.sys.SocketAddr.localhost(0u16),
         std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 8 },
@@ -108,6 +108,7 @@ priv fn run_l4_listener_bg(
     std.sys.Random,
     std.sys.TlsRoots,
     std.tasks.Tasks,
+    tls.Tls,
 } {
     let rt = SharedRuntime.from_shared_parts(state, tls_server, ready, shutting_down, rr_counter)
     defer rt.release()
@@ -145,6 +146,7 @@ priv fn make_tls_client_hello_bytes(sni: str, trust: tls.TrustStore) -> Vec<u8> 
 test "live_l4_raw_tcp_echo_round_trip" {
     provide {
         std.sys.Host,
+        tls.Unaudited,
         std.tasks.Tasks = std.tasks.PoolTasks,
     } {
         let up_port_ch = std.sync.Channel.new<u16>(1u64)
@@ -251,6 +253,7 @@ test "live_l4_raw_tcp_echo_round_trip" {
 test "live_l4_redis_tls_termination_ping_pong" {
     provide {
         std.sys.Host,
+        tls.Unaudited,
         std.tasks.Tasks = std.tasks.PoolTasks,
     } {
         let ca = vaelway.tls.DevCa.generate("Vaelway Redis TLS CA") catch {
@@ -273,7 +276,7 @@ test "live_l4_redis_tls_termination_ping_pong" {
         }
         let trust = tls.TrustStore.from_pem(std.bytes.of_str(ca.ca_cert_pem).view_of()) catch {
             _ => {
-                tls_srv.close()
+                tls.Tls.close_server(move tls_srv)
                 assert false
                 return
             }
@@ -363,7 +366,15 @@ test "live_l4_redis_tls_termination_ping_pong" {
             let cli_cfg = tls.ClientConfig { server_name: sname, roots: trust.clone() }
             let seed: [u8; 32] = [33u8; 32]
             let now_ts = std.time.Timestamp { ns: 1_767_225_600i64 * 1_000_000_000i64 }
-            let hs = tls.io.Handshake.client_manual(cli_cfg, move fd, seed, now_ts)
+            let hs = tls.io.Handshake.client_manual(move cli_cfg, move fd, seed, now_ts) catch {
+                _ => {
+                    assert false
+                    stop.with(|a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_l4)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_up)
+                    return
+                }
+            }
             let dl = http.read_deadline(std.sys.Clock.now(), 10_000u64)
             let sock = http.Socket.handshake(move hs, dl) catch {
                 _ => {
@@ -404,6 +415,7 @@ test "live_l4_redis_tls_termination_ping_pong" {
 test "live_l4_postgres_starttls_gssenc_and_sslrequest" {
     provide {
         std.sys.Host,
+        tls.Unaudited,
         std.tasks.Tasks = std.tasks.PoolTasks,
     } {
         let ca = vaelway.tls.DevCa.generate("Vaelway PG TLS CA") catch {
@@ -426,7 +438,7 @@ test "live_l4_postgres_starttls_gssenc_and_sslrequest" {
         }
         let trust = tls.TrustStore.from_pem(std.bytes.of_str(ca.ca_cert_pem).view_of()) catch {
             _ => {
-                tls_srv.close()
+                tls.Tls.close_server(move tls_srv)
                 assert false
                 return
             }
@@ -550,7 +562,15 @@ test "live_l4_postgres_starttls_gssenc_and_sslrequest" {
             let cli_cfg = tls.ClientConfig { server_name: sname, roots: trust.clone() }
             let seed: [u8; 32] = [44u8; 32]
             let now_ts = std.time.Timestamp { ns: 1_767_225_600i64 * 1_000_000_000i64 }
-            let hs = tls.io.Handshake.client_manual(cli_cfg, move raw_fd, seed, now_ts)
+            let hs = tls.io.Handshake.client_manual(move cli_cfg, move raw_fd, seed, now_ts) catch {
+                _ => {
+                    assert false
+                    stop.with(|a: std.sync.Atomic<bool>| { a.store(true, std.sync.Ordering.Release) })
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_l4)
+                    let _ = std.tasks.Task.join<(), std.tasks.NoError>(move t_up)
+                    return
+                }
+            }
             let sock = http.Socket.handshake(move hs, dl) catch {
                 _ => {
                     assert false
@@ -590,6 +610,7 @@ test "live_l4_postgres_starttls_gssenc_and_sslrequest" {
 test "live_l4_sni_passthrough_routes_two_backends_untouched" {
     provide {
         std.sys.Host,
+        tls.Unaudited,
         std.tasks.Tasks = std.tasks.PoolTasks,
     } {
         let ca = vaelway.tls.DevCa.generate("Vaelway SNI Test CA") catch {

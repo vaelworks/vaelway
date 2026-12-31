@@ -13,5 +13,6 @@ Package {
         Dep { name: "vaelway.proxy", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "vaelway.admin", caps: [.Fs, .Random] }
         Dep { name: "vaelway.runtime", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
     ]
 }

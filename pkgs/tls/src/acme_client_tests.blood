@@ -372,6 +372,7 @@ test "live_acme_dns01_cloudflare_happy_path_and_tls_identity" {
         http.WorkerLane.None,
         http.PipeLane.None,
         http.DnsLookup,
+        tls.Unaudited,
     } {
         let ca = DevCa.generate("Mock ACME Test CA") catch {
             _ => {
@@ -457,6 +458,7 @@ test "live_acme_dns01_cloudflare_cleans_up_txt_on_invalid_challenge" {
         http.WorkerLane.None,
         http.PipeLane.None,
         http.DnsLookup,
+        tls.Unaudited,
     } {
         let ca = DevCa.generate("Mock ACME Invalid CA") catch {
             _ => {
@@ -684,6 +686,7 @@ test "dns01_porkbun_route53_azure_gcp_httpreq_present_and_cleanup" {
         http.WorkerLane.None,
         http.PipeLane.None,
         http.DnsLookup,
+        tls.Unaudited,
         http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
     } {
         let log = std.sync.Shared.new(std.sync.Mutex.new(MockDnsProviderLog {}))

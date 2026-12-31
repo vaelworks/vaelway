@@ -19,6 +19,7 @@ priv fn run_admin_listener_bg(
     std.sys.TlsRoots,
     http.WorkerLane,
     http.PipeLane,
+    tls.Tls,
 } {
     let rt = SharedRuntime.from_shared_parts(state, tls_server, ready, shutting_down, rr_counter)
     defer rt.release()
@@ -59,6 +60,7 @@ priv fn admin_test_req(
 test "live_admin_probes_auth_reload_put_deploy_audit_and_ui" {
     provide {
         std.sys.Host,
+        tls.Unaudited,
         std.tasks.Tasks = std.tasks.PoolTasks,
         http.WorkerLane.None,
         http.PipeLane.None,
@@ -419,6 +421,7 @@ priv fn read_one_h1_response(fd: std.os.Fd, mut rx: std.bytes.Bytes) -> Option<(
 test "live_admin_http1_keepalive_five_requests_single_tcp_conn" {
     provide {
         std.sys.Host,
+        tls.Unaudited,
         std.tasks.Tasks = std.tasks.PoolTasks,
         http.WorkerLane.None,
         http.PipeLane.None,
@@ -536,6 +539,7 @@ priv fn sign_test_hs256_jwt(secret: str, kid: str, sub: str, iss: str, aud: str,
 test "live_admin_dashboard_sessions_jwks_and_oidc_login_redirect" {
     provide {
         std.sys.Host,
+        tls.Unaudited,
         std.tasks.Tasks = std.tasks.PoolTasks,
         http.WorkerLane.None,
         http.PipeLane.None,

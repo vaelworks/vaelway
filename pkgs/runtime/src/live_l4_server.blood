@@ -52,14 +52,14 @@ priv fn L4Endpoint.wants_write(ep: L4Endpoint) -> bool {
     }
 }
 
-priv fn L4Endpoint.close(move ep: L4Endpoint) needs { std.sys.Net } {
+priv fn L4Endpoint.close(move ep: L4Endpoint) needs { std.sys.Net, tls.Tls } {
     match move ep {
         .Clear(fd) => std.sys.Net.close_quiet(move fd)
         .Tls(stream) => stream.close()
     }
 }
 
-priv fn l4_close_ep(move ep: L4Endpoint) needs { std.sys.Net } {
+priv fn l4_close_ep(move ep: L4Endpoint) needs { std.sys.Net, tls.Tls } {
     match move ep {
         .Clear(fd) => std.sys.Net.close_quiet(move fd)
         .Tls(stream) => stream.close()
@@ -83,7 +83,7 @@ priv fn l4_read_step(
     move ep: L4Endpoint,
     mut dst: std.bytes.Bytes,
     max_bytes: u64,
-) -> (L4Endpoint, L4IoStep) needs { std.sys.Net } {
+) -> (L4Endpoint, L4IoStep) needs { std.sys.Net, tls.Tls } {
     match move ep {
         .Clear(fd) => {
             match (try std.sys.Net.recv_upto(fd, mut dst, max_bytes)) {
@@ -111,7 +111,7 @@ priv fn l4_read_step(
 priv fn l4_write_step(
     move ep: L4Endpoint,
     mut buf: std.bytes.Bytes,
-) -> (L4Endpoint, L4IoStep) needs { std.sys.Net } {
+) -> (L4Endpoint, L4IoStep) needs { std.sys.Net, tls.Tls } {
     match move ep {
         .Clear(fd) => {
             if buf.is_empty() {
@@ -195,7 +195,7 @@ priv fn l4_read_at_least(
     min_bytes: u64,
     max_bytes: u64,
     deadline_ns: u64,
-) -> (L4Endpoint, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> (L4Endpoint, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let cur = move ep
     loop {
         if buf.len() >= min_bytes {
@@ -230,7 +230,7 @@ priv fn l4_write_all(
     move ep: L4Endpoint,
     data: [u8],
     deadline_ns: u64,
-) -> (L4Endpoint, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> (L4Endpoint, bool) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let cur = move ep
     let out = std.bytes.Bytes.new()
     out.push_bytes(data)
@@ -260,7 +260,7 @@ priv fn drive_server_tls_handshake(
     pre_read: [u8],
     rt: SharedRuntime,
     deadline_ns: u64,
-) -> Option<tls.io.Stream> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+) -> Option<tls.io.Stream> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, tls.Tls } {
     let .Ok(seed_vec) = (try std.sys.Random.bytes(32u64)) else {
         std.sys.Net.close_quiet(move fd)
         return .None
@@ -271,27 +271,27 @@ priv fn drive_server_tls_handshake(
             seed[i] = seed_vec[i]
         }
     }
-    let hs_opt = rt.start_tls_handshake(seed)
-    let .Some(hs_init) = move hs_opt else {
+    let conn_opt = rt.start_tls_handshake(seed)
+    let .Some(conn) = move conn_opt else {
         std.sys.Net.close_quiet(move fd)
         return .None
     }
     let _ = try std.sys.Net.set_nonblocking(fd, true)
 
-    let rx = std.bytes.Bytes.new()
-    rx.push_bytes(pre_read)
-    let tx = std.bytes.Bytes.new()
-    let hs = move hs_init
+    let rx: Vec<u8> = pre_read.to_vec()
+    let tx: Vec<u8> = []
+    let tx_buf = std.bytes.Bytes.new()
+    let rx_buf = std.bytes.Bytes.new()
 
     loop {
         if std.sys.Clock.now() >= deadline_ns {
-            let _ = hs.abort()
+            tls.Tls.close(move conn)
             std.sys.Net.close_quiet(move fd)
             return .None
         }
-        let step_res = try hs.step(mut rx, mut tx)
-        match move step_res {
-            .Ok(tls.ServerProgress.Established { session, peer }) => {
+        let step_res = try tls.Tls.step(conn, mut rx, mut tx)
+        match step_res {
+            .Ok(tls.Step.ServerEstablished { peer }) => {
                 let wire = tls.io.Wire.new(move fd)
                 if !rx.is_empty() {
                     wire.queue_read(rx.view_of())
@@ -299,7 +299,7 @@ priv fn drive_server_tls_handshake(
                 if !tx.is_empty() {
                     wire.queue_write(tx.view_of())
                 }
-                let stream = tls.io.Stream.from_session(move wire, move session, peer.alpn)
+                let stream = tls.io.Stream.from_conn(move wire, move conn, peer.alpn)
                 // Flush server Finished / handshake flight
                 loop {
                     if !stream.wants_write() {
@@ -326,25 +326,28 @@ priv fn drive_server_tls_handshake(
                 }
                 return .Some(move stream)
             }
-            .Ok(tls.ServerProgress.NeedMore { hs: next_hs }) => {
-                hs = move next_hs
+            .Ok(tls.Step.NeedMore) => {
+                if !tx.is_empty() {
+                    tx_buf.push_bytes(tx.view_of())
+                    tx.clear()
+                }
                 // Flush any queued server handshake flight first
-                while !tx.is_empty() {
+                while !tx_buf.is_empty() {
                     if std.sys.Clock.now() >= deadline_ns {
-                        let _ = hs.abort()
+                        tls.Tls.close(move conn)
                         std.sys.Net.close_quiet(move fd)
                         return .None
                     }
-                    match (try std.sys.Net.send_from(fd, tx, 0u64)) {
+                    match (try std.sys.Net.send_from(fd, tx_buf, 0u64)) {
                         .Ok(0u64) => {
-                            let _ = hs.abort()
+                            tls.Tls.close(move conn)
                             std.sys.Net.close_quiet(move fd)
                             return .None
                         }
                         .Ok(n) => {
-                            let rem = tx.view_range(n, tx.len()).to_vec()
-                            tx.clear()
-                            tx.push_bytes(rem.view_of())
+                            let rem = tx_buf.view_range(n, tx_buf.len()).to_vec()
+                            tx_buf.clear()
+                            tx_buf.push_bytes(rem.view_of())
                         }
                         .Err(err) => {
                             if l4_is_would_block(err) {
@@ -354,7 +357,7 @@ priv fn drive_server_tls_handshake(
                                     deadline_ns,
                                 )
                             } else {
-                                let _ = hs.abort()
+                                tls.Tls.close(move conn)
                                 std.sys.Net.close_quiet(move fd)
                                 return .None
                             }
@@ -362,13 +365,19 @@ priv fn drive_server_tls_handshake(
                     }
                 }
                 // Read more client handshake bytes
-                match (try std.sys.Net.recv_upto(fd, mut rx, 16_384u64)) {
+                rx_buf.clear()
+                match (try std.sys.Net.recv_upto(fd, mut rx_buf, 16_384u64)) {
                     .Ok(0u64) => {
-                        let _ = hs.abort()
+                        tls.Tls.close(move conn)
                         std.sys.Net.close_quiet(move fd)
                         return .None
                     }
-                    .Ok(_) => continue
+                    .Ok(_) => {
+                        for i in 0u64..rx_buf.len() {
+                            rx.push(rx_buf.byte(i))
+                        }
+                        continue
+                    }
                     .Err(err) => {
                         if l4_is_would_block(err) {
                             let _ = l4_wait_fd(
@@ -377,17 +386,19 @@ priv fn drive_server_tls_handshake(
                                 deadline_ns,
                             )
                         } else {
-                            let _ = hs.abort()
+                            tls.Tls.close(move conn)
                             std.sys.Net.close_quiet(move fd)
                             return .None
                         }
                     }
                 }
             }
-            .Err(_) => {
+            .Ok(tls.Step.Established { .. }) | .Err(_) => {
+                tls.Tls.close(move conn)
                 // Flush any alert bytes best-effort before closing
                 if !tx.is_empty() {
-                    let _ = try std.sys.Net.send_from(fd, tx, 0u64)
+                    tx_buf.push_bytes(tx.view_of())
+                    let _ = try std.sys.Net.send_from(fd, tx_buf, 0u64)
                 }
                 std.sys.Net.close_quiet(move fd)
                 return .None
@@ -414,7 +425,7 @@ priv fn connect_l4_upstream(
     upstream_addr: str,
     upstream_tls: vaelway.core.UpstreamTlsConfig,
     connect_timeout_ms: u64,
-) -> Option<L4Endpoint> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+) -> Option<L4Endpoint> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let sock_addr = std.sys.SocketAddr.parse(upstream_addr) catch {
         std.Malformed { .. } => return .None
     }
@@ -466,7 +477,9 @@ priv fn connect_l4_upstream(
         roots: trust,
     }
     let now_ts = std.time.Timestamp { ns: 1_767_225_600i64 * 1_000_000_000i64 }
-    let hs = tls.io.Handshake.client_manual(cfg, move fd, seed, now_ts)
+    let .Ok(hs) = (try tls.io.Handshake.client_manual(move cfg, move fd, seed, now_ts)) else {
+        return .None
+    }
     loop {
         if std.sys.Clock.now() >= deadline_ns {
             hs.close()
@@ -495,7 +508,7 @@ priv fn relay_bidirectional(
     move upstream: L4Endpoint,
     rt: SharedRuntime,
     idle_timeout_ms: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let cli = move client
     let up = move upstream
     let poller_res = try std.sys.Poll.open()
@@ -651,7 +664,7 @@ priv fn read_mysql_packet(
     move ep: L4Endpoint,
     mut scratch: std.bytes.Bytes,
     deadline_ns: u64,
-) -> (L4Endpoint, Option<Vec<u8>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+) -> (L4Endpoint, Option<Vec<u8>>) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, tls.Tls } {
     let (ep1, ok_hdr) = l4_read_at_least(move ep, mut scratch, 4u64, 65_540u64, deadline_ns)
     if !ok_hdr {
         return (move ep1, .None)
@@ -677,7 +690,7 @@ priv fn handle_l4_mysql(
     move client_fd: std.os.Fd,
     rt: SharedRuntime,
     target: L4ResolvedTarget,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let up_opt = connect_l4_upstream(
         target.upstream_addr,
         target.service.upstream_tls,
@@ -800,7 +813,7 @@ priv fn handle_l4_postgres(
     move client_fd: std.os.Fd,
     rt: SharedRuntime,
     target: L4ResolvedTarget,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let hs_deadline = http.read_deadline(std.sys.Clock.now(), 10_000u64)
     let pg_state = vaelway.proxy.PostgresHandshakeState.new()
     let cli_ep = L4Endpoint.Clear(move client_fd)
@@ -919,7 +932,7 @@ priv fn handle_l4_connection(
     move rt: SharedRuntime,
     listener_name: str,
     listener: vaelway.core.ListenerConfig,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     defer rt.release()
     let _ = try std.sys.Net.set_nonblocking(client_fd, true)
 
@@ -1006,7 +1019,7 @@ priv fn l4_worker_loop(
     rr_counter: std.sync.Shared<std.sync.Atomic<u64>>,
     listener_name: str,
     listener: vaelway.core.ListenerConfig,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots } {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, tls.Tls } {
     let rt = SharedRuntime.from_shared_parts(state, tls_server, ready, shutting_down, rr_counter)
     defer rt.release()
     loop {
@@ -1041,6 +1054,7 @@ pub fn run_l4_listener(
     std.sys.Random,
     std.sys.TlsRoots,
     std.tasks.Tasks,
+    tls.Tls,
 } fails { vaelway.core.VaelwayError } {
     defer std.sys.Net.close_quiet(move listener_fd)
     let max_conns: u64 = match listener.max_connections {

@@ -1,0 +1,11 @@
+/// `vaelway.cli_pure`: pure-Blood `vaelway` CLI binary (zero FFI; for `linux-*-musl`, Alpine/scratch, and `windows-arm64`).
+Package {
+    name: "vaelway.cli_pure"
+    entry: "vaelway.cli_pure.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "vaelway.cli_app", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

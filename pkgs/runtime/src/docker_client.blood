@@ -342,6 +342,7 @@ pub fn run_docker_discovery_loop(
     std.sys.Random,
     std.sys.Dns,
     std.sys.TlsRoots,
+    tls.Tls,
 } {
     let client_cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
     let poll_ms: u64 = if cfg.poll_fallback_interval.as_millis() == 0u64 {
